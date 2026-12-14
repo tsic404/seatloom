@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "multica/**"
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit and integration tests
+        run: cargo test --workspace
+      - name: Protocol conformance fixtures
+        run: cargo run -p seatloom-protocol --bin seatloom-conformance -- conformance
+      - name: End-to-end producer smoke test
+        run: bash scripts/smoke.sh
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Coverage (lines >= 80%)
+        run: cargo llvm-cov --workspace --fail-under-lines 80 --lcov --output-path lcov.info

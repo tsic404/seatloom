@@ -1,0 +1,18 @@
+[package]
+name = "seatloom-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom control-plane state, admission, buffer and frame accounting"
+
+[dependencies]
+seatloom-protocol.workspace = true
+thiserror.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

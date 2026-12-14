@@ -1,0 +1,19 @@
+[package]
+name = "seatloom-example-producer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Minimal third-party Buffer-only Seatloom producer"
+
+[dependencies]
+seatloom-protocol.workspace = true
+seatloom-sdk.workspace = true
+seatloom-core.workspace = true
+seatloomd.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+nix.workspace = true
+clap.workspace = true
+tempfile.workspace = true
