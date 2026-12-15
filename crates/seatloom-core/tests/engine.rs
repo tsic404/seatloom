@@ -259,6 +259,9 @@ impl Harness {
             }],
             desired_present_time_ns: None,
             acquire_fence_slot: 0,
+            color_space: Some("srgb".to_string()),
+            transfer_function: Some("srgb".to_string()),
+            transform: Some(0),
         })
     }
 
@@ -1135,15 +1138,17 @@ fn revoke_seals_new_submits_and_settles_old_accounts_only() {
     assert_eq!(discarded.1.frame_id, 2);
     assert_eq!(discarded.1.reason, DiscardReason::Revoked);
     assert!(!discarded.1.request_complete);
-    let reusable = events
-        .iter()
-        .find_map(|event| match &event.message {
-            Message::BufferReusable(reusable) => Some((event, reusable)),
-            _ => None,
-        })
-        .expect("reusable for discarded ticket");
-    assert_eq!(reusable.0.request_id, submit_two);
-    assert!(reusable.1.request_complete);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.message, Message::BufferReusable(_))),
+        "a frame handed to the backend must stay isolated, never reusable"
+    );
+    // Its reader ticket is quarantined, so the completion settles nothing.
+    let ticket_two = h.engine.ticket_for_frame(conn, 2).expect("ticket two");
+    assert!(h.engine.complete_ticket(ticket_two).is_empty());
+    // A frame from the old authorization cannot present after revocation.
+    assert!(h.engine.present_queued_frame(conn, 2, 101, 1001).is_empty());
     assert!(!events
         .iter()
         .any(|event| event.request_id == submit_one

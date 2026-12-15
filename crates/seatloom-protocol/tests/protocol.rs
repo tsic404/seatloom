@@ -223,6 +223,9 @@ fn samples() -> Vec<Message> {
             }],
             desired_present_time_ns: Some(1234),
             acquire_fence_slot: 0,
+            color_space: Some("srgb".to_string()),
+            transfer_function: Some("srgb".to_string()),
+            transform: Some(0),
         }),
         Message::Accepted(Accepted {
             event_id: 5,
@@ -274,6 +277,17 @@ fn samples() -> Vec<Message> {
             authorization_generation: 4,
             barrier_id: 5,
             reason: Reason::Unavailable,
+        }),
+        Message::InputEvent(InputEvent {
+            event_id: 12,
+            device_id: 77,
+            kind: InputEventKind::Touch,
+            code: 0,
+            pressed: false,
+            x: 160,
+            y: 120,
+            contact_id: 5,
+            phase: TouchPhase::Up,
         }),
         Message::Error(ProtocolError {
             reason: Reason::Busy,

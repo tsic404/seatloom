@@ -66,7 +66,7 @@ impl ConnectOptions {
                 minor_max: 2,
             },
             required_capabilities: vec!["buffer.v1".to_string()],
-            optional_capabilities: Vec::new(),
+            optional_capabilities: vec!["input.v1".to_string()],
             event_mode: EventMode::Queue,
             request_timeout: Duration::from_secs(5),
         }

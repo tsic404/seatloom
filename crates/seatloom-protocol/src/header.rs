@@ -37,6 +37,7 @@ pub enum Kind {
     CapabilitiesChanged = 23,
     Revoked = 24,
     Error = 25,
+    InputEvent = 26,
 }
 
 impl Kind {
@@ -71,6 +72,7 @@ impl Kind {
             23 => Kind::CapabilitiesChanged,
             24 => Kind::Revoked,
             25 => Kind::Error,
+            26 => Kind::InputEvent,
             other => return Err(WireError::UnknownKind(other)),
         };
         Ok(kind)
@@ -103,6 +105,7 @@ impl Kind {
             Kind::CapabilitiesChanged => "capabilities_changed",
             Kind::Revoked => "revoked",
             Kind::Error => "error",
+            Kind::InputEvent => "input_event",
         }
     }
 
@@ -133,6 +136,7 @@ impl Kind {
             "capabilities_changed" => Kind::CapabilitiesChanged,
             "revoked" => Kind::Revoked,
             "error" => Kind::Error,
+            "input_event" => Kind::InputEvent,
             _ => return None,
         };
         Some(kind)
@@ -167,6 +171,7 @@ impl Kind {
                 | Kind::OutputsChanged
                 | Kind::CapabilitiesChanged
                 | Kind::Revoked
+                | Kind::InputEvent
         )
     }
 }

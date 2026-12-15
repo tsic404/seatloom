@@ -48,33 +48,93 @@ receiving their own input and picture.
   monitor combination works; a virtual or nested presentation is not evidence
   that the same content reached a physical screen.
 
-## Status
+## Architecture
 
-**Stage 0 (Buffer 基础) implemented.** The repository is a Rust Cargo
-workspace that carries the producer protocol endpoint, the control-plane
-engine, the compositor SDK, a minimal third-party Buffer-only producer, and
-the protocol conformance fixtures. The authoritative design is in the project
-design repository (`tsic/lume-design`, private; ask a maintainer for access),
-under `seatloom/`:
+The repository is a Rust Cargo workspace containing the producer protocol
+endpoint, the control-plane engine, the compositor SDK, a minimal third-party
+Buffer-only producer, and the protocol conformance fixtures.
 
-- `seatloom/design/domain-producer.md` (C-90/C-91/C-100), `system-seat.md`
-  (C-85–C-89), `contracts.md` (C-92–C-99), `producer-protocol.md`
-  (C-107–C-109, draft), `compositor-sdk.md`, and `end-to-end-baseline.md`
-  define the stage-0 scope.
-- `seatloom/verification/compositor-integration.md` (AC/TC-238, 242, 246) are
-  the acceptance criteria exercised by the tests in this repository.
-- **Protocol draft status:** the producer wire protocol follows C-107–C-109 as a
-  fixed draft anchored at `tsic/lume-design@12f78c2d259b07933aaa653c95045e824461e465`.
-  It is not publicly announced; after those clauses are formally merged, the
-  implementation must be rechecked against the new version before any public
-  compatibility claim.
+The authoritative design lives in the project design repository
+(`tsic/lume-design`, private; ask a maintainer for access) under `seatloom/`:
+`design/domain-producer.md`, `design/system-seat.md`, `design/contracts.md`,
+`design/producer-protocol.md`, `design/compositor-sdk.md`,
+`design/end-to-end-baseline.md`, and the acceptance criteria in
+`verification/compositor-integration.md` and
+`verification/end-to-end-baseline.md`.
 
-Stage 0 delivers the control plane and the Buffer path. Presentation uses the
-in-process headless backend: it produces `PRESENTED` / `BUFFER_REUSABLE`
-events with presentation evidence, but it is not a physical KMS or scanout
-observation. Real plane, flip and scanout evidence belongs to the later
-presentation stage. The headless output advertises no refresh timing range
-(0/0) and no VRR capability because stage 0 has no physical evidence for them.
+The control socket drives system-side operations: Seat status, lock, unlock,
+logout, VT yield/resume, hotplug, GPU reset, compositor/control-plane loss,
+trusted UI layers, output quarantine/re-probe, input routing and trace dump,
+alongside login grants, credential issuance and revocation. Trusted display
+is not a control confirmation: the engine marks a trusted layer displayed only
+from a flip whose layer set and commit sequence match the frame's approved
+composition. Frame submissions must carry their own color space, transfer
+function and transform; the protocol does not default them from the output
+configuration.
+
+## System output backend and device entry
+
+The daemon can run the real DRM/KMS output path, loaded at runtime so hosts
+without development headers still build:
+
+- `--backend auto|drm|headless` selects the output path. `drm` opens
+  `/dev/dri/card0` (override with `--drm-device`), probes connectors, CRTCs
+  and primary/overlay planes, imports producer DMA-BUFs or allocates dumb
+  scanout buffers, and performs atomic commits for direct scanout, plane
+  composition and full-system composition. `auto` tries DRM and only falls
+  back to the explicit headless stand-in with a warning when no real device
+  stack is available; `drm` fails instead of silently substituting headless.
+- `--composition-mode direct|plane|full` advertises the presentation paths
+  for every configured output. `plane` allows trusted overlays and falls back
+  to full-system composition when a layer cannot be represented by a plane;
+  `full` composes the producer frame and trusted surfaces into one CPU buffer
+  before scanout.
+- The backend retains matching flip/vblank evidence (`FlipCompletion`,
+  `VblankStamp`), post-commit kernel plane state (`PlaneState`), and a
+  stop-scanout operation that proves the CRTC and every plane are inactive
+  (`ScanoutStopEvidence`). A commit whose flip event does not arrive is
+  reported as `Uncertain` and isolated, never presented or reused.
+- `--session auto|libseat|none` loads `libseat` at runtime. The session thread
+  handles logind/seatd VT enable/disable handoff, acknowledges disable only
+  after the daemon stops scanout, and opens DRM/input devices through
+  `libseat_open_device`. Disable suspends the Seat; enable reopens the DRM
+  device, advances device/output generations and resumes into recovery.
+- `--input auto|libinput|none` loads `libinput`/`libudev` at runtime, assigns
+  the configured seat name, opens devices through the libseat session when
+  present, and routes keyboard/pointer/touch events through the same Seat,
+  route-generation and trusted-challenge gates as control-plane input. A
+  loaded libinput context alone does not make input available: `auto`
+  publishes `input=disabled` (and `InputStatus{enabled:false}`) unless at
+  least one device was actually opened, and the control status follows later
+  hotplug/unplug. Explicit `--input libinput` exits when no device is usable
+  instead of silently degrading.
+- The system compositor (`render`) performs bounded CPU composition of a
+  full output frame and system-owned trusted surfaces for full-system and
+  fallback paths; trusted surfaces are generated by Seatloom and never read
+  producer pixels.
+
+The real KMS evidence path has a runnable probe for each presentation path:
+
+```sh
+cargo run -p seatloom-core --example drm_kms_probe -- /dev/dri/card0 1024x768 direct
+cargo run -p seatloom-core --example drm_kms_probe -- /dev/dri/card0 1024x768 plane
+cargo run -p seatloom-core --example drm_kms_probe -- /dev/dri/card0 1024x768 full
+```
+
+`direct` imports a producer-sized `udmabuf` DMA-BUF and commits the primary
+plane; `plane` commits the producer buffer plus a system-owned trusted overlay
+plane; `full` composes the producer buffer and trusted surface into one dumb
+buffer before scanout. Each mode prints the matching flip/vblank, kernel plane
+state and scanout-stop evidence. `direct` and `plane` use `/dev/udmabuf` to
+turn a memfd into a producer DMA-BUF when no real producer buffer is attached;
+deployments with a real DMA-BUF producer do not need `udmabuf`. The probe needs
+DRM master access (root or the seat session) and is not a substitute for the
+daemon's trusted-UI and producer paths.
+
+The in-process `HeadlessBackend` is a deterministic stand-in for protocol
+tests and the smoke script; it advertises no refresh timing range or VRR
+capability. Physical display evidence belongs to deployment acceptance, not
+this repository document.
 
 ## Build and test
 
@@ -91,7 +151,7 @@ CI (`.github/workflows/ci.yml`) runs formatting, clippy with
 `-D warnings`, the full test suite, the conformance fixtures, the smoke test,
 and a line-coverage gate of at least 80%.
 
-## Running the stage-0 demo
+## Running the demo
 
 Start the daemon with a headless `primary` output, then run the minimal
 producer. The supervisor grants a login, starts the producer child, and
@@ -103,6 +163,7 @@ walks the accepted/presented/reusable events before retiring and disconnecting.
 cargo build --workspace
 tmp=$(mktemp -d)
 target/debug/seatloomd \
+    --backend headless \
     --producer-socket "$tmp/producer.sock" \
     --control-socket "$tmp/control.sock" \
     --output primary=1920x1080 \
@@ -114,13 +175,109 @@ target/debug/seatloom-example-producer \
     --width 1920 --height 1080
 ```
 
+The demo pins `--backend headless` so it is deterministic on machines that do
+have a DRM device; `auto` would select real KMS and change the experiment.
+The producer registers an anonymous temporary file (`tempfile::tempfile()`),
+not a memfd and not a DMA-BUF, so it can only be presented through system
+composition.
+
+### Running the demo on real KMS
+
+Pick a card and a mode that the target connector reports. The kernel exposes
+the connector modes through sysfs; the first line is the preferred mode:
+
+```sh
+for modes in /sys/class/drm/card*-*/modes; do
+    printf '%s: ' "$modes"
+    head -n 1 "$modes"
+done
+```
+
+A connector with an empty `modes` file is unconnected or has no usable mode.
+`drm_kms_probe` does not enumerate modes: it verifies one selected
+geometry/mode with a real atomic commit and prints the connector, CRTC,
+flip/vblank and plane state:
+
+```sh
+cargo run -p seatloom-core --example drm_kms_probe -- /dev/dri/card0 1920x1080 full
+```
+
+Use the same `WIDTHxHEIGHT` for the daemon output and the producer; the helper
+script passes one geometry to both. The card path, `full|plane` and
+`1920x1080` below are examples.
+
+The demo producer's anonymous temporary file is not a DMA-BUF, so `direct`
+scanout rejects it; use system composition (`--composition-mode full`, or
+`plane`) and submit two frames.
+
+In the `--session none` default the daemon opens the DRM node itself. Startup
+and first-frame failures are different paths:
+
+- Node or seat open failure, or a probe failure (client-capability request,
+  resource/connector probe, mode-blob creation, or too few usable outputs):
+  startup fails, the daemon exits, and `seatloomd: DRM backend unavailable: ...`
+  is in the log.
+- Probe succeeds but the card has no free DRM master because another
+  compositor holds it: startup can still succeed. `ready` and the
+  `backend=drm` log line are written, and only the first frame's atomic commit
+  fails. Linux DRM requires `DRM_MASTER` for `ATOMIC` commits, while reads
+  such as connector/resource probing can succeed without it.
+
+So `backend=drm` and the ready file prove only that the DRM probe path was
+selected and reached this point — not that this daemon owns DRM master, and not
+that a frame was presented. To check a card yourself, `fuser -v /dev/dri/card0`
+shows whether another compositor still has the node open; the first-frame
+symptom is that the producer receives `DISCARDED`/`Rejected` (never
+`Presented`) and the frame-discard trace carries `reason_code=unavailable`.
+
+For `--session none`, run as root (or an account that already holds the seat's
+DRM master and node access). With `seatd`/logind, run the daemon inside the
+user's seat instead by setting `KMS_DEMO_SESSION=libseat`; that user needs
+access to the seat and, for `seatd`, membership of the `seat` group, and
+libseat grants master through the seat — no root and no manually acquired
+master. `--backend drm` never falls back to headless.
+
+`scripts/kms-demo.sh` keeps its own temporary sockets and ready file, runs the
+producer only after this daemon is alive, its own ready file exists and the log
+says `backend=drm` (`headless` there means the DRM path was not used), and
+returns the producer's exit status unchanged instead of masking it with
+teardown. On a failed startup gate it prints the daemon log and does not run
+the producer. These gates and `backend=drm` validate the probe path only;
+master ownership is decided by the first atomic commit, so the producer's
+first-frame result is the check for it. `scripts/kms-demo-tests.sh` isolates
+the missing-ready,
+exited-after-gate, headless-backend and failed-producer cases:
+
+```sh
+cargo build --workspace
+sudo bash scripts/kms-demo.sh /dev/dri/card0 full 1920x1080
+# or as the logged-in seat user:
+KMS_DEMO_SESSION=libseat bash scripts/kms-demo.sh /dev/dri/card0 full 1920x1080
+```
+
+`--composition-mode plane` also works (it falls back to system composition).
+The script stops the daemon during teardown, so a two-frame run makes no claim
+about the final scanout state. `--frames 1` exits at the event timeout with
+`UnconfirmedReuse` because no completed `BufferReusable` receipt arrived; the
+read ticket may settle on a later flip while the session continues. Stopping
+scanout is a separate reader-control action and does not itself deliver a
+reusable receipt. Producers that submit a real DMA-BUF can use `direct`
+scanout instead.
+
 ## Repository layout
 
 - `crates/seatloom-protocol` — record header, TLV encoding, message vocabulary,
   and the JSON contract fixtures under `conformance/`.
 - `crates/seatloom-core` — control-plane engine: admission, one-time
   credentials, output views, buffer import, frame submission, ticket
-  settlement and revocation; plus the presentation backend boundary.
+  settlement and revocation; plus the presentation backend boundary and the
+  system-side modules: `presentation` (per-output state machine and path
+  selection), `ledger` (read-ticket ledger), `trusted_ui` and `write_gate`
+  (trusted layers and end-point write gate), `input` (input authorization
+  routing), `lifecycle` (Seat lifecycle recovery), `diagnostic` (versioned
+  redacted trace), `system` (Seat coordinator), `render` (CPU system
+  composition), `drm` (libdrm/KMS atomic backend and evidence), `session`
+  (libseat VT/logind handoff) and `input_device` (libinput source).
 - `crates/seatloom-sdk` — producer client: request IDs, event delivery in
   queue or callback mode, FD handling and the 64 outstanding request limit.
 - `crates/seatloomd` — the daemon: `SOCK_SEQPACKET` producer endpoint,

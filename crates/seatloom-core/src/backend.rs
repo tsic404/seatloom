@@ -1,45 +1,228 @@
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
-use seatloom_protocol::Reason;
+use seatloom_protocol::{BufferDescriptor, Reason};
+use serde::Serialize;
 
 use crate::model::{BufferId, Clock, OutputId, SnapshotId};
+use crate::presentation::PresentationPath;
+use crate::trusted_ui::TrustedLayerKind;
 
-/// A frame offered to the output backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Trusted layer metadata the backend needs to compose or place a trusted
+/// surface. Pixels remain owned by the system renderer; Domain content cannot
+/// read or replace them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustedLayerDescriptor {
+    pub layer_id: u64,
+    pub kind: TrustedLayerKind,
+    pub visible_order: u32,
+    pub opaque: bool,
+    pub covers_output: bool,
+}
+
+/// A frame offered to the output backend together with the imported storage
+/// descriptors the backend may use for scanout or composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendFrame {
     pub frame_id: u64,
     pub snapshot_id: SnapshotId,
     pub output_id: OutputId,
     pub output_generation: u32,
+    pub layout_generation: u32,
+    pub device_generation: u32,
     pub buffer_id: BufferId,
     pub buffer_generation: u32,
     pub width: u32,
     pub height: u32,
     pub content_revision: u64,
+    pub path: PresentationPath,
+    pub descriptor: BufferDescriptor,
+    /// Trusted layers the approved path must actually include.
+    pub trusted_layer_ids: Vec<u64>,
+    pub trusted_layers: Vec<TrustedLayerDescriptor>,
 }
 
-/// What the backend observed when it received the submission. `Presented`
-/// means the backend holds actual presentation evidence for this frame; it is
-/// a stage-0 headless stand-in and never a physical KMS observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendDecision {
-    Presented {
+/// Evidence the backend actually holds when it answers a submission.
+///
+/// Only `FlipConfirmed` may turn into a `PRESENTED` frame event. A KMS
+/// `TEST_ONLY` commit, a Worker completion or a protocol acknowledgement is
+/// not presentation evidence and must never be reported as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlipEvidence {
+    /// The output reported a matching flip for this frame. `layer_ids` is the
+    /// plane/layer set the flip actually committed and `submission_sequence`
+    /// is the commit sequence the backend associated with it.
+    FlipConfirmed {
         output_frame_id: u64,
         monotonic_time_ns: u64,
+        /// The backend reports that this frame's scanout reader also ended
+        /// (the in-process stand-in has no asynchronous scanout).
+        scanout_complete: bool,
+        /// The backend completed the composition/GPU reader before the flip.
+        gpu_complete: bool,
+        layer_ids: Vec<u64>,
+        submission_sequence: u64,
     },
+    /// The backend accepted an atomic test commit only.
+    TestOnlyCommit,
+    /// A Worker finished writing its target; nothing reached the output.
+    WorkerComplete,
+    /// A protocol acknowledgement, not a display observation.
+    ProtocolAck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendDecision {
+    Presented(FlipEvidence),
     Queued,
+    /// The commit result is unknown (for example a flip event timed out).
+    /// The engine must isolate the frame and its tickets, never discard it
+    /// into a reusable path.
+    Uncertain(Reason),
     Rejected(Reason),
 }
 
-/// Output backend boundary. Stage 0 only supplies deterministic in-process
-/// backends; real KMS commit and scanout evidence arrives with the system
-/// presentation stage.
-pub trait PresentationBackend: Send {
-    fn submit(&mut self, frame: &BackendFrame) -> BackendDecision;
+impl BackendDecision {
+    /// Evidence that may produce a presented frame, if any.
+    pub fn flip(&self) -> Option<(u64, u64)> {
+        match self {
+            BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                output_frame_id,
+                monotonic_time_ns,
+                ..
+            }) => Some((*output_frame_id, *monotonic_time_ns)),
+            _ => None,
+        }
+    }
+
+    /// Non-flip evidence classes, kept so the control plane can discard the
+    /// frame with an accurate reason instead of claiming presentation.
+    pub fn non_presenting_evidence(&self) -> Option<FlipEvidence> {
+        match self {
+            BackendDecision::Presented(evidence) if self.flip().is_none() => Some(evidence.clone()),
+            _ => None,
+        }
+    }
 }
 
-/// Immediately reports presentation of every accepted frame. Used by the
-/// daemon and the end-to-end example; not physical evidence.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BackendError {
+    #[error("backend unavailable: {0}")]
+    Unavailable(String),
+    #[error("backend operation unsupported: {0}")]
+    Unsupported(String),
+    #[error("backend I/O failed: {0}")]
+    Io(String),
+    #[error("backend protocol failed: {0}")]
+    Protocol(String),
+}
+
+impl From<String> for BackendError {
+    fn from(value: String) -> Self {
+        BackendError::Unavailable(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneType {
+    Primary,
+    Overlay,
+    Cursor,
+}
+
+/// Kernel-reported plane state captured after a commit or scanout stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlaneState {
+    pub plane_id: u32,
+    pub plane_type: PlaneType,
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub crtc_x: i32,
+    pub crtc_y: i32,
+    pub crtc_w: u32,
+    pub crtc_h: u32,
+    pub zpos: Option<i32>,
+}
+
+/// Vblank/flip timestamp reported by the display backend. `sequence` is the
+/// kernel vblank counter; `monotonic_time_ns` is derived from tv_sec/tv_usec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct VblankStamp {
+    pub sequence: u32,
+    pub tv_sec: u32,
+    pub tv_usec: u32,
+    pub monotonic_time_ns: u64,
+}
+
+/// Physical flip evidence retained by the backend for audit and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlipCompletion {
+    pub output_id: u64,
+    pub output_generation: u32,
+    pub output_frame_id: u64,
+    pub submission_sequence: u64,
+    pub vblank: VblankStamp,
+    pub planes: Vec<PlaneState>,
+}
+
+/// Evidence that an output stopped scanning out all of its planes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanoutStopEvidence {
+    pub output_id: u64,
+    pub output_generation: u32,
+    pub crtc_id: u32,
+    pub crtc_active: bool,
+    pub planes: Vec<PlaneState>,
+    pub observed_at_ns: u64,
+}
+
+/// Output backend boundary. The DRM/KMS backend performs real atomic commits
+/// and returns evidence only from matching flip/vblank and kernel plane state;
+/// the in-process backends here remain deterministic stand-ins for protocol
+/// and state-machine verification.
+pub trait PresentationBackend: Send {
+    fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision;
+
+    /// Called when the device session is disabled/enabled (VT switch,
+    /// logind/libseat seat handoff). A real backend stops accepting commits
+    /// while disabled and re-probes on enable.
+    fn set_session_enabled(&mut self, enabled: bool) -> Result<(), BackendError> {
+        let _ = enabled;
+        Ok(())
+    }
+
+    /// Stop scanout on an output and return kernel state evidence proving the
+    /// planes and CRTC are no longer scanning out.
+    fn stop_scanout(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+    ) -> Result<ScanoutStopEvidence, BackendError> {
+        let _ = (output_id, output_generation);
+        Err(BackendError::Unsupported(
+            "backend cannot stop scanout".to_string(),
+        ))
+    }
+
+    fn last_flip(&self) -> Option<FlipCompletion> {
+        None
+    }
+
+    fn last_scanout_stop(&self) -> Option<ScanoutStopEvidence> {
+        None
+    }
+}
+
+/// Immediately reports a confirmed flip of every accepted frame, echoing the
+/// layer set and submission sequence the engine asked it to compose.
+///
+/// The evidence is a flip confirmation for a virtual output, not a physical
+/// KMS observation: it carries no plane state, vblank or scanout record.
 pub struct HeadlessBackend {
     clock: Arc<dyn Clock>,
     next_output_frame_id: u64,
@@ -55,13 +238,17 @@ impl HeadlessBackend {
 }
 
 impl PresentationBackend for HeadlessBackend {
-    fn submit(&mut self, _frame: &BackendFrame) -> BackendDecision {
+    fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         let output_frame_id = self.next_output_frame_id;
         self.next_output_frame_id += 1;
-        BackendDecision::Presented {
+        BackendDecision::Presented(FlipEvidence::FlipConfirmed {
             output_frame_id,
             monotonic_time_ns: self.clock.mono_ns(),
-        }
+            scanout_complete: true,
+            gpu_complete: true,
+            layer_ids: frame.trusted_layer_ids.clone(),
+            submission_sequence: frame.snapshot_id,
+        })
     }
 }
 
@@ -71,7 +258,7 @@ impl PresentationBackend for HeadlessBackend {
 pub struct QueuedBackend;
 
 impl PresentationBackend for QueuedBackend {
-    fn submit(&mut self, _frame: &BackendFrame) -> BackendDecision {
+    fn submit(&mut self, _frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         BackendDecision::Queued
     }
 }
@@ -88,7 +275,27 @@ impl RejectingBackend {
 }
 
 impl PresentationBackend for RejectingBackend {
-    fn submit(&mut self, _frame: &BackendFrame) -> BackendDecision {
+    fn submit(&mut self, _frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         BackendDecision::Rejected(self.reason)
+    }
+}
+
+/// Reports one fixed evidence class for every submission. Used to prove that
+/// test-only commits, Worker completions and protocol acknowledgements never
+/// produce a presented frame or reusable storage.
+#[derive(Debug, Clone)]
+pub struct EvidenceBackend {
+    evidence: FlipEvidence,
+}
+
+impl EvidenceBackend {
+    pub fn new(evidence: FlipEvidence) -> Self {
+        EvidenceBackend { evidence }
+    }
+}
+
+impl PresentationBackend for EvidenceBackend {
+    fn submit(&mut self, _frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        BackendDecision::Presented(self.evidence.clone())
     }
 }
