@@ -1,0 +1,20 @@
+[package]
+name = "seatloomd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom system compositor daemon: producer endpoint and control plane"
+
+[dependencies]
+seatloom-protocol.workspace = true
+seatloom-core.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+nix.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+seatloom-sdk.workspace = true
+tempfile.workspace = true

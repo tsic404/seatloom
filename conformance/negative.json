@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "name": "hello_malformed",
+      "kind": "hello",
+      "payload_hex": "0000010000000200020001000300010009006275666665722e7631010008007363656e652e76",
+      "error": "malformed_hello"
+    },
+    {
+      "name": "close_trailing",
+      "kind": "close",
+      "payload_hex": "00",
+      "error": "trailing_bytes"
+    },
+    {
+      "name": "welcome_unknown_required_tag",
+      "kind": "welcome",
+      "payload_hex": "010002010200000001000200020102000000000003000a0119000000010000001100000001000701090000006275666665722e7631040003010400000029000000c90003010400000009000000",
+      "error": "unknown_required_tag"
+    },
+    {
+      "name": "accepted_duplicate_tag",
+      "kind": "accepted",
+      "payload_hex": "01000401080000004700000000000000020004010800000058000000000000000300040108000000840300000000000004000601010000000001000401080000004a00000000000000",
+      "error": "duplicate_tag"
+    },
+    {
+      "name": "accepted_bad_length",
+      "kind": "accepted",
+      "payload_hex": "010004016300000047000000000000000200040108000000580000000000000003000401080000008403000000000000040006010100000000",
+      "error": "truncated"
+    },
+    {
+      "name": "hello_bad_version_range",
+      "kind": "hello",
+      "payload_hex": "0200010003000200020001000300010009006275666665722e7631010008007363656e652e7631",
+      "error": "invalid_version_range"
+    },
+    {
+      "name": "accepted_unknown_type",
+      "kind": "accepted",
+      "payload_hex": "010063010800000047000000000000000200040108000000580000000000000003000401080000008403000000000000040006010100000000",
+      "error": "unknown_type"
+    },
+    {
+      "name": "accepted_bad_bool",
+      "kind": "accepted",
+      "payload_hex": "010004010800000047000000000000000200040108000000580000000000000003000401080000008403000000000000040006010100000005",
+      "error": "invalid_value"
+    },
+    {
+      "name": "welcome_bad_utf8",
+      "kind": "welcome",
+      "payload_hex": "010002010200000001000200020102000000000003000a0119000000010000001100000001000701090000006275666665722e76ff040003010400000029000000",
+      "error": "bad_utf8"
+    }
+  ]
+}
