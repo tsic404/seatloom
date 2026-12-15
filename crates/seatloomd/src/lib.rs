@@ -11,4 +11,7 @@ pub mod proc;
 pub mod server;
 
 pub use control::{ControlRequest, ControlResponse};
-pub use server::{start, start_with_backend, DaemonConfig, DaemonHandle};
+pub use server::{
+    apply_input_startup, input_startup_for_devices, input_startup_policy, pump_input, start,
+    start_with_backend, DaemonConfig, DaemonHandle, DeviceInputSink, InputStartup,
+};

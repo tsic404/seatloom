@@ -409,6 +409,11 @@ pub struct SubmitBuffer {
     pub damage: Vec<Rect>,
     pub desired_present_time_ns: Option<u64>,
     pub acquire_fence_slot: u16,
+    /// Frame color space as declared by the producer. Missing fields are
+    /// rejected by path selection instead of defaulting to output config.
+    pub color_space: Option<String>,
+    pub transfer_function: Option<String>,
+    pub transform: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,6 +481,81 @@ pub struct Revoked {
     pub reason: Reason,
 }
 
+/// Touch contact lifecycle carried by an input event. `None` marks non-touch
+/// payloads and keeps the field explicit on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum TouchPhase {
+    None = 0,
+    Down = 1,
+    Motion = 2,
+    Up = 3,
+    Cancel = 4,
+}
+
+impl TouchPhase {
+    pub fn code(self) -> u16 {
+        self as u16
+    }
+
+    pub fn from_code(code: u16) -> Result<Self, WireError> {
+        let phase = match code {
+            0 => TouchPhase::None,
+            1 => TouchPhase::Down,
+            2 => TouchPhase::Motion,
+            3 => TouchPhase::Up,
+            4 => TouchPhase::Cancel,
+            _ => return Err(WireError::InvalidValue),
+        };
+        Ok(phase)
+    }
+}
+
+/// Concrete normalized input delivered to the approved Domain producer.
+/// `kind` separates relative and absolute motion; touch events carry their
+/// contact slot and lifecycle phase so the receiver can track each contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum InputEventKind {
+    Key = 1,
+    Button = 2,
+    Motion = 3,
+    Touch = 4,
+    MotionAbsolute = 5,
+}
+
+impl InputEventKind {
+    pub fn code(self) -> u16 {
+        self as u16
+    }
+
+    pub fn from_code(code: u16) -> Result<Self, WireError> {
+        let kind = match code {
+            1 => InputEventKind::Key,
+            2 => InputEventKind::Button,
+            3 => InputEventKind::Motion,
+            4 => InputEventKind::Touch,
+            5 => InputEventKind::MotionAbsolute,
+            _ => return Err(WireError::InvalidValue),
+        };
+        Ok(kind)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputEvent {
+    /// Connection-scoped event sequence, allocated by the server.
+    pub event_id: u64,
+    pub device_id: u64,
+    pub kind: InputEventKind,
+    pub code: u32,
+    pub pressed: bool,
+    pub x: i32,
+    pub y: i32,
+    pub contact_id: u32,
+    pub phase: TouchPhase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolError {
     pub reason: Reason,
@@ -523,6 +603,7 @@ pub enum Message {
     OutputsChanged(OutputsChanged),
     CapabilitiesChanged(CapabilitiesChanged),
     Revoked(Revoked),
+    InputEvent(InputEvent),
     Error(ProtocolError),
 }
 
@@ -553,6 +634,7 @@ impl Message {
             Message::OutputsChanged(_) => Kind::OutputsChanged,
             Message::CapabilitiesChanged(_) => Kind::CapabilitiesChanged,
             Message::Revoked(_) => Kind::Revoked,
+            Message::InputEvent(_) => Kind::InputEvent,
             Message::Error(_) => Kind::Error,
         }
     }
@@ -726,6 +808,13 @@ impl Message {
                 w.list(8, damage);
                 w.optional_u64(9, submit.desired_present_time_ns);
                 w.u16(10, submit.acquire_fence_slot);
+                if let Some(color_space) = &submit.color_space {
+                    w.utf8(11, color_space);
+                }
+                if let Some(transfer_function) = &submit.transfer_function {
+                    w.utf8(12, transfer_function);
+                }
+                w.optional_u16(13, submit.transform);
                 Ok(w.finish())
             }
             Message::Accepted(accepted) => {
@@ -800,6 +889,19 @@ impl Message {
                     w.utf8(2, detail);
                 }
                 w.bool(3, error.request_complete);
+                Ok(w.finish())
+            }
+            Message::InputEvent(event) => {
+                let mut w = TlvWriter::new();
+                w.u64(1, event.device_id);
+                w.u16(2, event.kind.code());
+                w.u32(3, event.code);
+                w.bool(4, event.pressed);
+                w.i32(5, event.x);
+                w.i32(6, event.y);
+                w.u64(7, event.event_id);
+                w.u32(8, event.contact_id);
+                w.u16(9, event.phase.code());
                 Ok(w.finish())
             }
         }
@@ -971,7 +1073,8 @@ impl Message {
                 })
             }
             Kind::SubmitBuffer => {
-                let r = TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+                let r =
+                    TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])?;
                 let damage = r
                     .list_known(8, &[1, 2, 3, 4])?
                     .iter()
@@ -995,6 +1098,9 @@ impl Message {
                     damage,
                     desired_present_time_ns: r.optional_u64(9)?,
                     acquire_fence_slot: r.u16(10)?,
+                    color_space: r.optional_utf8(11)?.map(str::to_string),
+                    transfer_function: r.optional_utf8(12)?.map(str::to_string),
+                    transform: r.optional_u16(13)?,
                 })
             }
             Kind::Accepted => {
@@ -1075,6 +1181,20 @@ impl Message {
                     reason: Reason::from_code(r.u16(1)?).unwrap_or(Reason::Unsupported),
                     detail: r.optional_utf8(2)?.map(str::to_string),
                     request_complete: r.bool(3)?,
+                })
+            }
+            Kind::InputEvent => {
+                let r = TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+                Message::InputEvent(InputEvent {
+                    device_id: r.u64(1)?,
+                    kind: InputEventKind::from_code(r.u16(2)?)?,
+                    code: r.u32(3)?,
+                    pressed: r.bool(4)?,
+                    x: r.i32(5)?,
+                    y: r.i32(6)?,
+                    event_id: r.u64(7)?,
+                    contact_id: r.u32(8)?,
+                    phase: TouchPhase::from_code(r.u16(9)?)?,
                 })
             }
         };

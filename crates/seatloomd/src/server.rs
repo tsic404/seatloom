@@ -15,15 +15,16 @@ use nix::sys::socket::{
 };
 use seatloom_core::credential::CredentialSigner;
 use seatloom_core::{
-    ControlError, Engine, EngineConfig, HeadlessBackend, Inbound, IssueRequest, LoginGrant,
-    PeerIdentity, SeatConfig, SystemClock, WireMessage,
+    BackendError, ControlError, DeviceEvent, DeviceInputDelivery, Engine, EngineConfig,
+    HeadlessBackend, Inbound, InputKind, InputPayload, InputSource, IssueRequest, LoginGrant,
+    PeerIdentity, RouteDecision, SeatConfig, SystemClock, WireMessage,
 };
 use seatloom_protocol::{
     encode_record, parse_record, Message, ProtocolError, Reason, WireError, HEADER_LEN, MAX_FDS,
     MAX_PAYLOAD,
 };
 
-use crate::control::{self, ControlRequest, ControlResponse};
+use crate::control::{self, ControlRequest, ControlResponse, TrustedInputEvent};
 use crate::proc::{process_start_time, ProcVerifier};
 
 /// Daemon endpoints and the authorized account. Only `authority_uid` may issue
@@ -42,16 +43,231 @@ enum WriterCommand {
 }
 
 type Writers = Arc<Mutex<HashMap<u64, Sender<WriterCommand>>>>;
+type TrustedInputQueue = Arc<Mutex<Vec<TrustedInputEvent>>>;
+const MAX_TRUSTED_INPUT: usize = 64;
+
+/// Route device input through the engine and deliver it to the recipient the
+/// route chose: the active producer connection or the trusted-challenge queue.
+#[derive(Clone)]
+pub struct DeviceInputSink {
+    engine: Arc<Mutex<Engine>>,
+    writers: Writers,
+    trusted: TrustedInputQueue,
+}
+
+impl DeviceInputSink {
+    /// Route one libinput event. Every queued delivery is consumed so the
+    /// engine's per-recipient queues cannot accumulate across polls.
+    pub fn deliver(&self, seat_id: u64, event: &DeviceEvent) -> Option<RouteDecision> {
+        let mut engine = self.engine.lock().expect("engine lock");
+        let decision = engine.route_device_event(seat_id, event);
+        let deliveries = engine.take_device_input_deliveries();
+        for delivery in deliveries {
+            match delivery {
+                DeviceInputDelivery::Producer { producer_id, .. } => {
+                    let queued = engine.take_producer_input(producer_id);
+                    let Some(connection) = engine.producer_connection(producer_id) else {
+                        continue;
+                    };
+                    let generation = engine.connection_generation(connection);
+                    let can_send = engine.connection_input_capability(connection);
+                    let mut messages = Vec::new();
+                    for queued in queued {
+                        let DeviceInputDelivery::Producer {
+                            device_id,
+                            kind,
+                            payload,
+                            ..
+                        } = queued
+                        else {
+                            continue;
+                        };
+                        if !can_send {
+                            continue;
+                        }
+                        let Some(event_id) = engine.allocate_event_id(connection) else {
+                            continue;
+                        };
+                        messages.push(WireMessage {
+                            message: input_message(event_id, device_id, kind, payload),
+                            request_id: 0,
+                            generation,
+                        });
+                    }
+                    if messages.is_empty() {
+                        continue;
+                    }
+                    if let Some(sender) =
+                        self.writers.lock().expect("writers lock").get(&connection)
+                    {
+                        let _ = sender.send(WriterCommand::Messages(messages));
+                    }
+                }
+                DeviceInputDelivery::TrustedChallenge { .. } => {
+                    let queued = engine.take_trusted_input();
+                    let mut trusted = self.trusted.lock().expect("trusted input lock");
+                    for queued in queued {
+                        if let DeviceInputDelivery::TrustedChallenge {
+                            challenge_id,
+                            challenge_generation,
+                            device_id,
+                            kind,
+                            payload,
+                        } = queued
+                        {
+                            let (wire_kind, code, pressed, x, y, contact_id, phase) =
+                                input_fields(kind, payload);
+                            trusted.push(TrustedInputEvent {
+                                challenge_id,
+                                challenge_generation,
+                                device_id,
+                                kind: wire_kind,
+                                code,
+                                pressed,
+                                x,
+                                y,
+                                contact_id,
+                                phase,
+                            });
+                            if trusted.len() > MAX_TRUSTED_INPUT {
+                                let overflow = trusted.len() - MAX_TRUSTED_INPUT;
+                                trusted.drain(0..overflow);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        decision
+    }
+}
+
+/// Turn a routed device payload into the producer protocol message.
+fn input_message(
+    event_id: u64,
+    device_id: u64,
+    kind: InputKind,
+    payload: Option<InputPayload>,
+) -> Message {
+    let (kind, code, pressed, x, y, contact_id, phase) = input_fields(kind, payload);
+    let kind = match kind.as_str() {
+        "button" => seatloom_protocol::InputEventKind::Button,
+        "motion" => seatloom_protocol::InputEventKind::Motion,
+        "motion_absolute" => seatloom_protocol::InputEventKind::MotionAbsolute,
+        "touch" => seatloom_protocol::InputEventKind::Touch,
+        _ => seatloom_protocol::InputEventKind::Key,
+    };
+    let phase = match phase.as_str() {
+        "down" => seatloom_protocol::TouchPhase::Down,
+        "motion" => seatloom_protocol::TouchPhase::Motion,
+        "up" => seatloom_protocol::TouchPhase::Up,
+        "cancel" => seatloom_protocol::TouchPhase::Cancel,
+        _ => seatloom_protocol::TouchPhase::None,
+    };
+    Message::InputEvent(seatloom_protocol::InputEvent {
+        event_id,
+        device_id,
+        kind,
+        code,
+        pressed,
+        x,
+        y,
+        contact_id,
+        phase,
+    })
+}
+
+fn touch_phase_label(phase: seatloom_core::TouchPhase) -> &'static str {
+    match phase {
+        seatloom_core::TouchPhase::Down => "down",
+        seatloom_core::TouchPhase::Motion => "motion",
+        seatloom_core::TouchPhase::Up => "up",
+        seatloom_core::TouchPhase::Cancel => "cancel",
+    }
+}
+
+/// Wire fields for one payload. `code` carries a key or button code and
+/// `x`/`y` either motion deltas or absolute coordinates.
+fn input_fields(
+    kind: InputKind,
+    payload: Option<InputPayload>,
+) -> (String, u32, bool, i32, i32, u32, String) {
+    let coordinate = |value: f64| {
+        value
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    };
+    match payload {
+        Some(InputPayload::Key { code, pressed }) => (
+            "key".to_string(),
+            code,
+            pressed,
+            0,
+            0,
+            0,
+            "none".to_string(),
+        ),
+        Some(InputPayload::Button { button, pressed }) => (
+            "button".to_string(),
+            button,
+            pressed,
+            0,
+            0,
+            0,
+            "none".to_string(),
+        ),
+        Some(InputPayload::Motion { dx, dy }) => (
+            "motion".to_string(),
+            0,
+            false,
+            coordinate(dx),
+            coordinate(dy),
+            0,
+            "none".to_string(),
+        ),
+        Some(InputPayload::MotionAbsolute { x, y }) => (
+            "motion_absolute".to_string(),
+            0,
+            false,
+            coordinate(x),
+            coordinate(y),
+            0,
+            "none".to_string(),
+        ),
+        Some(InputPayload::Touch {
+            contact_id,
+            phase,
+            x,
+            y,
+        }) => (
+            "touch".to_string(),
+            0,
+            false,
+            coordinate(x),
+            coordinate(y),
+            contact_id,
+            touch_phase_label(phase).to_string(),
+        ),
+        None => match kind {
+            InputKind::Keyboard => ("key".to_string(), 0, false, 0, 0, 0, "none".to_string()),
+            InputKind::Pointer => ("motion".to_string(), 0, false, 0, 0, 0, "none".to_string()),
+            InputKind::Touch => ("touch".to_string(), 0, false, 0, 0, 0, "none".to_string()),
+            InputKind::Other => ("key".to_string(), 0, false, 0, 0, 0, "none".to_string()),
+        },
+    }
+}
 
 /// A running daemon. Dropping the handle stops the accept loops and unlinks
 /// both sockets.
 pub struct DaemonHandle {
     config: DaemonConfig,
     engine: Arc<Mutex<Engine>>,
+    writers: Writers,
     shutdown: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     sockets: Arc<Mutex<HashMap<u64, OwnedFd>>>,
     stopped: AtomicBool,
+    trusted_inputs: TrustedInputQueue,
 }
 
 impl DaemonHandle {
@@ -69,6 +285,15 @@ impl DaemonHandle {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Cloneable input delivery handle for the daemon's input worker.
+    pub fn device_input(&self) -> DeviceInputSink {
+        DeviceInputSink {
+            engine: self.engine.clone(),
+            writers: self.writers.clone(),
+            trusted: self.trusted_inputs.clone(),
+        }
     }
 
     pub fn stop(&self) {
@@ -121,6 +346,7 @@ pub fn start_with_backend(
     let engine = Arc::new(Mutex::new(engine));
     let writers: Writers = Arc::new(Mutex::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let trusted_inputs: TrustedInputQueue = Arc::new(Mutex::new(Vec::new()));
 
     let producer_listener = bind_seqpacket(&config.producer_socket)?;
     let control_listener = bind_stream(&config.control_socket)?;
@@ -144,6 +370,7 @@ pub fn start_with_backend(
 
     let control_engine = engine.clone();
     let control_writers = writers.clone();
+    let control_trusted = trusted_inputs.clone();
     let control_shutdown = shutdown.clone();
     let authority_uid = config.authority_uid;
     let control_thread = thread::Builder::new()
@@ -154,18 +381,20 @@ pub fn start_with_backend(
                 authority_uid,
                 control_engine,
                 control_writers,
+                control_trusted,
                 control_shutdown,
             )
         })?;
 
-    let _ = writers;
     Ok(DaemonHandle {
         config,
         engine,
+        writers,
         shutdown,
         threads: Mutex::new(vec![producer_thread, control_thread]),
         sockets,
         stopped: AtomicBool::new(false),
+        trusted_inputs,
     })
 }
 
@@ -424,6 +653,7 @@ fn accept_control(
     authority_uid: u32,
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
+    trusted: TrustedInputQueue,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
@@ -431,9 +661,12 @@ fn accept_control(
             Ok((stream, _)) => {
                 let engine = engine.clone();
                 let writers = writers.clone();
+                let trusted = trusted.clone();
                 let _ = thread::Builder::new()
                     .name("seatloomd-control-connection".to_string())
-                    .spawn(move || control_connection(stream, authority_uid, engine, writers));
+                    .spawn(move || {
+                        control_connection(stream, authority_uid, engine, writers, trusted)
+                    });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -448,6 +681,7 @@ fn control_connection(
     authority_uid: u32,
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
+    trusted: TrustedInputQueue,
 ) {
     let authorized = getsockopt(&stream, sockopt::PeerCredentials)
         .map(|credentials| credentials.uid() == authority_uid)
@@ -475,7 +709,7 @@ fn control_connection(
                 return;
             }
         };
-        let response = handle_control_request(request, &engine, &writers);
+        let response = handle_control_request(request, &engine, &writers, &trusted);
         if control::write_response(&mut stream, &response).is_err() {
             return;
         }
@@ -486,6 +720,7 @@ fn handle_control_request(
     request: ControlRequest,
     engine: &Arc<Mutex<Engine>>,
     writers: &Writers,
+    trusted: &TrustedInputQueue,
 ) -> ControlResponse {
     match request {
         ControlRequest::GrantLogin {
@@ -535,6 +770,261 @@ fn handle_control_request(
                 Err(err) => control_error(err),
             }
         }
+        ControlRequest::SeatStatus => {
+            let engine = engine.lock().expect("engine lock");
+            let quarantined_outputs = engine
+                .output_ids()
+                .into_iter()
+                .filter(|output_id| engine.is_output_quarantined(*output_id))
+                .collect();
+            ControlResponse::Seat {
+                state: engine.system().state().label().to_string(),
+                input_sealed: engine.system().is_normal_input_sealed(),
+                quarantined_outputs,
+                trace_events: engine.trace().events().len(),
+            }
+        }
+        ControlRequest::SeatLock {
+            trusted_coverage_proven,
+            stop_scan_proven,
+        } => {
+            let step = engine.lock().expect("engine lock").system_mut().lock(
+                seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
+            );
+            step_response(step)
+        }
+        ControlRequest::SeatUnlock { challenge_current } => {
+            let step = engine
+                .lock()
+                .expect("engine lock")
+                .system_mut()
+                .unlock_authenticated(challenge_current);
+            step_response(step)
+        }
+        ControlRequest::SeatLogout {
+            trusted_coverage_proven,
+            stop_scan_proven,
+        } => {
+            let step = engine.lock().expect("engine lock").system_mut().logout(
+                seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
+            );
+            step_response(step)
+        }
+        ControlRequest::SeatVtYield {
+            trusted_coverage_proven,
+            stop_scan_proven,
+        } => {
+            let step = engine.lock().expect("engine lock").system_mut().vt_yield(
+                seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
+            );
+            step_response(step)
+        }
+        ControlRequest::SeatVtResume {
+            device_reprobed,
+            new_device_generation,
+            target,
+        } => {
+            let target = match target.as_str() {
+                "greeter" => seatloom_core::ResumeTarget::Greeter,
+                "locked" => seatloom_core::ResumeTarget::Locked,
+                "recovering" => seatloom_core::ResumeTarget::Recovering,
+                _ => {
+                    return ControlResponse::Err {
+                        error: "invalid".to_string(),
+                    }
+                }
+            };
+            let step = engine.lock().expect("engine lock").vt_resume(
+                seatloom_core::DeviceResumeProof {
+                    device_reprobed,
+                    new_device_generation,
+                },
+                target,
+            );
+            step_response(step)
+        }
+        ControlRequest::SeatHotplug { layout_generation } => {
+            let step = engine
+                .lock()
+                .expect("engine lock")
+                .hotplug(layout_generation);
+            step_response(step)
+        }
+        ControlRequest::SeatGpuReset => {
+            let step = engine.lock().expect("engine lock").gpu_reset();
+            step_response(step)
+        }
+        ControlRequest::SeatCompositorLost => {
+            let step = engine
+                .lock()
+                .expect("engine lock")
+                .system_mut()
+                .compositor_disconnected();
+            step_response(step)
+        }
+        ControlRequest::SeatControlPlaneLost { safe_state_proven } => {
+            let step = engine
+                .lock()
+                .expect("engine lock")
+                .system_mut()
+                .control_plane_lost(safe_state_proven);
+            step_response(step)
+        }
+        ControlRequest::SeatControlPlaneRestored => {
+            let step = engine
+                .lock()
+                .expect("engine lock")
+                .system_mut()
+                .control_plane_restored();
+            step_response(step)
+        }
+        ControlRequest::TrustedLayerShow {
+            output_id,
+            kind,
+            visible_order,
+            opaque,
+            covers_output,
+        } => {
+            let kind = match kind.as_str() {
+                "safety_base" => seatloom_core::TrustedLayerKind::SafetyBase,
+                "greeter" => seatloom_core::TrustedLayerKind::Greeter,
+                "lock_screen" => seatloom_core::TrustedLayerKind::LockScreen,
+                "recovery" => seatloom_core::TrustedLayerKind::Recovery,
+                "blocking_message" => seatloom_core::TrustedLayerKind::BlockingMessage,
+                "system_console" => seatloom_core::TrustedLayerKind::SystemConsole,
+                "trusted_status_bar" => seatloom_core::TrustedLayerKind::TrustedStatusBar,
+                "non_blocking_message" => seatloom_core::TrustedLayerKind::NonBlockingMessage,
+                _ => {
+                    return ControlResponse::Err {
+                        error: "invalid".to_string(),
+                    }
+                }
+            };
+            let mut engine = engine.lock().expect("engine lock");
+            match engine.show_trusted_layer(output_id, kind, visible_order, opaque, covers_output) {
+                Ok(layer) => ControlResponse::Layer {
+                    layer_id: layer.layer_id,
+                },
+                Err(err) => ControlResponse::Err {
+                    error: err.to_string(),
+                },
+            }
+        }
+        ControlRequest::TrustedLayerHide {
+            output_id,
+            layer_id,
+        } => match engine
+            .lock()
+            .expect("engine lock")
+            .system_mut()
+            .hide_trusted_layer(output_id, layer_id)
+        {
+            Some(_) => ControlResponse::Ok { credential: None },
+            None => ControlResponse::Err {
+                error: "unavailable".to_string(),
+            },
+        },
+        ControlRequest::QuarantineOutput { output_id, reason } => {
+            let reason = match reason.as_str() {
+                "stop_scan_unproven" => seatloom_core::QuarantineReason::StopScanUnproven,
+                "device_reset" => seatloom_core::QuarantineReason::DeviceReset,
+                "unknown_commit_outcome" => seatloom_core::QuarantineReason::UnknownCommitOutcome,
+                _ => seatloom_core::QuarantineReason::TrustedCoverageUnproven,
+            };
+            engine
+                .lock()
+                .expect("engine lock")
+                .quarantine_output(output_id, reason);
+            ControlResponse::Ok { credential: None }
+        }
+        ControlRequest::ReprobeOutput {
+            output_id,
+            generation,
+        } => {
+            if engine
+                .lock()
+                .expect("engine lock")
+                .reprobe_output(output_id, generation)
+            {
+                ControlResponse::Ok { credential: None }
+            } else {
+                ControlResponse::Err {
+                    error: "invalid".to_string(),
+                }
+            }
+        }
+        ControlRequest::InputRoute {
+            device_id,
+            device_generation,
+            seat_id,
+            seat_generation,
+            route_generation,
+            authorization_generation,
+            trust,
+            kind,
+            challenge_id,
+            challenge_generation,
+        } => {
+            let trust = match trust.as_str() {
+                "trusted" => seatloom_core::InputTrust::Trusted,
+                "ordinary" => seatloom_core::InputTrust::Ordinary,
+                _ => {
+                    return ControlResponse::Err {
+                        error: "invalid".to_string(),
+                    }
+                }
+            };
+            let kind = match kind.as_str() {
+                "pointer" => seatloom_core::InputKind::Pointer,
+                "keyboard" => seatloom_core::InputKind::Keyboard,
+                "touch" => seatloom_core::InputKind::Touch,
+                _ => seatloom_core::InputKind::Other,
+            };
+            let event = seatloom_core::InputEvent {
+                device_id,
+                device_generation,
+                seat_id,
+                seat_generation,
+                route_generation,
+                authorization_generation,
+                trust,
+                kind,
+                challenge_id,
+                challenge_generation,
+            };
+            match engine
+                .lock()
+                .expect("engine lock")
+                .system_mut()
+                .route_input(&event)
+            {
+                seatloom_core::RouteDecision::Routed(target) => ControlResponse::Route {
+                    routed: true,
+                    target: Some(match target {
+                        seatloom_core::RouteTarget::DomainProducer {
+                            domain,
+                            producer_id,
+                            ..
+                        } => format!("domain:{domain}:producer:{producer_id}"),
+                        seatloom_core::RouteTarget::TrustedChallenge { challenge_id, .. } => {
+                            format!("trusted:{challenge_id}")
+                        }
+                    }),
+                    drop_reason: None,
+                },
+                seatloom_core::RouteDecision::Dropped(reason) => ControlResponse::Route {
+                    routed: false,
+                    target: None,
+                    drop_reason: Some(format!("{reason:?}")),
+                },
+            }
+        }
+        ControlRequest::TraceDump => {
+            let engine = engine.lock().expect("engine lock");
+            ControlResponse::Trace {
+                json: engine.trace_json(),
+            }
+        }
         ControlRequest::RevokeDomain { domain, reason } => {
             let reason = Reason::from_name(&reason).unwrap_or(Reason::Unavailable);
             match engine
@@ -557,6 +1047,25 @@ fn handle_control_request(
                 Err(err) => control_error(err),
             }
         }
+        ControlRequest::InputStatus => ControlResponse::Input {
+            enabled: engine.lock().expect("engine lock").input_enabled(),
+        },
+        ControlRequest::TrustedInputPoll => {
+            let current = engine.lock().expect("engine lock").trusted_challenge();
+            let mut events = std::mem::take(&mut *trusted.lock().expect("trusted input lock"));
+            events
+                .retain(|event| current == Some((event.challenge_id, event.challenge_generation)));
+            ControlResponse::TrustedInput { events }
+        }
+    }
+}
+
+fn step_response(step: seatloom_core::LifecycleStep) -> ControlResponse {
+    ControlResponse::Seat {
+        state: step.state.label().to_string(),
+        input_sealed: step.seal_normal_input,
+        quarantined_outputs: Vec::new(),
+        trace_events: 0,
     }
 }
 
@@ -573,4 +1082,79 @@ fn control_error(error: ControlError) -> ControlResponse {
 /// UID a daemon should authorize on its control plane by default.
 pub fn default_authority_uid() -> u32 {
     nix::unistd::getuid().as_raw()
+}
+
+/// Whether device input could be attached at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputStartup {
+    /// libinput opened and the input worker can run.
+    Enabled,
+    /// Input was not requested or the automatic path degraded.
+    Disabled,
+    /// The operator explicitly required libinput and it is unavailable.
+    Fatal,
+}
+
+/// Resolve the startup policy so `--input auto` degradation is an explicit,
+/// observable state rather than a line of log output.
+pub fn input_startup_policy(requested: &str, available: bool) -> InputStartup {
+    if requested == "none" {
+        InputStartup::Disabled
+    } else if available {
+        InputStartup::Enabled
+    } else if requested == "libinput" {
+        InputStartup::Fatal
+    } else {
+        InputStartup::Disabled
+    }
+}
+
+/// Resolve the startup state from the devices libinput actually opened. The
+/// daemon and its tests share this decision so a loaded context with no usable
+/// device cannot be published as enabled input.
+pub fn input_startup_for_devices(requested: &str, devices: usize) -> InputStartup {
+    input_startup_policy(requested, devices > 0)
+}
+
+/// One polling step of the daemon input worker: deliver the events, then
+/// publish the device count libinput currently holds. Tests drive this same
+/// function with a scripted `InputSource`, so removing the publication or
+/// treating a count of zero as available fails them.
+pub fn pump_input(
+    source: &mut dyn InputSource,
+    sink: &DeviceInputSink,
+    engine: &Arc<Mutex<Engine>>,
+    seat_id: u64,
+    timeout: Duration,
+) -> Result<usize, BackendError> {
+    let events = source.poll(timeout)?;
+    for event in &events {
+        let _ = sink.deliver(seat_id, event);
+    }
+    let devices = source.device_count();
+    engine
+        .lock()
+        .expect("engine lock")
+        .set_input_enabled(devices > 0);
+    Ok(devices)
+}
+
+/// Publish the input state on both observable surfaces: the ready file the
+/// service manager waits on and the control-plane status.
+pub fn apply_input_startup(
+    handle: &DaemonHandle,
+    startup: InputStartup,
+    ready_file: Option<&Path>,
+) -> io::Result<()> {
+    let enabled = startup == InputStartup::Enabled;
+    handle
+        .engine()
+        .lock()
+        .expect("engine lock")
+        .set_input_enabled(enabled);
+    if let Some(path) = ready_file {
+        let state = if enabled { "enabled" } else { "disabled" };
+        std::fs::write(path, format!("ready\ninput={state}\n"))?;
+    }
+    Ok(())
 }

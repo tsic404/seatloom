@@ -69,6 +69,17 @@ pub enum EventKind {
         barrier_id: u64,
         reason: Reason,
     },
+    /// Normalized input routed to this producer by the system compositor.
+    Input {
+        device_id: u64,
+        kind: seatloom_protocol::InputEventKind,
+        code: u32,
+        pressed: bool,
+        x: i32,
+        y: i32,
+        contact_id: u32,
+        phase: seatloom_protocol::TouchPhase,
+    },
     /// An asynchronous request failed with a protocol error.
     Error {
         reason: Reason,
@@ -99,6 +110,20 @@ impl Event {
                 Event::from_capabilities_changed(changed, request_id)
             }
             Message::Revoked(revoked) => Event::from_revoked(revoked, request_id),
+            Message::InputEvent(input) => Event {
+                event_id: input.event_id,
+                request_id,
+                kind: EventKind::Input {
+                    device_id: input.device_id,
+                    kind: input.kind,
+                    code: input.code,
+                    pressed: input.pressed,
+                    x: input.x,
+                    y: input.y,
+                    contact_id: input.contact_id,
+                    phase: input.phase,
+                },
+            },
             Message::Error(error) if request_id != 0 => Event {
                 event_id: 0,
                 request_id,
@@ -239,7 +264,8 @@ impl Event {
             } => *request_complete,
             EventKind::OutputsChanged { .. }
             | EventKind::CapabilitiesChanged { .. }
-            | EventKind::Revoked { .. } => false,
+            | EventKind::Revoked { .. }
+            | EventKind::Input { .. } => false,
             EventKind::Error {
                 request_complete, ..
             } => *request_complete,

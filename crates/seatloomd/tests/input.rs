@@ -1,0 +1,715 @@
+use std::collections::VecDeque;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::process;
+use std::time::Duration;
+
+use nix::unistd::getuid;
+use seatloom_core::{
+    pointer_absolute_event, pointer_relative_event, touch_event, BackendError, DeviceEvent,
+    InputKind, InputPayload, InputSource, OutputConfig, SeatConfig, TouchPhase, FOURCC_XR24,
+};
+use seatloom_protocol::{
+    BufferDescriptor, InputEventKind, PlaneDesc, Rect, SubmitBuffer, TouchPhase as WireTouchPhase,
+};
+use seatloom_sdk::{Client, ConnectOptions, EventKind, SdkError};
+use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
+use seatloomd::proc::process_start_time;
+use seatloomd::{
+    apply_input_startup, input_startup_for_devices, pump_input, start, DaemonConfig, DaemonHandle,
+    InputStartup,
+};
+use tempfile::TempDir;
+
+struct Fixture {
+    _dir: TempDir,
+    handle: DaemonHandle,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let seat = SeatConfig {
+        seat_id: 1,
+        outputs: vec![OutputConfig::standard("primary", 320, 240)],
+    };
+    let handle = start(DaemonConfig {
+        producer_socket: dir.path().join("producer.sock"),
+        control_socket: dir.path().join("control.sock"),
+        seat,
+        authority_uid: getuid().as_raw(),
+    })
+    .expect("daemon starts");
+    Fixture { _dir: dir, handle }
+}
+
+fn control_call(stream: &mut UnixStream, request: ControlRequest) -> ControlResponse {
+    write_request(stream, &request).expect("write request");
+    read_response(stream)
+        .expect("read response")
+        .expect("response")
+}
+
+fn grant_and_issue(fixture: &Fixture) -> Vec<u8> {
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    let response = control_call(
+        &mut stream,
+        ControlRequest::GrantLogin {
+            login_instance: 1,
+            login_generation: 1,
+            domain: 1,
+            seat: 1,
+            uid: getuid().as_raw(),
+            authorized_outputs: None,
+        },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }));
+    let pid = process::id();
+    let response = control_call(
+        &mut stream,
+        ControlRequest::IssueCredential {
+            login_instance: 1,
+            login_generation: 1,
+            process_pid: pid,
+            process_start_time: process_start_time(pid).expect("start time"),
+            role: 1,
+            purpose: 1,
+            domain: 1,
+            seat: 1,
+        },
+    );
+    match response {
+        ControlResponse::Ok { credential } => credential.expect("credential"),
+        ControlResponse::Err { error } => panic!("issue failed: {error}"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+/// Present one frame through the real producer socket so the Seat reaches
+/// `desktop` and the ordinary producer route opens.
+fn present_first_frame(client: &Client) {
+    let outputs = client.outputs().expect("outputs");
+    let output = outputs
+        .outputs
+        .iter()
+        .find(|output| output.alias == "primary")
+        .expect("primary output");
+    let capabilities = client
+        .capabilities(output.output_id, output.output_generation)
+        .expect("capabilities");
+    let width = 320u32;
+    let height = 240u32;
+    let stride = width * 4;
+    let file = tempfile::tempfile().expect("temp file");
+    file.set_len(u64::from(stride) * u64::from(height))
+        .expect("size");
+    let descriptor = BufferDescriptor {
+        width,
+        height,
+        fourcc: FOURCC_XR24,
+        modifier: 0,
+        planes: vec![PlaneDesc {
+            fd_slot: 0,
+            offset: 0,
+            stride,
+        }],
+        sync_type: 1,
+    };
+    let buffer = client
+        .register_buffer(&descriptor, &[file.as_fd()])
+        .expect("buffer registered");
+    let (fence_read, fence_write) = nix::unistd::pipe().expect("fence pipe");
+    nix::unistd::write(fence_write.as_fd(), b"x").expect("signal fence");
+    drop(fence_write);
+    let submission = SubmitBuffer {
+        frame_id: 1,
+        output_id: output.output_id,
+        output_generation: output.output_generation,
+        capability_generation: capabilities.capability_generation,
+        buffer_id: buffer.id,
+        buffer_generation: buffer.generation,
+        content_revision: 1,
+        damage: vec![Rect {
+            x: 0,
+            y: 0,
+            width: width as i32,
+            height: height as i32,
+        }],
+        desired_present_time_ns: None,
+        acquire_fence_slot: 0,
+        color_space: output.color_spaces.first().cloned(),
+        transfer_function: output.transfer_functions.first().cloned(),
+        transform: Some(output.transform),
+    };
+    let request = client
+        .submit(submission, fence_read.as_fd())
+        .expect("frame submitted");
+    loop {
+        match client.next_event(Some(Duration::from_secs(5))) {
+            Ok(event) if event.request_id == request => match event.kind {
+                EventKind::Presented { .. } => return,
+                EventKind::Accepted { .. } | EventKind::BufferReusable { .. } => continue,
+                other => panic!("unexpected submission event: {other:?}"),
+            },
+            Ok(_) => continue,
+            Err(err) => panic!("no presented event: {err}"),
+        }
+    }
+}
+
+fn connect_client(fixture: &Fixture, legacy: bool) -> Client {
+    let credential = grant_and_issue(fixture);
+    let mut options = ConnectOptions::new(fixture.handle.producer_path(), credential);
+    if legacy {
+        // The frozen 1.0 client only asked for buffer.v1.
+        options.optional_capabilities = Vec::new();
+        options.required_capabilities = vec!["buffer.v1".to_string()];
+    }
+    Client::connect(options).expect("producer connects")
+}
+
+#[test]
+fn auto_input_unavailable_is_visible_in_ready_file_and_status() {
+    let fixture = fixture();
+    let ready = fixture._dir.path().join("ready");
+
+    apply_input_startup(
+        &fixture.handle,
+        InputStartup::Disabled,
+        Some(ready.as_path()),
+    )
+    .expect("publish disabled input");
+    assert_eq!(
+        std::fs::read_to_string(&ready).expect("ready file"),
+        "ready\ninput=disabled\n"
+    );
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    match control_call(&mut stream, ControlRequest::InputStatus) {
+        ControlResponse::Input { enabled } => assert!(!enabled),
+        other => panic!("expected input status, got {other:?}"),
+    }
+
+    apply_input_startup(
+        &fixture.handle,
+        InputStartup::Enabled,
+        Some(ready.as_path()),
+    )
+    .expect("publish enabled input");
+    assert_eq!(
+        std::fs::read_to_string(&ready).expect("ready file"),
+        "ready\ninput=enabled\n"
+    );
+    match control_call(&mut stream, ControlRequest::InputStatus) {
+        ControlResponse::Input { enabled } => assert!(enabled),
+        other => panic!("expected input status, got {other:?}"),
+    }
+}
+
+#[test]
+fn routed_device_input_reaches_producer_with_ordered_events_and_sequence_ids() {
+    let fixture = fixture();
+    let client = connect_client(&fixture, false);
+    present_first_frame(&client);
+    let producer_id = client.producer().producer_id;
+    let sink = fixture.handle.device_input();
+    assert!(sink
+        .deliver(1, &DeviceEvent::Added { device_id: 77 })
+        .is_none());
+
+    let events = [
+        DeviceEvent::Input {
+            device_id: 77,
+            kind: InputKind::Keyboard,
+            payload: Some(InputPayload::Key {
+                code: 30,
+                pressed: true,
+            }),
+        },
+        DeviceEvent::Input {
+            device_id: 77,
+            kind: InputKind::Pointer,
+            payload: Some(InputPayload::Button {
+                button: 272,
+                pressed: true,
+            }),
+        },
+        pointer_relative_event(77, 12.0, -4.0),
+        pointer_absolute_event(77, 100.0, 200.0),
+        touch_event(77, 5, TouchPhase::Down, 160.0, 120.0),
+        touch_event(77, 5, TouchPhase::Motion, 161.0, 121.0),
+        touch_event(77, 5, TouchPhase::Up, 162.0, 122.0),
+        touch_event(77, 6, TouchPhase::Cancel, 10.0, 20.0),
+    ];
+    for event in &events {
+        let decision = sink.deliver(1, event).expect("routed input");
+        assert!(matches!(
+            decision,
+            seatloom_core::RouteDecision::Routed(seatloom_core::RouteTarget::DomainProducer { .. })
+        ));
+    }
+    let mut received = Vec::new();
+    let mut sequence = Vec::new();
+    while received.len() < events.len() {
+        match client.next_event(Some(Duration::from_secs(5))) {
+            Ok(event) => {
+                assert!(
+                    event.event_id > 0,
+                    "input-phase asynchronous event must carry a sequence id"
+                );
+                sequence.push(event.event_id);
+                if matches!(event.kind, EventKind::Input { .. }) {
+                    received.push(event);
+                }
+            }
+            Err(err) => panic!("input receive failed: {err}"),
+        }
+    }
+    let ids = sequence;
+    for pair in ids.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "input-phase asynchronous events must use consecutive ids"
+        );
+    }
+    let kinds: Vec<EventKind> = received.into_iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Key,
+                code: 30,
+                pressed: true,
+                x: 0,
+                y: 0,
+                contact_id: 0,
+                phase: WireTouchPhase::None,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Button,
+                code: 272,
+                pressed: true,
+                x: 0,
+                y: 0,
+                contact_id: 0,
+                phase: WireTouchPhase::None,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Motion,
+                code: 0,
+                pressed: false,
+                x: 12,
+                y: -4,
+                contact_id: 0,
+                phase: WireTouchPhase::None,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::MotionAbsolute,
+                code: 0,
+                pressed: false,
+                x: 100,
+                y: 200,
+                contact_id: 0,
+                phase: WireTouchPhase::None,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Touch,
+                code: 0,
+                pressed: false,
+                x: 160,
+                y: 120,
+                contact_id: 5,
+                phase: WireTouchPhase::Down,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Touch,
+                code: 0,
+                pressed: false,
+                x: 161,
+                y: 121,
+                contact_id: 5,
+                phase: WireTouchPhase::Motion,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Touch,
+                code: 0,
+                pressed: false,
+                x: 162,
+                y: 122,
+                contact_id: 5,
+                phase: WireTouchPhase::Up,
+            },
+            EventKind::Input {
+                device_id: 77,
+                kind: InputEventKind::Touch,
+                code: 0,
+                pressed: false,
+                x: 10,
+                y: 20,
+                contact_id: 6,
+                phase: WireTouchPhase::Cancel,
+            },
+        ]
+    );
+    {
+        let engine = fixture.handle.engine();
+        let mut engine = engine.lock().expect("engine lock");
+        assert!(
+            engine.take_producer_input(producer_id).is_empty(),
+            "producer input queue must be consumed"
+        );
+        assert!(engine.take_device_input_deliveries().is_empty());
+        assert!(engine.take_trusted_input().is_empty());
+    }
+
+    // Every asynchronous receipt between the last input and Revoked is kept
+    // in arrival order; the connection-wide sequence must not skip an id.
+    let last_input_id = *ids.last().expect("input ids");
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    let response = control_call(
+        &mut stream,
+        ControlRequest::RevokeDomain {
+            domain: 1,
+            reason: "unavailable".to_string(),
+        },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }));
+    let mut tail = vec![last_input_id];
+    loop {
+        match client.next_event(Some(Duration::from_secs(5))) {
+            Ok(event) => {
+                assert!(
+                    event.event_id > 0,
+                    "asynchronous receipt must carry a sequence id"
+                );
+                tail.push(event.event_id);
+                if matches!(event.kind, EventKind::Revoked { .. }) {
+                    break;
+                }
+            }
+            Err(err) => panic!("no revoked event after input: {err}"),
+        }
+    }
+    for pair in tail.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "asynchronous receipts on the connection must be consecutive"
+        );
+    }
+}
+
+#[test]
+fn legacy_client_negotiation_keeps_original_replies_without_input_frames() {
+    let fixture = fixture();
+    let client = connect_client(&fixture, true);
+    present_first_frame(&client);
+    let sink = fixture.handle.device_input();
+    assert!(sink
+        .deliver(1, &DeviceEvent::Added { device_id: 77 })
+        .is_none());
+    assert!(sink
+        .deliver(
+            1,
+            &DeviceEvent::Input {
+                device_id: 77,
+                kind: InputKind::Keyboard,
+                payload: Some(InputPayload::Key {
+                    code: 30,
+                    pressed: true,
+                }),
+            },
+        )
+        .is_some());
+    {
+        let engine = fixture.handle.engine();
+        let mut engine = engine.lock().expect("engine lock");
+        assert!(engine.take_device_input_deliveries().is_empty());
+    }
+
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    let response = control_call(
+        &mut stream,
+        ControlRequest::RevokeDomain {
+            domain: 1,
+            reason: "unavailable".to_string(),
+        },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }));
+    let mut found_revoked = false;
+    for _ in 0..20 {
+        match client.next_event(Some(Duration::from_millis(300))) {
+            Ok(event) => {
+                assert!(
+                    !matches!(event.kind, EventKind::Input { .. }),
+                    "legacy client must not receive kind 26"
+                );
+                if matches!(event.kind, EventKind::Revoked { .. }) {
+                    found_revoked = true;
+                    break;
+                }
+            }
+            Err(SdkError::Timeout) => break,
+            Err(err) => panic!("legacy client read loop failed: {err}"),
+        }
+    }
+    assert!(
+        found_revoked,
+        "legacy client must still receive original replies"
+    );
+}
+
+#[test]
+fn trusted_input_delivers_current_challenge_once_with_lifecycle_fields() {
+    let fixture = fixture();
+    let client = connect_client(&fixture, false);
+    present_first_frame(&client);
+    let sink = fixture.handle.device_input();
+    assert!(sink
+        .deliver(1, &DeviceEvent::Added { device_id: 77 })
+        .is_none());
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    let response = control_call(
+        &mut stream,
+        ControlRequest::SeatLock {
+            trusted_coverage_proven: true,
+            stop_scan_proven: true,
+        },
+    );
+    match response {
+        ControlResponse::Seat { state, .. } => assert_eq!(state, "locked"),
+        other => panic!("expected locked seat, got {other:?}"),
+    }
+    let events = [
+        pointer_absolute_event(77, 150.0, 90.0),
+        touch_event(77, 3, TouchPhase::Down, 40.0, 50.0),
+        touch_event(77, 3, TouchPhase::Cancel, 40.0, 50.0),
+    ];
+    for event in &events {
+        let decision = sink.deliver(1, event).expect("trusted route");
+        assert!(matches!(
+            decision,
+            seatloom_core::RouteDecision::Routed(
+                seatloom_core::RouteTarget::TrustedChallenge { .. }
+            )
+        ));
+    }
+    match control_call(&mut stream, ControlRequest::TrustedInputPoll) {
+        ControlResponse::TrustedInput { events } => {
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0].kind, "motion_absolute");
+            assert_eq!((events[0].x, events[0].y), (150, 90));
+            assert_eq!(events[1].kind, "touch");
+            assert_eq!(events[1].contact_id, 3);
+            assert_eq!(events[1].phase, "down");
+            assert_eq!(events[2].kind, "touch");
+            assert_eq!(events[2].contact_id, 3);
+            assert_eq!(events[2].phase, "cancel");
+            assert!(events[0].challenge_id > 0);
+        }
+        other => panic!("expected trusted input, got {other:?}"),
+    }
+    match control_call(&mut stream, ControlRequest::TrustedInputPoll) {
+        ControlResponse::TrustedInput { events } => {
+            assert!(events.is_empty(), "current challenge delivery happens once")
+        }
+        other => panic!("expected trusted input, got {other:?}"),
+    }
+    let engine = fixture.handle.engine();
+    let mut engine = engine.lock().expect("engine lock");
+    assert!(engine.take_trusted_input().is_empty());
+    assert!(engine.take_device_input_deliveries().is_empty());
+}
+
+#[test]
+fn revoked_or_replaced_challenges_never_release_queued_trusted_input() {
+    #[derive(Clone, Copy)]
+    enum Revocation {
+        Unlock,
+        VtYield,
+        VtResumeReplaced,
+        Quarantine,
+    }
+    for revocation in [
+        Revocation::Unlock,
+        Revocation::VtYield,
+        Revocation::VtResumeReplaced,
+        Revocation::Quarantine,
+    ] {
+        let fixture = fixture();
+        let client = connect_client(&fixture, false);
+        present_first_frame(&client);
+        let sink = fixture.handle.device_input();
+        assert!(sink
+            .deliver(1, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        let mut stream =
+            UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+        let response = control_call(
+            &mut stream,
+            ControlRequest::SeatLock {
+                trusted_coverage_proven: true,
+                stop_scan_proven: true,
+            },
+        );
+        assert!(matches!(response, ControlResponse::Seat { .. }));
+        let key = DeviceEvent::Input {
+            device_id: 77,
+            kind: InputKind::Keyboard,
+            payload: Some(InputPayload::Key {
+                code: 50,
+                pressed: true,
+            }),
+        };
+        assert!(sink.deliver(1, &key).is_some());
+        let response = match revocation {
+            Revocation::Unlock => control_call(
+                &mut stream,
+                ControlRequest::SeatUnlock {
+                    challenge_current: true,
+                },
+            ),
+            Revocation::VtYield => control_call(
+                &mut stream,
+                ControlRequest::SeatVtYield {
+                    trusted_coverage_proven: true,
+                    stop_scan_proven: true,
+                },
+            ),
+            Revocation::VtResumeReplaced => {
+                let _ = control_call(
+                    &mut stream,
+                    ControlRequest::SeatVtYield {
+                        trusted_coverage_proven: true,
+                        stop_scan_proven: true,
+                    },
+                );
+                control_call(
+                    &mut stream,
+                    ControlRequest::SeatVtResume {
+                        device_reprobed: true,
+                        new_device_generation: 2,
+                        target: "locked".to_string(),
+                    },
+                )
+            }
+            Revocation::Quarantine => {
+                let _ = control_call(&mut stream, ControlRequest::SeatGpuReset);
+                control_call(&mut stream, ControlRequest::SeatStatus)
+            }
+        };
+        assert!(matches!(
+            response,
+            ControlResponse::Seat { .. } | ControlResponse::Ok { .. }
+        ));
+        match control_call(&mut stream, ControlRequest::TrustedInputPoll) {
+            ControlResponse::TrustedInput { events } => {
+                assert!(
+                    events.is_empty(),
+                    "revoked challenge input must not be returned"
+                );
+            }
+            other => panic!("expected trusted input, got {other:?}"),
+        }
+        let engine = fixture.handle.engine();
+        let mut engine = engine.lock().expect("engine lock");
+        assert!(engine.take_trusted_input().is_empty());
+    }
+}
+
+struct ScriptedInput {
+    steps: VecDeque<(Vec<DeviceEvent>, usize)>,
+    devices: usize,
+}
+
+impl InputSource for ScriptedInput {
+    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DeviceEvent>, BackendError> {
+        let (events, devices) = self.steps.pop_front().unwrap_or_default();
+        self.devices = devices;
+        Ok(events)
+    }
+
+    fn device_count(&self) -> usize {
+        self.devices
+    }
+}
+
+fn input_status(stream: &mut UnixStream) -> bool {
+    match control_call(stream, ControlRequest::InputStatus) {
+        ControlResponse::Input { enabled } => enabled,
+        other => panic!("expected input status, got {other:?}"),
+    }
+}
+
+#[test]
+fn input_startup_publishes_the_devices_libinput_opened() {
+    let fixture = fixture();
+    let ready = fixture._dir.path().join("ready");
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+
+    // Loaded context, zero devices opened: both surfaces must say unavailable.
+    let startup = input_startup_for_devices("auto", 0);
+    assert_eq!(startup, InputStartup::Disabled);
+    apply_input_startup(&fixture.handle, startup, Some(&ready)).expect("publish startup");
+    assert_eq!(
+        std::fs::read_to_string(&ready).expect("ready file"),
+        "ready\ninput=disabled\n"
+    );
+    assert!(
+        !input_status(&mut stream),
+        "zero opened devices must publish disabled input"
+    );
+
+    // An actually opened device must publish enabled on both surfaces.
+    let startup = input_startup_for_devices("auto", 1);
+    assert_eq!(startup, InputStartup::Enabled);
+    apply_input_startup(&fixture.handle, startup, Some(&ready)).expect("publish startup");
+    assert_eq!(
+        std::fs::read_to_string(&ready).expect("ready file"),
+        "ready\ninput=enabled\n"
+    );
+    assert!(
+        input_status(&mut stream),
+        "an opened device must publish enabled input"
+    );
+
+    // Explicit libinput without a usable device fails instead of degrading.
+    assert_eq!(
+        input_startup_for_devices("libinput", 0),
+        InputStartup::Fatal
+    );
+}
+
+#[test]
+fn input_worker_publishes_device_hotplug_and_last_removal() {
+    let fixture = fixture();
+    let mut source = ScriptedInput {
+        steps: VecDeque::from(vec![
+            (vec![DeviceEvent::Added { device_id: 7 }], 1),
+            (vec![DeviceEvent::Removed { device_id: 7 }], 0),
+        ]),
+        devices: 0,
+    };
+    let sink = fixture.handle.device_input();
+    let engine = fixture.handle.engine();
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    assert!(!input_status(&mut stream), "input starts disabled");
+
+    pump_input(&mut source, &sink, &engine, 1, Duration::ZERO).expect("first pump");
+    assert!(
+        input_status(&mut stream),
+        "the first opened device must publish enabled input"
+    );
+
+    pump_input(&mut source, &sink, &engine, 1, Duration::ZERO).expect("second pump");
+    assert!(
+        !input_status(&mut stream),
+        "removing the last device must publish disabled input"
+    );
+}

@@ -25,13 +25,27 @@ use crate::credential::{
     CredentialClaims, CredentialError, CredentialSigner, MAX_CREDENTIAL_TTL_NS, PURPOSE_DESKTOP,
     ROLE_COMPOSITOR,
 };
+use crate::diagnostic::{EvidenceKind, TraceEvent, TraceName, TraceResult};
+use crate::input::{InputEvent, InputKind, InputPayload, InputTrust, RouteDecision, RouteTarget};
+use crate::input_device::DeviceEvent;
+use crate::ledger::{
+    ConsumerKind, DiscardOutcome, FlipOutcome, FrameMeta, HardwareFlipEvidence, ReaderEvidence,
+    ReuseOutcome, SettleOutcome, TicketLedger, TicketStatus,
+};
 use crate::model::{
     ConfigError, ControlError, DeliveredEvents, DomainId, EngineConfig, IssueRequest, LoginGrant,
     OutputState, PeerIdentity, ProcessVerifier, TicketId, WireMessage, FOURCC_AR24, FOURCC_XR24,
     SYNC_TYPE_FILE,
 };
+use crate::presentation::{
+    select_path, FrameCandidate, OutputCapabilities, OutputFormats, PresentationFlow,
+    PresentationPath, PresentationState,
+};
+use crate::write_gate::QuarantineReason;
 
 pub const SERVER_CAPABILITY: &str = "buffer.v1";
+/// Capability that opts a producer connection into normalized input events.
+pub const INPUT_CAPABILITY: &str = "input.v1";
 pub const MAX_CREDENTIAL_LEN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +68,6 @@ enum BufferPhase {
     Destroyed,
 }
 
-#[derive(Debug, Clone)]
-struct TicketState {
-    frame_id: u64,
-    released: bool,
-}
-
 #[derive(Debug)]
 struct BufferState {
     generation: u32,
@@ -68,19 +76,22 @@ struct BufferState {
     phase: BufferPhase,
     current_frame: Option<u64>,
     release_request_id: Option<u64>,
-    tickets: HashMap<TicketId, TicketState>,
-}
-
-impl BufferState {
-    fn open_tickets(&self) -> bool {
-        self.tickets.values().any(|ticket| !ticket.released)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FramePhase {
     Accepted,
+    Executing,
     Presented,
+}
+
+struct FrameAccept {
+    submit: SubmitBuffer,
+    snapshot_id: u64,
+    path: PresentationPath,
+    layout_generation: u32,
+    device_generation: u32,
+    trusted_layer_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,11 +100,18 @@ struct FrameState {
     snapshot_id: u64,
     output_id: u64,
     output_generation: u32,
+    layout_generation: u32,
+    device_generation: u32,
+    authorization_generation: u32,
     buffer_id: u64,
     buffer_generation: u32,
     request_id: u64,
+    /// Primary scanout ticket, used for protocol correlation.
     ticket_id: TicketId,
+    trace_id: u64,
     phase: FramePhase,
+    trusted_layer_ids: Vec<u64>,
+    flow: PresentationFlow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +132,7 @@ struct Connection {
     buffers: HashMap<u64, BufferState>,
     frames: HashMap<u64, FrameState>,
     queue: VecDeque<u64>,
+    input_events: Vec<DeviceInputDelivery>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +168,23 @@ struct ProducerState {
     last_frame_id: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeviceInputDelivery {
+    Producer {
+        producer_id: u64,
+        device_id: u64,
+        kind: InputKind,
+        payload: Option<InputPayload>,
+    },
+    TrustedChallenge {
+        challenge_id: u64,
+        challenge_generation: u32,
+        device_id: u64,
+        kind: InputKind,
+        payload: Option<InputPayload>,
+    },
+}
+
 #[derive(Debug)]
 struct QuarantinedBuffer {
     descriptor: BufferDescriptor,
@@ -170,12 +206,25 @@ pub struct Engine {
     connections: HashMap<u64, Connection>,
     consumed_credentials: HashSet<[u8; 16]>,
     quarantined: Vec<QuarantinedBuffer>,
+    ledger: TicketLedger,
+    system: crate::system::SystemSeat,
+    device_input_deliveries: Vec<DeviceInputDelivery>,
+    trusted_challenge_inputs: Vec<DeviceInputDelivery>,
+    input_enabled: bool,
     next_connection_id: u64,
     next_producer_id: u64,
     next_buffer_id: u64,
-    next_ticket_id: u64,
     next_snapshot_id: u64,
     next_barrier_id: u64,
+}
+
+fn reader_evidence_kind(kind: ConsumerKind) -> EvidenceKind {
+    match kind {
+        ConsumerKind::Gpu => EvidenceKind::GpuFence,
+        ConsumerKind::Copy => EvidenceKind::CopyComplete,
+        ConsumerKind::Scanout => EvidenceKind::ScanoutComplete,
+        ConsumerKind::Capture => EvidenceKind::CaptureComplete,
+    }
 }
 
 impl Engine {
@@ -200,6 +249,17 @@ impl Engine {
             })
             .collect();
         let seat_id = cfg.seat.seat_id;
+        let system_outputs = cfg
+            .seat
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(index, _)| crate::system::OutputHandle {
+                output_id: index as u64 + 1,
+                output_generation: 1,
+            })
+            .collect();
+        let system = crate::system::SystemSeat::with_clock(seat_id, system_outputs, clock.clone());
         Ok(Engine {
             cfg,
             clock,
@@ -218,10 +278,14 @@ impl Engine {
             connections: HashMap::new(),
             consumed_credentials: HashSet::new(),
             quarantined: Vec::new(),
+            ledger: TicketLedger::new(),
+            system,
+            device_input_deliveries: Vec::new(),
+            trusted_challenge_inputs: Vec::new(),
+            input_enabled: false,
             next_connection_id: 1,
             next_producer_id: 1,
             next_buffer_id: 1,
-            next_ticket_id: 1,
             next_snapshot_id: 1,
             next_barrier_id: 1,
         })
@@ -255,12 +319,399 @@ impl Engine {
         &self.signer
     }
 
+    /// System-side Seat coordinator: lifecycle, input routing, trusted UI,
+    /// write gate quarantine and the versioned diagnostic trace.
+    pub fn system(&self) -> &crate::system::SystemSeat {
+        &self.system
+    }
+
+    pub fn system_mut(&mut self) -> &mut crate::system::SystemSeat {
+        &mut self.system
+    }
+
+    /// Forward a device-session enable/disable transition to the output
+    /// backend. A disabled session must reject new commits until re-probed.
+    pub fn set_session_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.backend.set_session_enabled(enabled)
+    }
+
+    /// Record whether the daemon attached a working device input source.
+    /// Control status exposes this so a degraded `--input auto` start is
+    /// observable instead of living only in a log line.
+    pub fn set_input_enabled(&mut self, enabled: bool) {
+        self.input_enabled = enabled;
+    }
+
+    pub fn input_enabled(&self) -> bool {
+        self.input_enabled
+    }
+
+    /// Connection that owns an active producer, for delivering normalized
+    /// input over the producer socket.
+    pub fn producer_connection(&self, producer_id: u64) -> Option<u64> {
+        self.producers
+            .get(&producer_id)
+            .map(|producer| producer.connection)
+    }
+
+    /// Connection-scoped event sequence, shared by all asynchronous events.
+    /// Input events use the same sequence as presented/reusable/revoked.
+    pub fn allocate_event_id(&mut self, connection: u64) -> Option<u64> {
+        let conn = self.connections.get_mut(&connection)?;
+        conn.event_id += 1;
+        Some(conn.event_id)
+    }
+
+    /// Current trusted challenge bound on this Seat, if any.
+    pub fn trusted_challenge(&self) -> Option<(u64, u32)> {
+        self.system.trusted_challenge()
+    }
+
+    pub fn backend_last_flip(&self) -> Option<crate::backend::FlipCompletion> {
+        self.backend.last_flip()
+    }
+
+    pub fn backend_last_scanout_stop(&self) -> Option<crate::backend::ScanoutStopEvidence> {
+        self.backend.last_scanout_stop()
+    }
+
+    /// Stop scanout on an output and return the backend's kernel-state
+    /// evidence. Callers must not treat the output as stopped without it.
+    pub fn stop_output_scanout(
+        &mut self,
+        output_id: u64,
+    ) -> Result<crate::backend::ScanoutStopEvidence, crate::backend::BackendError> {
+        let generation = self.output_generation(output_id).ok_or_else(|| {
+            crate::backend::BackendError::Unavailable("unknown output".to_string())
+        })?;
+        let evidence = self.backend.stop_scanout(output_id, generation)?;
+        // The physical scanout reader ended, but events for another producer
+        // connection cannot be delivered from this call path. Quarantine those
+        // frames instead of synthesizing a reusable event on the wrong socket.
+        let snapshots: Vec<u64> = self
+            .connections
+            .values()
+            .flat_map(|conn| conn.frames.values())
+            .filter(|frame| frame.output_id == output_id)
+            .map(|frame| frame.snapshot_id)
+            .collect();
+        for snapshot in snapshots {
+            self.ledger.quarantine_frame(snapshot);
+        }
+        Ok(evidence)
+    }
+
+    /// Route a libinput device event into this Seat through the same
+    /// generation and trusted-challenge gate as control-plane input.
+    pub fn route_device_event(
+        &mut self,
+        seat_id: u64,
+        event: &DeviceEvent,
+    ) -> Option<RouteDecision> {
+        if seat_id != self.seat.seat_id {
+            return None;
+        }
+        match event {
+            DeviceEvent::Added { device_id } => {
+                let generation = self.system.device_generation();
+                self.system.bind_device(*device_id, generation);
+                None
+            }
+            DeviceEvent::Removed { device_id } => {
+                self.system.unbind_device(*device_id);
+                None
+            }
+            DeviceEvent::Input {
+                device_id,
+                kind,
+                payload,
+            } => {
+                let state = self.system.state();
+                let trusted = matches!(
+                    state,
+                    crate::lifecycle::SeatState::Greeter
+                        | crate::lifecycle::SeatState::Authenticating
+                        | crate::lifecycle::SeatState::Locked
+                );
+                let challenge_generation =
+                    trusted.then(|| self.system.lifecycle().challenge_generation());
+                let authorization_generation = self
+                    .system
+                    .active_route_producer()
+                    .and_then(|(domain, _)| self.domains.get(&domain))
+                    .map(|domain| domain.authorization_generation)
+                    .unwrap_or(1);
+                let device_generation = self.system.device_generation();
+                let input = InputEvent {
+                    device_id: *device_id,
+                    device_generation,
+                    seat_id,
+                    seat_generation: self.system.lifecycle().seat_generation(),
+                    route_generation: self.system.route_generation(),
+                    authorization_generation,
+                    trust: if trusted {
+                        InputTrust::Trusted
+                    } else {
+                        InputTrust::Ordinary
+                    },
+                    kind: *kind,
+                    challenge_id: challenge_generation.map(u64::from),
+                    challenge_generation,
+                };
+                let decision = self.system.route_input(&input);
+                if let RouteDecision::Routed(target) = &decision {
+                    match target {
+                        RouteTarget::DomainProducer {
+                            producer_id, kind, ..
+                        } => {
+                            let delivery = DeviceInputDelivery::Producer {
+                                producer_id: *producer_id,
+                                device_id: *device_id,
+                                kind: *kind,
+                                payload: *payload,
+                            };
+                            self.device_input_deliveries.push(delivery.clone());
+                            if let Some(producer) = self.producers.get(producer_id) {
+                                if let Some(conn) = self.connections.get_mut(&producer.connection) {
+                                    conn.input_events.push(delivery);
+                                }
+                            }
+                        }
+                        RouteTarget::TrustedChallenge {
+                            challenge_id,
+                            challenge_generation,
+                            kind,
+                            ..
+                        } => {
+                            let delivery = DeviceInputDelivery::TrustedChallenge {
+                                challenge_id: *challenge_id,
+                                challenge_generation: *challenge_generation,
+                                device_id: *device_id,
+                                kind: *kind,
+                                payload: *payload,
+                            };
+                            self.device_input_deliveries.push(delivery.clone());
+                            self.trusted_challenge_inputs.push(delivery);
+                        }
+                    }
+                }
+                Some(decision)
+            }
+        }
+    }
+
+    /// Drain routed device input so the caller can hand it to the producer or
+    /// trusted-challenge recipient identified by the route decision.
+    pub fn take_device_input_deliveries(&mut self) -> Vec<DeviceInputDelivery> {
+        std::mem::take(&mut self.device_input_deliveries)
+    }
+
+    /// Producer-connection input queue for the routed device event.
+    pub fn take_producer_input(&mut self, producer_id: u64) -> Vec<DeviceInputDelivery> {
+        let Some(producer) = self.producers.get(&producer_id) else {
+            return Vec::new();
+        };
+        let Some(conn) = self.connections.get_mut(&producer.connection) else {
+            return Vec::new();
+        };
+        std::mem::take(&mut conn.input_events)
+    }
+
+    /// Trusted-challenge input queue for routed device events.
+    pub fn take_trusted_input(&mut self) -> Vec<DeviceInputDelivery> {
+        std::mem::take(&mut self.trusted_challenge_inputs)
+    }
+
+    /// Show a trusted layer using capabilities probed for this output. The
+    /// control caller cannot assert plane/composition support itself.
+    pub fn show_trusted_layer(
+        &mut self,
+        output_id: u64,
+        kind: crate::trusted_ui::TrustedLayerKind,
+        visible_order: u32,
+        opaque: bool,
+        covers_output: bool,
+    ) -> Result<crate::trusted_ui::TrustedLayer, crate::trusted_ui::TrustedUiError> {
+        let Some(output) = self
+            .seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == output_id)
+        else {
+            return Err(crate::trusted_ui::TrustedUiError::StaleOutputGeneration);
+        };
+        let spec = crate::trusted_ui::TrustedLayerSpec {
+            kind,
+            visible_order,
+            opaque,
+            covers_output,
+            hardware_plane_verified: output.config.plane_composition,
+            composition_verified: output.config.full_system_composition,
+        };
+        self.system
+            .show_trusted_layer(output_id, output.generation, spec)
+    }
+
+    pub fn hide_trusted_layer(
+        &mut self,
+        output_id: u64,
+        layer_id: u64,
+    ) -> Option<crate::trusted_ui::TrustedLayer> {
+        self.system.hide_trusted_layer(output_id, layer_id)
+    }
+
+    fn sync_layout_generation(&mut self) {
+        let layout_generation = self.system.lifecycle().layout_generation();
+        if layout_generation > self.seat.layout_generation {
+            self.seat.layout_generation = layout_generation;
+            self.seat.output_revision += 1;
+        }
+    }
+
+    fn advance_output_generations(&mut self) {
+        for index in 0..self.seat.outputs.len() {
+            self.seat.outputs[index].generation += 1;
+            self.seat.outputs[index].capability_generation += 1;
+            let output_id = self.seat.outputs[index].output_id;
+            let generation = self.seat.outputs[index].generation;
+            self.system.reprobe_output(output_id, generation);
+        }
+        self.seat.output_revision += 1;
+    }
+
+    /// Apply a layout hotplug and make the Engine's layout generation the
+    /// same fact the lifecycle records; old-layout submissions then fail.
+    pub fn hotplug(&mut self, layout_generation: u32) -> crate::lifecycle::LifecycleStep {
+        let before = self.seat.layout_generation;
+        let step = self.system.hotplug(layout_generation);
+        self.sync_layout_generation();
+        if self.seat.layout_generation != before {
+            // A layout change invalidates every current output epoch; old
+            // tickets and trusted layers cannot be reused under the new layout.
+            self.advance_output_generations();
+        }
+        step
+    }
+
+    /// Resume after VT switch. A successful device resume advances output
+    /// generations so old frames cannot present into the new device epoch.
+    pub fn vt_resume(
+        &mut self,
+        proof: crate::lifecycle::DeviceResumeProof,
+        target: crate::lifecycle::ResumeTarget,
+    ) -> crate::lifecycle::LifecycleStep {
+        let step = self.system.vt_resume(proof, target);
+        self.sync_layout_generation();
+        if !step.isolate_outputs && step.reason.is_none() {
+            self.advance_output_generations();
+        }
+        step
+    }
+
+    pub fn resume(
+        &mut self,
+        proof: crate::lifecycle::DeviceResumeProof,
+        target: crate::lifecycle::ResumeTarget,
+    ) -> crate::lifecycle::LifecycleStep {
+        let step = self.system.resume(proof, target);
+        self.sync_layout_generation();
+        if !step.isolate_outputs && step.reason.is_none() {
+            self.advance_output_generations();
+        }
+        step
+    }
+
+    pub fn gpu_reset(&mut self) -> crate::lifecycle::LifecycleStep {
+        self.system.gpu_reset()
+    }
+
+    pub fn device_reset(&mut self) -> crate::lifecycle::LifecycleStep {
+        self.system.device_reset()
+    }
+
+    pub fn trace(&self) -> &crate::diagnostic::DiagnosticTrace {
+        self.system.trace()
+    }
+
+    pub fn trace_json(&self) -> String {
+        self.system.trace_json()
+    }
+
+    pub fn output_generation(&self, output_id: u64) -> Option<u32> {
+        self.seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == output_id)
+            .map(|output| output.generation)
+    }
+
+    pub fn is_output_quarantined(&self, output_id: u64) -> bool {
+        self.output_generation(output_id)
+            .is_some_and(|generation| self.system.is_output_quarantined(output_id, generation))
+    }
+
+    /// Quarantine the current generation of an output and seal ordinary input.
+    pub fn quarantine_output(&mut self, output_id: u64, reason: QuarantineReason) {
+        if let Some(generation) = self.output_generation(output_id) {
+            self.system.quarantine_output(output_id, generation, reason);
+            self.system.seal_input();
+        }
+    }
+
+    /// Re-probe an output into a newer generation; only a newer generation
+    /// leaves quarantine. Old frames and trusted layers stay on the old
+    /// generation and can never present or open input on the new one.
+    pub fn reprobe_output(&mut self, output_id: u64, new_generation: u32) -> bool {
+        let Some(output) = self
+            .seat
+            .outputs
+            .iter_mut()
+            .find(|output| output.output_id == output_id)
+        else {
+            return false;
+        };
+        if new_generation <= output.generation {
+            return false;
+        }
+        output.generation = new_generation;
+        output.capability_generation += 1;
+        self.seat.output_revision += 1;
+        self.system.reprobe_output(output_id, new_generation)
+    }
+
     pub fn ticket_for_frame(&self, connection: u64, frame_id: u64) -> Option<TicketId> {
         self.connections
             .get(&connection)?
             .frames
             .get(&frame_id)
             .map(|frame| frame.ticket_id)
+    }
+
+    /// Reader tickets opened for a frame, with their consumer kind.
+    pub fn tickets_for_frame(
+        &self,
+        connection: u64,
+        frame_id: u64,
+    ) -> Vec<(TicketId, ConsumerKind)> {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+        else {
+            return Vec::new();
+        };
+        self.ledger
+            .tickets_for_frame(frame.snapshot_id)
+            .map(|tickets| {
+                tickets
+                    .iter()
+                    .map(|ticket| (ticket.ticket_id, ticket.consumer_kind))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn quarantined_count(&self) -> usize {
@@ -311,6 +762,7 @@ impl Engine {
                 buffers: HashMap::new(),
                 frames: HashMap::new(),
                 queue: VecDeque::new(),
+                input_events: Vec::new(),
             },
         );
         id
@@ -323,28 +775,41 @@ impl Engine {
         let Some(mut conn) = self.connections.remove(&connection) else {
             return;
         };
+        let mut affected_active_producer = false;
         if let Some(producer_id) = conn.producer_id {
-            if let Some(producer) = self.producers.remove(&producer_id) {
-                if producer.connection == connection
-                    && self
+            if let Some(producer) = self.producers.get(&producer_id).cloned() {
+                if producer.connection == connection {
+                    if self
                         .domains
-                        .get_mut(&producer.domain)
+                        .get(&producer.domain)
                         .is_some_and(|domain| domain.active_producer == Some(producer_id))
-                {
-                    if let Some(domain) = self.domains.get_mut(&producer.domain) {
-                        domain.active_producer = None;
+                    {
+                        affected_active_producer = true;
+                        if let Some(domain) = self.domains.get_mut(&producer.domain) {
+                            domain.active_producer = None;
+                        }
                     }
+                    self.producers.remove(&producer_id);
                 }
             }
         }
         for buffer in conn.buffers.values_mut() {
-            if buffer.open_tickets() {
+            let Some(snapshot) = buffer.current_frame else {
+                continue;
+            };
+            let quarantined = self.ledger.quarantine_frame(snapshot);
+            if !quarantined.is_empty() {
                 self.quarantined.push(QuarantinedBuffer {
                     descriptor: buffer.descriptor.clone(),
                     fds: std::mem::take(&mut buffer.fds),
-                    ticket_ids: buffer.tickets.keys().copied().collect(),
+                    ticket_ids: quarantined,
                 });
             }
+        }
+        // An unactivated or bypassed connection closing must not disturb the
+        // Seat's active compositor/domain.
+        if affected_active_producer {
+            self.system.compositor_disconnected();
         }
     }
 
@@ -396,6 +861,14 @@ impl Engine {
                 authorization_generation: 1,
             },
         );
+        if self.system.state() == crate::lifecycle::SeatState::Checking {
+            self.system.startup_checked(true, true);
+        }
+        if self.system.state() == crate::lifecycle::SeatState::Greeter {
+            self.system.auth_started();
+            self.system
+                .auth_succeeded(u64::from(grant.login_generation), grant.domain);
+        }
         Ok(())
     }
 
@@ -470,6 +943,8 @@ impl Engine {
         let producer_id = domain_state.active_producer.take();
         let barrier_id = self.next_barrier_id;
         self.next_barrier_id += 1;
+        // Revocation seals new ordinary input before any old ticket settles.
+        self.system.seal_input();
         let Some(producer_id) = producer_id else {
             return Ok(Vec::new());
         };
@@ -478,76 +953,35 @@ impl Engine {
         };
         producer.revoked = true;
         let connection = producer.connection;
-        let Some(conn) = self.connections.get_mut(&connection) else {
-            return Ok(Vec::new());
+        let (mut events, live_frames) = {
+            let Some(conn) = self.connections.get_mut(&connection) else {
+                return Ok(Vec::new());
+            };
+            conn.phase = Phase::Revoked;
+            conn.event_id += 1;
+            let events = vec![WireMessage {
+                message: Message::Revoked(Revoked {
+                    event_id: conn.event_id,
+                    domain_id: domain,
+                    authorization_generation,
+                    barrier_id,
+                    reason,
+                }),
+                request_id: 0,
+                generation: conn.generation,
+            }];
+            let live_frames: Vec<u64> = conn
+                .frames
+                .values()
+                .filter(|frame| frame.phase != FramePhase::Presented)
+                .map(|frame| frame.frame_id)
+                .collect();
+            (events, live_frames)
         };
-        conn.phase = Phase::Revoked;
-        let events = vec![WireMessage {
-            message: Message::Revoked(Revoked {
-                event_id: {
-                    conn.event_id += 1;
-                    conn.event_id
-                },
-                domain_id: domain,
-                authorization_generation,
-                barrier_id,
-                reason,
-            }),
-            request_id: 0,
-            generation: conn.generation,
-        }];
-        let frame_ids: Vec<u64> = conn
-            .frames
-            .values()
-            .filter(|frame| frame.phase == FramePhase::Accepted)
-            .map(|frame| frame.frame_id)
-            .collect();
-        let mut events = events;
-        for frame_id in frame_ids {
-            let Some(frame) = conn.frames.get(&frame_id).cloned() else {
-                continue;
-            };
-            let event_id = {
-                conn.event_id += 1;
-                conn.event_id
-            };
-            events.push(WireMessage {
-                message: Message::Discarded(Discarded {
-                    event_id,
-                    frame_id,
-                    snapshot_id: frame.snapshot_id,
-                    reason: DiscardReason::Revoked,
-                    request_complete: false,
-                }),
-                request_id: frame.request_id,
-                generation: conn.generation,
-            });
-            conn.queue.retain(|queued| *queued != frame_id);
-            conn.frames.remove(&frame_id);
-            if let Some(buffer) = conn.buffers.get_mut(&frame.buffer_id) {
-                buffer.current_frame = None;
-                if let Some(ticket) = buffer.tickets.get_mut(&frame.ticket_id) {
-                    ticket.released = true;
-                }
-            }
-            events.push(WireMessage {
-                message: Message::BufferReusable(BufferReusable {
-                    event_id: {
-                        conn.event_id += 1;
-                        conn.event_id
-                    },
-                    frame_id,
-                    snapshot_id: frame.snapshot_id,
-                    buffer_id: frame.buffer_id,
-                    buffer_generation: frame.buffer_generation,
-                    ticket_id: frame.ticket_id,
-                    reason: seatloom_protocol::ReuseReason::AllReadersReleased,
-                    request_complete: true,
-                }),
-                request_id: frame.request_id,
-                generation: conn.generation,
-            });
-            conn.outstanding.remove(&frame.request_id);
+        // Frames handed to the backend are executing or presented; revocation
+        // never releases their in-flight reader tickets.
+        for frame_id in live_frames {
+            events.extend(self.quarantine_frame(connection, frame_id, DiscardReason::Revoked));
         }
         Ok(vec![DeliveredEvents { connection, events }])
     }
@@ -604,8 +1038,9 @@ impl Engine {
         }
     }
 
-    /// Force presentation of a queued frame with caller-supplied presentation
-    /// evidence. Used when the backend reported `Queued`.
+    /// Confirm a queued frame's flip from real presentation evidence. A frame
+    /// only becomes `PRESENTED` from a confirmed flip for the current output
+    /// generation; unknown or stale evidence presents nothing.
     pub fn present_queued_frame(
         &mut self,
         connection: u64,
@@ -613,147 +1048,189 @@ impl Engine {
         output_frame_id: u64,
         monotonic_time_ns: u64,
     ) -> Vec<WireMessage> {
-        let Some(conn) = self.connections.get_mut(&connection) else {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+        else {
             return Vec::new();
         };
-        let Some(frame) = conn.frames.get_mut(&frame_id) else {
-            return Vec::new();
-        };
-        if frame.phase != FramePhase::Accepted {
-            return Vec::new();
-        }
-        frame.phase = FramePhase::Presented;
-        let event_id = {
-            conn.event_id += 1;
-            conn.event_id
-        };
-        let request_id = frame.request_id;
-        let snapshot_id = frame.snapshot_id;
-        let output_id = frame.output_id;
-        let output_generation = frame.output_generation;
-        conn.queue.retain(|queued| *queued != frame_id);
-        vec![WireMessage {
-            message: Message::Presented(seatloom_protocol::Presented {
-                event_id,
-                frame_id,
-                snapshot_id,
-                output_id,
-                output_generation,
-                output_frame_id,
-                monotonic_time_ns,
-                request_complete: false,
-            }),
-            request_id,
-            generation: conn.generation,
-        }]
+        let layer_ids = frame.trusted_layer_ids.clone();
+        let submission_sequence = frame.snapshot_id;
+        self.present_queued_frame_with_evidence(
+            connection,
+            frame_id,
+            output_frame_id,
+            monotonic_time_ns,
+            layer_ids,
+            submission_sequence,
+        )
+    }
+
+    /// Confirm a queued frame with the plane/layer set and commit sequence the
+    /// backend actually observed. A mismatched set or sequence is rejected.
+    pub fn present_queued_frame_with_evidence(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        output_frame_id: u64,
+        monotonic_time_ns: u64,
+        layer_ids: Vec<u64>,
+        submission_sequence: u64,
+    ) -> Vec<WireMessage> {
+        self.record_flip(
+            connection,
+            frame_id,
+            output_frame_id,
+            monotonic_time_ns,
+            layer_ids,
+            submission_sequence,
+        )
     }
 
     /// Complete one reader ticket. When the frame's last ticket settles, the
     /// submit request completes and a reusable (or destroyed) event follows.
+    /// Settle one reader ticket with evidence matching its consumer kind.
+    /// Storage becomes reusable only when the ledger reports every reader
+    /// released after a confirmed flip.
     pub fn complete_ticket(&mut self, ticket_id: TicketId) -> Vec<WireMessage> {
-        let Some((connection, buffer_id)) = self.connection_with_buffer_ticket(ticket_id) else {
+        let Some(ticket) = self.ledger.ticket(ticket_id).cloned() else {
             return Vec::new();
         };
-        let Some(conn) = self.connections.get_mut(&connection) else {
+        let evidence = match ticket.consumer_kind {
+            ConsumerKind::Gpu => ReaderEvidence::GpuComplete,
+            ConsumerKind::Copy => ReaderEvidence::CopyComplete,
+            ConsumerKind::Scanout => ReaderEvidence::ScanoutComplete,
+            ConsumerKind::Capture => ReaderEvidence::CaptureComplete,
+        };
+        let now = self.clock.mono_ns();
+        let settled = self
+            .ledger
+            .settle_reader(ticket_id, evidence, ticket.output_generation, now);
+        let SettleOutcome::Settled {
+            frame_id: snapshot,
+            consumer_kind,
+            all_readers_released,
+        } = settled
+        else {
             return Vec::new();
         };
-        let release_info = {
-            let Some(buffer) = conn.buffers.get_mut(&buffer_id) else {
-                return Vec::new();
-            };
-            let Some(ticket) = buffer.tickets.get_mut(&ticket_id) else {
-                return Vec::new();
-            };
-            if ticket.released {
-                return Vec::new();
-            }
-            ticket.released = true;
-            let frame_id = ticket.frame_id;
-            let last_ticket = buffer.tickets.values().all(|ticket| ticket.released);
-            let frame = conn.frames.get(&frame_id).cloned();
-            let buffer_phase = buffer.phase;
-            let buffer_generation = buffer.generation;
-            (
-                frame_id,
-                last_ticket,
-                frame,
-                buffer_phase,
-                buffer_generation,
-            )
+        let Some((connection, wire_frame_id)) = self.find_frame_by_snapshot(snapshot) else {
+            return Vec::new();
         };
-        let (frame_id, last_ticket, frame, buffer_phase, buffer_generation) = release_info;
-        if !last_ticket {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&wire_frame_id))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let release_event = TraceEvent::new(
+            self.clock.mono_ns(),
+            frame.trace_id,
+            TraceName::TicketReleased,
+        )
+        .with_request(frame.request_id, None)
+        .with_frame(wire_frame_id, Some(snapshot))
+        .with_output(frame.output_id, frame.output_generation, None)
+        .with_ticket(ticket_id, consumer_kind)
+        .with_result(TraceResult::Ok)
+        .with_evidence(reader_evidence_kind(consumer_kind));
+        let _ = self.system.record_event(release_event);
+        if !all_readers_released {
             return Vec::new();
         }
-        let Some(frame) = frame else {
+        if let Some(flow) = self
+            .connections
+            .get_mut(&connection)
+            .and_then(|conn| conn.frames.get_mut(&wire_frame_id))
+            .map(|frame| &mut frame.flow)
+        {
+            let _ = flow.advance(PresentationState::ReadersSettled);
+        }
+        let settled_event = TraceEvent::new(
+            self.clock.mono_ns(),
+            frame.trace_id,
+            TraceName::FrameReadersSettled,
+        )
+        .with_request(frame.request_id, None)
+        .with_frame(wire_frame_id, Some(snapshot))
+        .with_output(frame.output_id, frame.output_generation, None)
+        .with_transition("readers_settled")
+        .with_result(TraceResult::Ok)
+        .with_evidence(reader_evidence_kind(consumer_kind));
+        let _ = self.system.record_event(settled_event);
+        if self.ledger.reuse_outcome(snapshot) != ReuseOutcome::Reusable
+            || frame.phase != FramePhase::Presented
+        {
             return Vec::new();
-        };
+        }
+        if let Some(flow) = self
+            .connections
+            .get_mut(&connection)
+            .and_then(|conn| conn.frames.get_mut(&wire_frame_id))
+            .map(|frame| &mut frame.flow)
+        {
+            let _ = flow.advance(PresentationState::Reusable);
+        }
         let mut events = Vec::new();
-        if frame.phase == FramePhase::Presented {
-            let event_id = {
-                conn.event_id += 1;
-                conn.event_id
-            };
-            if let Some(buffer) = conn.buffers.get_mut(&buffer_id) {
-                buffer.current_frame = None;
-            }
+        if let Some(conn) = self.connections.get_mut(&connection) {
+            conn.event_id += 1;
             events.push(WireMessage {
                 message: Message::BufferReusable(BufferReusable {
-                    event_id,
-                    frame_id,
+                    event_id: conn.event_id,
+                    frame_id: wire_frame_id,
                     snapshot_id: frame.snapshot_id,
-                    buffer_id,
+                    buffer_id: frame.buffer_id,
                     buffer_generation: frame.buffer_generation,
-                    ticket_id,
+                    ticket_id: frame.ticket_id,
                     reason: seatloom_protocol::ReuseReason::AllReadersReleased,
                     request_complete: true,
                 }),
                 request_id: frame.request_id,
                 generation: conn.generation,
             });
+            if let Some(buffer) = conn.buffers.get_mut(&frame.buffer_id) {
+                buffer.current_frame = None;
+            }
             conn.outstanding.remove(&frame.request_id);
-            conn.frames.remove(&frame_id);
-        }
-        if buffer_phase == BufferPhase::Retiring {
-            let event_id = {
-                conn.event_id += 1;
-                conn.event_id
-            };
-            let Some(buffer) = conn.buffers.get_mut(&buffer_id) else {
-                return events;
-            };
-            if buffer.open_tickets() {
-                return events;
-            }
-            let release_request_id = buffer.release_request_id.take().unwrap_or(0);
-            buffer.phase = BufferPhase::Destroyed;
-            buffer.fds.clear();
-            events.push(WireMessage {
-                message: Message::BufferDestroyed(BufferDestroyed {
-                    event_id,
-                    buffer_id,
-                    buffer_generation,
-                    request_complete: true,
-                }),
-                request_id: release_request_id,
-                generation: conn.generation,
-            });
-            if release_request_id != 0 {
-                conn.outstanding.remove(&release_request_id);
-            }
-        }
-        events
-    }
-
-    fn connection_with_buffer_ticket(&self, ticket_id: TicketId) -> Option<(u64, u64)> {
-        for (connection, conn) in self.connections.iter() {
-            for (buffer_id, buffer) in conn.buffers.iter() {
-                if buffer.tickets.contains_key(&ticket_id) {
-                    return Some((*connection, *buffer_id));
+            conn.frames.remove(&wire_frame_id);
+            if let Some(buffer) = conn.buffers.get_mut(&frame.buffer_id) {
+                if buffer.phase == BufferPhase::Retiring {
+                    let release_request_id = buffer.release_request_id.take().unwrap_or(0);
+                    buffer.phase = BufferPhase::Destroyed;
+                    buffer.fds.clear();
+                    conn.event_id += 1;
+                    events.push(WireMessage {
+                        message: Message::BufferDestroyed(BufferDestroyed {
+                            event_id: conn.event_id,
+                            buffer_id: frame.buffer_id,
+                            buffer_generation: frame.buffer_generation,
+                            request_complete: true,
+                        }),
+                        request_id: release_request_id,
+                        generation: conn.generation,
+                    });
+                    if release_request_id != 0 {
+                        conn.outstanding.remove(&release_request_id);
+                    }
                 }
             }
         }
-        None
+        let reusable_trace = TraceEvent::new(
+            self.clock.mono_ns(),
+            frame.trace_id,
+            TraceName::BufferReusable,
+        )
+        .with_request(frame.request_id, None)
+        .with_frame(frame.frame_id, Some(frame.snapshot_id))
+        .with_output(frame.output_id, frame.output_generation, None)
+        .with_ticket(frame.ticket_id, ConsumerKind::Scanout)
+        .with_result(TraceResult::Ok);
+        let _ = self.system.record_event(reusable_trace);
+        self.ledger.remove_frame(snapshot);
+        events
     }
 
     fn handle_hello(&mut self, connection: u64, request_id: u64, hello: Hello) -> HandleOutcome {
@@ -777,7 +1254,7 @@ impl Engine {
             };
         };
         for required in &hello.required {
-            if required != SERVER_CAPABILITY {
+            if required != SERVER_CAPABILITY && required != INPUT_CAPABILITY {
                 return HandleOutcome {
                     out: vec![self.wire(
                         connection,
@@ -791,16 +1268,17 @@ impl Engine {
                 };
             }
         }
-        let offered = hello
-            .required
-            .iter()
-            .chain(hello.optional.iter())
-            .any(|capability| capability == SERVER_CAPABILITY);
-        let capabilities = if offered {
-            vec![SERVER_CAPABILITY.to_string()]
-        } else {
-            Vec::new()
-        };
+        let mut capabilities = Vec::new();
+        for capability in [SERVER_CAPABILITY, INPUT_CAPABILITY] {
+            if hello
+                .required
+                .iter()
+                .chain(hello.optional.iter())
+                .any(|offered| offered == capability)
+            {
+                capabilities.push(capability.to_string());
+            }
+        }
         let generation = self.connection_generation(connection);
         if let Some(conn) = self.connections.get_mut(&connection) {
             conn.phase = Phase::Negotiated;
@@ -920,6 +1398,7 @@ impl Engine {
             conn.phase = Phase::Active;
             conn.producer_id = Some(producer_id);
         }
+        self.system.producer_activated(true);
         HandleOutcome {
             out: vec![WireMessage {
                 message: Message::ProducerActive(ProducerActive {
@@ -1122,7 +1601,6 @@ impl Engine {
                     phase: BufferPhase::Active,
                     current_frame: None,
                     release_request_id: None,
-                    tickets: HashMap::new(),
                 },
             );
         }
@@ -1197,77 +1675,95 @@ impl Engine {
             return self.request_error(connection, request_id, Reason::Unavailable, "not active");
         }
         let max_outstanding = self.cfg.max_outstanding_requests;
-        let outcome: Result<Vec<WireMessage>, (Reason, &'static str)> = {
-            let Some(conn) = self.connections.get_mut(&connection) else {
+        let validation: Result<(), (Reason, &'static str)> = {
+            let Some(conn) = self.connections.get(&connection) else {
                 return HandleOutcome {
                     out: Vec::new(),
                     close: true,
                 };
             };
-            (|| {
-                if conn.outstanding.contains_key(&request_id) {
-                    return Err((Reason::Conflict, "request in flight"));
-                }
-                if conn.outstanding.len() >= max_outstanding {
-                    return Err((Reason::Backpressure, "too many requests"));
-                }
-                let Some(buffer) = conn.buffers.get_mut(&release.buffer_id) else {
-                    return Err((Reason::Unavailable, "buffer unavailable"));
-                };
-                if buffer.generation != release.buffer_generation {
-                    return Err((Reason::Unavailable, "buffer generation stale"));
-                }
-                match buffer.phase {
-                    BufferPhase::Destroyed => {
-                        return Err((Reason::Unavailable, "buffer destroyed"))
+            if conn.outstanding.contains_key(&request_id) {
+                Err((Reason::Conflict, "request in flight"))
+            } else if conn.outstanding.len() >= max_outstanding {
+                Err((Reason::Backpressure, "too many requests"))
+            } else {
+                match conn.buffers.get(&release.buffer_id) {
+                    None => Err((Reason::Unavailable, "buffer unavailable")),
+                    Some(buffer) if buffer.generation != release.buffer_generation => {
+                        Err((Reason::Unavailable, "buffer generation stale"))
                     }
-                    BufferPhase::Retiring => return Err((Reason::Conflict, "already retiring")),
-                    BufferPhase::Active => {}
+                    Some(buffer) => match buffer.phase {
+                        BufferPhase::Destroyed => Err((Reason::Unavailable, "buffer destroyed")),
+                        BufferPhase::Retiring => Err((Reason::Conflict, "already retiring")),
+                        BufferPhase::Active => Ok(()),
+                    },
                 }
-                buffer.phase = BufferPhase::Retiring;
-                buffer.release_request_id = Some(request_id);
-                conn.outstanding
-                    .insert(request_id, Pending::Release(release.buffer_id));
-                let mut events = vec![WireMessage {
-                    message: Message::BufferRetired(BufferRetired {
-                        event_id: {
-                            conn.event_id += 1;
-                            conn.event_id
-                        },
-                        buffer_id: release.buffer_id,
-                        buffer_generation: buffer.generation,
-                        request_complete: false,
-                    }),
-                    request_id,
-                    generation: conn.generation,
-                }];
-                if !buffer.open_tickets() {
-                    buffer.phase = BufferPhase::Destroyed;
-                    buffer.fds.clear();
-                    conn.outstanding.remove(&request_id);
-                    events.push(WireMessage {
-                        message: Message::BufferDestroyed(BufferDestroyed {
-                            event_id: {
-                                conn.event_id += 1;
-                                conn.event_id
-                            },
-                            buffer_id: release.buffer_id,
-                            buffer_generation: buffer.generation,
-                            request_complete: true,
-                        }),
-                        request_id,
-                        generation: conn.generation,
-                    });
-                }
-                Ok(events)
-            })()
+            }
         };
-        match outcome {
-            Ok(events) => HandleOutcome {
-                out: events,
+        if let Err((reason, detail)) = validation {
+            return self.request_error(connection, request_id, reason, detail);
+        }
+        let has_open = {
+            let Some(conn) = self.connections.get(&connection) else {
+                return HandleOutcome {
+                    out: Vec::new(),
+                    close: true,
+                };
+            };
+            buffer_has_open_tickets(conn, &self.ledger, release.buffer_id)
+        };
+        let Some(conn) = self.connections.get_mut(&connection) else {
+            return HandleOutcome {
+                out: Vec::new(),
+                close: true,
+            };
+        };
+        let generation = conn.generation;
+        let Some(buffer) = conn.buffers.get_mut(&release.buffer_id) else {
+            return HandleOutcome {
+                out: Vec::new(),
                 close: false,
-            },
-            Err((reason, detail)) => self.request_error(connection, request_id, reason, detail),
+            };
+        };
+        let buffer_generation = buffer.generation;
+        buffer.phase = BufferPhase::Retiring;
+        buffer.release_request_id = Some(request_id);
+        conn.outstanding
+            .insert(request_id, Pending::Release(release.buffer_id));
+        conn.event_id += 1;
+        let mut events = vec![WireMessage {
+            message: Message::BufferRetired(BufferRetired {
+                event_id: conn.event_id,
+                buffer_id: release.buffer_id,
+                buffer_generation,
+                request_complete: false,
+            }),
+            request_id,
+            generation,
+        }];
+        if !has_open {
+            let buffer = conn
+                .buffers
+                .get_mut(&release.buffer_id)
+                .expect("validated buffer");
+            buffer.phase = BufferPhase::Destroyed;
+            buffer.fds.clear();
+            conn.outstanding.remove(&request_id);
+            conn.event_id += 1;
+            events.push(WireMessage {
+                message: Message::BufferDestroyed(BufferDestroyed {
+                    event_id: conn.event_id,
+                    buffer_id: release.buffer_id,
+                    buffer_generation,
+                    request_complete: true,
+                }),
+                request_id,
+                generation,
+            });
+        }
+        HandleOutcome {
+            out: events,
+            close: false,
         }
     }
 
@@ -1387,68 +1883,169 @@ impl Engine {
         };
         let Err((reason, detail)) = validated else {
             let frame_id = submit.frame_id;
+            let acquire_ready = fds.len() == 1 && fence_is_ready(fds[0].as_fd());
             let descriptor_width = self
                 .connection_buffer_width(connection, submit.buffer_id)
                 .unwrap_or(0);
             let descriptor_height = self
                 .connection_buffer_height(connection, submit.buffer_id)
                 .unwrap_or(0);
+            // Path selection and the end-point write gate run for the current
+            // output generation and frame before the backend sees anything.
+            let (path, trusted_layer_ids) = match self.select_frame_path(
+                connection,
+                &submit,
+                descriptor_width,
+                descriptor_height,
+                acquire_ready,
+            ) {
+                Ok(selected) => selected,
+                Err((reason, detail, isolate)) => {
+                    if isolate {
+                        self.isolate_output(submit.output_id, submit.output_generation);
+                    }
+                    return self.request_error(connection, request_id, reason, detail);
+                }
+            };
             let snapshot_id = self.next_snapshot_id;
             self.next_snapshot_id += 1;
-            let ticket_id = self.next_ticket_id;
-            self.next_ticket_id += 1;
-            let decision = self.backend.submit(&BackendFrame {
+            let layout_generation = self.seat.layout_generation;
+            let device_generation = self.system.device_generation();
+            let output_id = submit.output_id;
+            let output_generation = submit.output_generation;
+            let buffer_id = submit.buffer_id;
+            let buffer_generation = submit.buffer_generation;
+            let content_revision = submit.content_revision;
+            let Some(buffer_descriptor) = self
+                .connections
+                .get(&connection)
+                .and_then(|conn| conn.buffers.get(&buffer_id))
+                .map(|buffer| buffer.descriptor.clone())
+            else {
+                return self.request_error(
+                    connection,
+                    request_id,
+                    Reason::Unavailable,
+                    "buffer unavailable",
+                );
+            };
+            let trusted_layers: Vec<crate::backend::TrustedLayerDescriptor> = self
+                .system
+                .trusted_layers(output_id)
+                .into_iter()
+                .map(|layer| crate::backend::TrustedLayerDescriptor {
+                    layer_id: layer.layer_id,
+                    kind: layer.kind,
+                    visible_order: layer.visible_order,
+                    opaque: layer.opaque,
+                    covers_output: layer.covers_output,
+                })
+                .collect();
+            // Ticketing starts before the backend can observe the storage.
+            let (mut events, ticket_ids) = self.accept_frame(
+                connection,
+                request_id,
+                FrameAccept {
+                    submit,
+                    snapshot_id,
+                    path,
+                    layout_generation,
+                    device_generation,
+                    trusted_layer_ids: trusted_layer_ids.clone(),
+                },
+            );
+            let backend_frame = BackendFrame {
                 frame_id,
                 snapshot_id,
-                output_id: submit.output_id,
-                output_generation: submit.output_generation,
-                buffer_id: submit.buffer_id,
-                buffer_generation: submit.buffer_generation,
+                output_id,
+                output_generation,
+                layout_generation,
+                device_generation,
+                buffer_id,
+                buffer_generation,
                 width: descriptor_width,
                 height: descriptor_height,
-                content_revision: submit.content_revision,
-            });
-            match decision {
-                BackendDecision::Rejected(reason) => {
+                content_revision,
+                path,
+                descriptor: buffer_descriptor,
+                trusted_layer_ids,
+                trusted_layers,
+            };
+            let decision = {
+                let Some(storage_buffer) = self
+                    .connections
+                    .get(&connection)
+                    .and_then(|conn| conn.buffers.get(&buffer_id))
+                else {
                     return self.request_error(
                         connection,
                         request_id,
-                        reason,
-                        "backend rejected frame",
+                        Reason::Unavailable,
+                        "buffer storage unavailable",
                     );
+                };
+                let storage: Vec<BorrowedFd<'_>> =
+                    storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
+                self.backend.submit(&backend_frame, &storage)
+            };
+            match decision {
+                BackendDecision::Rejected(backend_reason) => {
+                    events.extend(self.discard_frame(
+                        connection,
+                        frame_id,
+                        DiscardReason::Rejected,
+                        Some(backend_reason),
+                    ));
                 }
                 BackendDecision::Queued => {
-                    return HandleOutcome {
-                        out: self.accept_frame(
-                            connection,
-                            request_id,
-                            submit,
-                            snapshot_id,
-                            ticket_id,
-                        ),
-                        close: false,
-                    };
+                    self.begin_execution(connection, frame_id, path);
                 }
-                BackendDecision::Presented {
+                BackendDecision::Presented(crate::backend::FlipEvidence::FlipConfirmed {
                     output_frame_id,
                     monotonic_time_ns,
-                } => {
-                    let mut events =
-                        self.accept_frame(connection, request_id, submit, snapshot_id, ticket_id);
-                    let presented = self.emit_presented(
+                    scanout_complete,
+                    gpu_complete,
+                    layer_ids,
+                    submission_sequence,
+                }) => {
+                    self.begin_execution(connection, frame_id, path);
+                    events.extend(self.record_flip(
                         connection,
                         frame_id,
                         output_frame_id,
                         monotonic_time_ns,
-                    );
-                    events.push(presented);
-                    events.extend(self.complete_ticket(ticket_id));
-                    return HandleOutcome {
-                        out: events,
-                        close: false,
-                    };
+                        layer_ids,
+                        submission_sequence,
+                    ));
+                    for ticket_id in ticket_ids {
+                        let Some(ticket) = self.ledger.ticket(ticket_id) else {
+                            continue;
+                        };
+                        let settle = match ticket.consumer_kind {
+                            ConsumerKind::Scanout => scanout_complete,
+                            _ => gpu_complete,
+                        };
+                        if settle {
+                            events.extend(self.complete_ticket(ticket_id));
+                        }
+                    }
+                }
+                BackendDecision::Presented(_) | BackendDecision::Uncertain(_) => {
+                    self.begin_execution(connection, frame_id, path);
+                    // Non-flip or unknown commit evidence (TEST_ONLY, Worker
+                    // completion, protocol acknowledgement, flip timeout) must
+                    // never be reported as presented; isolate, never reuse.
+                    events.extend(self.quarantine_frame(
+                        connection,
+                        frame_id,
+                        DiscardReason::Rejected,
+                    ));
                 }
             }
+            return HandleOutcome {
+                out: events,
+                close: false,
+            };
         };
         self.request_error(connection, request_id, reason, detail)
     }
@@ -1471,10 +2068,16 @@ impl Engine {
         &mut self,
         connection: u64,
         request_id: u64,
-        submit: SubmitBuffer,
-        snapshot_id: u64,
-        ticket_id: TicketId,
-    ) -> Vec<WireMessage> {
+        accept: FrameAccept,
+    ) -> (Vec<WireMessage>, Vec<TicketId>) {
+        let FrameAccept {
+            submit,
+            snapshot_id,
+            path,
+            layout_generation,
+            device_generation,
+            trusted_layer_ids,
+        } = accept;
         let producer_id = self
             .connections
             .get(&connection)
@@ -1483,18 +2086,77 @@ impl Engine {
         if let Some(producer) = self.producers.get_mut(&producer_id) {
             producer.last_frame_id = submit.frame_id;
         }
+        let Some(conn) = self.connections.get(&connection) else {
+            return (Vec::new(), Vec::new());
+        };
+        let producer_generation = self
+            .producers
+            .get(&conn.producer_id.unwrap_or(0))
+            .map(|_| producer_id as u32)
+            .unwrap_or(0);
+        let authorization_generation = self
+            .producers
+            .get(&conn.producer_id.unwrap_or(0))
+            .and_then(|producer| self.domains.get(&producer.domain))
+            .map(|domain| domain.authorization_generation)
+            .unwrap_or(1);
+        let meta = FrameMeta {
+            frame_id: snapshot_id,
+            snapshot_id,
+            output_id: submit.output_id,
+            output_generation: submit.output_generation,
+            layout_generation,
+            producer_generation,
+            authorization_generation,
+            device_generation,
+            buffer_generation: submit.buffer_generation,
+            trusted_layer_ids: trusted_layer_ids.clone(),
+        };
+        let now = self.clock.mono_ns();
+        let Ok(tickets) = self.ledger.accept_frame(meta, path.readers(), now) else {
+            return (Vec::new(), Vec::new());
+        };
+        let ticket_ids: Vec<TicketId> = tickets.iter().map(|ticket| ticket.ticket_id).collect();
+        let scanout_ticket = tickets
+            .iter()
+            .find(|ticket| ticket.consumer_kind == ConsumerKind::Scanout)
+            .map(|ticket| ticket.ticket_id)
+            .or_else(|| ticket_ids.first().copied())
+            .unwrap_or(0);
+        let trace_id = self.system.next_trace_id();
+        let accepted_trace = TraceEvent::new(now, trace_id, TraceName::FrameAccepted)
+            .with_request(request_id, None)
+            .with_frame(submit.frame_id, Some(snapshot_id))
+            .with_output(
+                submit.output_id,
+                submit.output_generation,
+                Some(submit.capability_generation),
+            )
+            .with_transition("snapshot_ready")
+            .with_result(TraceResult::Accepted)
+            .with_evidence(EvidenceKind::ProtocolAck);
+        let _ = self.system.record_event(accepted_trace);
+        let queued_trace = TraceEvent::new(now, trace_id, TraceName::FrameQueued)
+            .with_request(request_id, None)
+            .with_frame(submit.frame_id, Some(snapshot_id))
+            .with_output(
+                submit.output_id,
+                submit.output_generation,
+                Some(submit.capability_generation),
+            )
+            .with_transition("queued")
+            .with_result(TraceResult::Accepted);
+        let _ = self.system.record_event(queued_trace);
+        let mut flow =
+            PresentationFlow::new(submit.output_id, submit.output_generation, submit.frame_id);
+        let _ = flow.advance(PresentationState::Authorized);
+        let _ = flow.advance(PresentationState::SnapshotReady);
+        let _ = flow.advance(PresentationState::Queued);
         let Some(conn) = self.connections.get_mut(&connection) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if let Some(buffer) = conn.buffers.get_mut(&submit.buffer_id) {
-            buffer.current_frame = Some(submit.frame_id);
-            buffer.tickets.insert(
-                ticket_id,
-                TicketState {
-                    frame_id: submit.frame_id,
-                    released: false,
-                },
-            );
+            buffer.current_frame = Some(snapshot_id);
         }
         conn.frames.insert(
             submit.frame_id,
@@ -1503,29 +2165,76 @@ impl Engine {
                 snapshot_id,
                 output_id: submit.output_id,
                 output_generation: submit.output_generation,
+                layout_generation,
+                device_generation,
+                authorization_generation,
                 buffer_id: submit.buffer_id,
                 buffer_generation: submit.buffer_generation,
                 request_id,
-                ticket_id,
+                ticket_id: scanout_ticket,
+                trace_id,
                 phase: FramePhase::Accepted,
+                trusted_layer_ids,
+                flow,
             },
         );
         conn.outstanding
             .insert(request_id, Pending::Submit(submit.frame_id));
         conn.queue.push_back(submit.frame_id);
-        vec![WireMessage {
-            message: Message::Accepted(Accepted {
-                event_id: {
-                    conn.event_id += 1;
-                    conn.event_id
-                },
-                frame_id: submit.frame_id,
-                snapshot_id,
-                request_complete: false,
-            }),
-            request_id,
-            generation: conn.generation,
-        }]
+        conn.event_id += 1;
+        (
+            vec![WireMessage {
+                message: Message::Accepted(Accepted {
+                    event_id: conn.event_id,
+                    frame_id: submit.frame_id,
+                    snapshot_id,
+                    request_complete: false,
+                }),
+                request_id,
+                generation: conn.generation,
+            }],
+            ticket_ids,
+        )
+    }
+
+    /// Hand a ticketed frame to the backend: readers become in-flight and the
+    /// per-frame presentation flow leaves the queue.
+    fn begin_execution(&mut self, connection: u64, frame_id: u64, path: PresentationPath) {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+            .cloned()
+        else {
+            return;
+        };
+        if self
+            .ledger
+            .start_execution(frame.snapshot_id, true)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(stored) = self
+            .connections
+            .get_mut(&connection)
+            .and_then(|conn| conn.frames.get_mut(&frame_id))
+        {
+            stored.phase = FramePhase::Executing;
+            let _ = stored.flow.advance(PresentationState::Executing);
+            let _ = stored.flow.begin_path(path);
+        }
+        let event = TraceEvent::new(
+            self.clock.mono_ns(),
+            frame.trace_id,
+            TraceName::FrameExecuting,
+        )
+        .with_request(frame.request_id, None)
+        .with_frame(frame_id, Some(frame.snapshot_id))
+        .with_output(frame.output_id, frame.output_generation, None)
+        .with_transition(path.as_state().label())
+        .with_result(TraceResult::Accepted);
+        let _ = self.system.record_event(event);
     }
 
     fn emit_presented(
@@ -1565,6 +2274,492 @@ impl Engine {
             request_id,
             generation: conn.generation,
         }
+    }
+
+    fn route_facts(&self, connection: u64) -> crate::system::RouteFacts {
+        let Some(conn) = self.connections.get(&connection) else {
+            return crate::system::RouteFacts::none();
+        };
+        let Some(producer_id) = conn.producer_id else {
+            return crate::system::RouteFacts::none();
+        };
+        let Some(producer) = self.producers.get(&producer_id) else {
+            return crate::system::RouteFacts::none();
+        };
+        let authorization_generation = self
+            .domains
+            .get(&producer.domain)
+            .map(|domain| domain.authorization_generation)
+            .unwrap_or(0);
+        crate::system::RouteFacts {
+            domain: producer.domain,
+            producer_id,
+            authorization_generation,
+        }
+    }
+
+    fn find_frame_by_snapshot(&self, snapshot: u64) -> Option<(u64, u64)> {
+        for (connection, conn) in &self.connections {
+            for frame in conn.frames.values() {
+                if frame.snapshot_id == snapshot {
+                    return Some((*connection, frame.frame_id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Select the presentation path for this output generation and frame,
+    /// then recheck the end-point write gate. Failures that mean trusted
+    /// coverage or a verified path cannot be proven require isolating the
+    /// affected output and sealing ordinary input.
+    fn select_frame_path(
+        &self,
+        connection: u64,
+        submit: &SubmitBuffer,
+        width: u32,
+        height: u32,
+        acquire_ready: bool,
+    ) -> Result<(PresentationPath, Vec<u64>), (Reason, &'static str, bool)> {
+        let Some(conn) = self.connections.get(&connection) else {
+            return Err((Reason::Unavailable, "connection gone", false));
+        };
+        let Some(buffer) = conn.buffers.get(&submit.buffer_id) else {
+            return Err((Reason::Unavailable, "buffer unavailable", false));
+        };
+        let Some(output) = self
+            .seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == submit.output_id)
+        else {
+            return Err((Reason::Unavailable, "output unavailable", false));
+        };
+        let caps = OutputCapabilities {
+            output_id: output.output_id,
+            output_generation: output.generation,
+            capability_generation: output.capability_generation,
+            layout_generation: self.seat.layout_generation,
+            width: output.config.width,
+            height: output.config.height,
+            transform: output.config.transform,
+            color_formats: !output.config.color_formats.is_empty(),
+            sync_types: !output.config.sync_types.is_empty(),
+            direct_scanout: output.config.direct_scanout,
+            plane_composition: output.config.plane_composition,
+            full_system_composition: output.config.full_system_composition,
+        };
+        let formats = OutputFormats {
+            formats: &output.config.formats,
+            sync_types: &output.config.sync_types,
+            color_spaces: &output.config.color_spaces,
+            transfer_functions: &output.config.transfer_functions,
+        };
+        let producer = conn
+            .producer_id
+            .and_then(|id| self.producers.get(&id).map(|producer| (id, producer)));
+        let authorization_valid = conn.phase == Phase::Active
+            && producer.is_some_and(|(id, producer)| {
+                !producer.revoked
+                    && self
+                        .domains
+                        .get(&producer.domain)
+                        .is_some_and(|domain| domain.active_producer == Some(id))
+            });
+        let Some(color_space) = submit.color_space.clone() else {
+            return Err((Reason::Unsupported, "frame color space missing", false));
+        };
+        let Some(transfer_function) = submit.transfer_function.clone() else {
+            return Err((
+                Reason::Unsupported,
+                "frame transfer function missing",
+                false,
+            ));
+        };
+        let Some(transform) = submit.transform else {
+            return Err((Reason::Unsupported, "frame transform missing", false));
+        };
+        let trusted = self.system.trusted_requirement(submit.output_id);
+        let layer_ids = trusted.layer_ids.clone();
+        let candidate = FrameCandidate {
+            frame_id: submit.frame_id,
+            output_id: submit.output_id,
+            output_generation: submit.output_generation,
+            capability_generation: submit.capability_generation,
+            layout_generation: self.seat.layout_generation,
+            width,
+            height,
+            fourcc: buffer.descriptor.fourcc,
+            modifier: buffer.descriptor.modifier,
+            sync_type: buffer.descriptor.sync_type,
+            damage: submit.damage.clone(),
+            color_space,
+            transfer_function,
+            transform,
+            authorization_valid,
+            acquire_sync_ready: acquire_ready,
+            trusted,
+        };
+        match select_path(&caps, formats, &candidate) {
+            Ok(path) => {
+                if let Err(err) =
+                    self.system
+                        .admit_frame(submit.output_id, submit.output_generation, path)
+                {
+                    let detail = match err {
+                        crate::write_gate::WriteGateError::OutputQuarantined => {
+                            "output generation is quarantined"
+                        }
+                        crate::write_gate::WriteGateError::TrustedDirectScanout => {
+                            "trusted UI requires composition"
+                        }
+                        crate::write_gate::WriteGateError::TrustedPlaneUnproven => {
+                            "trusted plane composition unproven"
+                        }
+                        crate::write_gate::WriteGateError::TrustedCompositionUnproven => {
+                            "trusted composition unproven"
+                        }
+                        crate::write_gate::WriteGateError::TrustedCoverageUnproven => {
+                            "trusted coverage unproven"
+                        }
+                    };
+                    return Err((Reason::Unavailable, detail, true));
+                }
+                Ok((path, layer_ids))
+            }
+            Err(failure) => Err((
+                failure.reason(),
+                failure.detail(),
+                failure.requires_isolation(),
+            )),
+        }
+    }
+
+    fn isolate_output(&mut self, output_id: u64, output_generation: u32) {
+        self.system.quarantine_output(
+            output_id,
+            output_generation,
+            QuarantineReason::TrustedCoverageUnproven,
+        );
+        self.system.seal_input();
+    }
+
+    /// A confirmed flip means the previously presented frame on this output
+    /// stopped scanning out. Settle its scanout reader only when it belongs to
+    /// the same producer connection; other connections keep their ticket open
+    /// rather than receiving an event on the wrong connection.
+    fn settle_replaced_scanouts(
+        &mut self,
+        connection: u64,
+        output_id: u64,
+        current_frame_id: u64,
+    ) -> Vec<WireMessage> {
+        let Some(conn) = self.connections.get(&connection) else {
+            return Vec::new();
+        };
+        let tickets: Vec<TicketId> = conn
+            .frames
+            .values()
+            .filter(|frame| {
+                frame.frame_id != current_frame_id
+                    && frame.output_id == output_id
+                    && frame.phase == FramePhase::Presented
+            })
+            .filter_map(|frame| {
+                self.ledger
+                    .ticket(frame.ticket_id)
+                    .filter(|ticket| {
+                        ticket.consumer_kind == ConsumerKind::Scanout
+                            && ticket.status != TicketStatus::Released
+                            && ticket.status != TicketStatus::Quarantined
+                    })
+                    .map(|_| frame.ticket_id)
+            })
+            .collect();
+        let mut events = Vec::new();
+        for ticket_id in tickets {
+            events.extend(self.complete_ticket(ticket_id));
+        }
+        events
+    }
+
+    /// Record a confirmed flip and emit `PRESENTED`. Only hardware flip
+    /// evidence for the current output generation can present a frame.
+    fn record_flip(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        output_frame_id: u64,
+        monotonic_time_ns: u64,
+        layer_ids: Vec<u64>,
+        submission_sequence: u64,
+    ) -> Vec<WireMessage> {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let current_generation = self
+            .seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == frame.output_id)
+            .map(|output| output.generation)
+            .unwrap_or(0);
+        let generation_matches = current_generation == frame.output_generation;
+        let layout_matches = frame.layout_generation == self.seat.layout_generation;
+        let device_matches = frame.device_generation == self.system.device_generation();
+        let trusted = self.system.trusted_requirement(frame.output_id);
+        // A flip that omits the approved trusted layers, or a frame from an
+        // old layout/device/output epoch, cannot prove coverage.
+        if frame.phase != FramePhase::Executing
+            || !generation_matches
+            || !layout_matches
+            || !device_matches
+            || self
+                .system
+                .is_output_quarantined(frame.output_id, current_generation)
+            || trusted.layer_ids != frame.trusted_layer_ids
+        {
+            return self.quarantine_frame(connection, frame_id, DiscardReason::Revoked);
+        }
+        let outcome = self.ledger.record_flip(
+            frame.snapshot_id,
+            HardwareFlipEvidence {
+                output_frame_id,
+                monotonic_time_ns,
+                output_generation: frame.output_generation,
+                layer_ids,
+                submission_sequence,
+            },
+            current_generation,
+        );
+        match outcome {
+            FlipOutcome::Confirmed => {
+                if !trusted.layer_ids.is_empty() {
+                    self.system.confirm_trusted_displayed(
+                        frame.output_id,
+                        frame.output_generation,
+                        &frame.trusted_layer_ids,
+                    );
+                }
+                if let Some(flow) = self
+                    .connections
+                    .get_mut(&connection)
+                    .and_then(|conn| conn.frames.get_mut(&frame_id))
+                    .map(|frame| &mut frame.flow)
+                {
+                    let _ = flow.advance(PresentationState::FlipConfirmed);
+                }
+                let event = TraceEvent::new(
+                    self.clock.mono_ns(),
+                    frame.trace_id,
+                    TraceName::FramePresented,
+                )
+                .with_request(frame.request_id, None)
+                .with_frame(frame.frame_id, Some(frame.snapshot_id))
+                .with_output(frame.output_id, frame.output_generation, None)
+                .with_transition("flip_confirmed")
+                .with_result(TraceResult::Presented)
+                .with_evidence(EvidenceKind::HardwareFlip);
+                let _ = self.system.record_event(event);
+                if self.system.state() == crate::lifecycle::SeatState::Preparing {
+                    let facts = self.route_facts(connection);
+                    let (authorization_matches, producer_active) = self
+                        .connections
+                        .get(&connection)
+                        .and_then(|conn| conn.producer_id)
+                        .and_then(|producer_id| {
+                            self.producers
+                                .get(&producer_id)
+                                .map(|producer| (producer_id, producer))
+                        })
+                        .map(|(producer_id, producer)| {
+                            let domain = self.domains.get(&producer.domain);
+                            (
+                                domain.is_some_and(|domain| {
+                                    domain.authorization_generation
+                                        == frame.authorization_generation
+                                }),
+                                !producer.revoked
+                                    && domain.is_some_and(|domain| {
+                                        domain.active_producer == Some(producer_id)
+                                    }),
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    let proof = crate::lifecycle::FirstFrameProof::current(
+                        true,
+                        generation_matches,
+                        layout_matches,
+                        authorization_matches,
+                        producer_active,
+                    );
+                    self.system.first_frame_presented(proof, facts);
+                }
+                let mut events = vec![self.emit_presented(
+                    connection,
+                    frame_id,
+                    output_frame_id,
+                    monotonic_time_ns,
+                )];
+                events.extend(self.settle_replaced_scanouts(connection, frame.output_id, frame_id));
+                events
+            }
+            FlipOutcome::Duplicate => Vec::new(),
+            FlipOutcome::Rejected(_) => {
+                self.quarantine_frame(connection, frame_id, DiscardReason::Rejected)
+            }
+        }
+    }
+
+    /// Isolate a frame whose storage a backend may already be reading. Its
+    /// in-flight tickets are never released and no reusable event is sent.
+    fn quarantine_frame(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        reason: DiscardReason,
+    ) -> Vec<WireMessage> {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        if frame.phase == FramePhase::Presented
+            || self
+                .ledger
+                .frame(frame.snapshot_id)
+                .is_some_and(|ledger| ledger.isolated)
+        {
+            return Vec::new();
+        }
+        self.ledger.quarantine_frame(frame.snapshot_id);
+        if let Some(flow) = self
+            .connections
+            .get_mut(&connection)
+            .and_then(|conn| conn.frames.get_mut(&frame_id))
+            .map(|frame| &mut frame.flow)
+        {
+            let _ = flow.revoke();
+        }
+        let trace = TraceEvent::new(
+            self.clock.mono_ns(),
+            frame.trace_id,
+            TraceName::FrameDiscarded,
+        )
+        .with_request(frame.request_id, None)
+        .with_frame(frame.frame_id, Some(frame.snapshot_id))
+        .with_output(frame.output_id, frame.output_generation, None)
+        .with_transition("revoking")
+        .with_result(TraceResult::Quarantined)
+        .with_evidence(EvidenceKind::Quarantined);
+        let _ = self.system.record_event(trace);
+        let Some(conn) = self.connections.get_mut(&connection) else {
+            return Vec::new();
+        };
+        conn.queue.retain(|queued| *queued != frame_id);
+        conn.event_id += 1;
+        vec![WireMessage {
+            message: Message::Discarded(Discarded {
+                event_id: conn.event_id,
+                frame_id,
+                snapshot_id: frame.snapshot_id,
+                reason,
+                request_complete: false,
+            }),
+            request_id: frame.request_id,
+            generation: conn.generation,
+        }]
+    }
+
+    /// Discard a frame that has not started executing, releasing its
+    /// unstarted readers and completing the request only when all readers
+    /// are released.
+    fn discard_frame(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        reason: DiscardReason,
+        backend_reason: Option<Reason>,
+    ) -> Vec<WireMessage> {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let outcome = self.ledger.discard_unstarted(frame.snapshot_id, reason);
+        let DiscardOutcome::Discarded {
+            all_readers_released,
+            ..
+        } = outcome
+        else {
+            return Vec::new();
+        };
+        let trace = TraceEvent::new(
+            self.clock.mono_ns(),
+            frame.trace_id,
+            TraceName::FrameDiscarded,
+        )
+        .with_request(frame.request_id, None)
+        .with_frame(frame.frame_id, Some(frame.snapshot_id))
+        .with_output(frame.output_id, frame.output_generation, None)
+        .with_transition("revoking")
+        .with_result(TraceResult::Discarded);
+        let trace = match backend_reason {
+            Some(reason) => trace.with_reason(reason),
+            None => trace,
+        };
+        let _ = self.system.record_event(trace);
+        let mut events = Vec::new();
+        if let Some(conn) = self.connections.get_mut(&connection) {
+            conn.event_id += 1;
+            events.push(WireMessage {
+                message: Message::Discarded(Discarded {
+                    event_id: conn.event_id,
+                    frame_id,
+                    snapshot_id: frame.snapshot_id,
+                    reason,
+                    request_complete: false,
+                }),
+                request_id: frame.request_id,
+                generation: conn.generation,
+            });
+            conn.queue.retain(|queued| *queued != frame_id);
+            conn.frames.remove(&frame_id);
+            if let Some(buffer) = conn.buffers.get_mut(&frame.buffer_id) {
+                buffer.current_frame = None;
+            }
+            if all_readers_released {
+                conn.event_id += 1;
+                events.push(WireMessage {
+                    message: Message::BufferReusable(BufferReusable {
+                        event_id: conn.event_id,
+                        frame_id,
+                        snapshot_id: frame.snapshot_id,
+                        buffer_id: frame.buffer_id,
+                        buffer_generation: frame.buffer_generation,
+                        ticket_id: frame.ticket_id,
+                        reason: seatloom_protocol::ReuseReason::AllReadersReleased,
+                        request_complete: true,
+                    }),
+                    request_id: frame.request_id,
+                    generation: conn.generation,
+                });
+                conn.outstanding.remove(&frame.request_id);
+            }
+        }
+        self.ledger.remove_frame(frame.snapshot_id);
+        events
     }
 
     fn validate_damage(
@@ -1608,7 +2803,7 @@ impl Engine {
             .unwrap_or(Phase::Revoked)
     }
 
-    fn connection_generation(&self, connection: u64) -> u32 {
+    pub fn connection_generation(&self, connection: u64) -> u32 {
         self.connections
             .get(&connection)
             .map(|conn| conn.generation)
@@ -1636,6 +2831,18 @@ impl Engine {
                     .capabilities
                     .iter()
                     .any(|capability| capability == SERVER_CAPABILITY)
+            })
+    }
+
+    pub fn connection_input_capability(&self, connection: u64) -> bool {
+        self.connections
+            .get(&connection)
+            .and_then(|conn| conn.negotiated.as_ref())
+            .is_some_and(|negotiated| {
+                negotiated
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == INPUT_CAPABILITY)
             })
     }
 
@@ -1755,10 +2962,105 @@ fn overlaps(a: &Rect, b: &Rect) -> bool {
 
 /// Poll a fence descriptor for readiness without waiting. Stage 0 treats the
 /// descriptor as the protocol-level acquire fence.
+fn buffer_has_open_tickets(conn: &Connection, ledger: &TicketLedger, buffer_id: u64) -> bool {
+    let Some(buffer) = conn.buffers.get(&buffer_id) else {
+        return false;
+    };
+    let Some(snapshot) = buffer.current_frame else {
+        return false;
+    };
+    ledger.tickets_for_frame(snapshot).is_some_and(|tickets| {
+        tickets
+            .iter()
+            .any(|ticket| ticket.status != TicketStatus::Released)
+    })
+}
+
 fn fence_is_ready(fd: BorrowedFd<'_>) -> bool {
     let mut pollfds = [PollFd::new(fd, PollFlags::POLLIN)];
     match poll(&mut pollfds, PollTimeout::ZERO) {
         Ok(ready) => ready > 0,
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::HeadlessBackend;
+    use crate::credential::CredentialSigner;
+    use crate::lifecycle::FirstFrameProof;
+    use crate::model::{
+        EngineConfig, LoginGrant, ManualClock, OutputConfig, SeatConfig, StaticProcessVerifier,
+    };
+    use crate::system::RouteFacts;
+    use std::sync::Arc;
+
+    fn engine() -> Engine {
+        Engine::new(
+            EngineConfig::new(SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            }),
+            Arc::new(ManualClock::new(1)),
+            Arc::new(StaticProcessVerifier::new()),
+            CredentialSigner::new([9u8; 32], 1),
+            Box::new(HeadlessBackend::new(Arc::new(ManualClock::new(1)))),
+        )
+        .expect("engine")
+    }
+
+    #[test]
+    fn device_input_uses_the_active_domain_authorization_generation() {
+        let mut engine = engine();
+        for domain in [1u64, 2u64] {
+            engine
+                .grant_login(LoginGrant {
+                    login_instance: domain,
+                    login_generation: 1,
+                    domain,
+                    seat: 1,
+                    uid: 1000,
+                    authorized_outputs: None,
+                })
+                .expect("grant");
+        }
+        engine
+            .domains
+            .get_mut(&1)
+            .expect("domain 1")
+            .active_producer = Some(70);
+        // Another active Domain with a newer authorization epoch must not
+        // override the Domain on the current route.
+        {
+            let domain2 = engine.domains.get_mut(&2).expect("domain 2");
+            domain2.active_producer = Some(71);
+            domain2.authorization_generation = 9;
+        }
+        engine.system_mut().bind_device(77, 1);
+        engine.system_mut().producer_activated(true);
+        engine.system_mut().first_frame_presented(
+            FirstFrameProof::current(true, true, true, true, true),
+            RouteFacts {
+                domain: 1,
+                producer_id: 70,
+                authorization_generation: 1,
+            },
+        );
+        match engine.route_device_event(
+            1,
+            &DeviceEvent::Input {
+                device_id: 77,
+                kind: InputKind::Keyboard,
+                payload: None,
+            },
+        ) {
+            Some(RouteDecision::Routed(RouteTarget::DomainProducer {
+                authorization_generation,
+                ..
+            })) => assert_eq!(authorization_generation, 1),
+            other => panic!("expected active domain route, got {other:?}"),
+        }
+        assert_eq!(engine.take_device_input_deliveries().len(), 1);
     }
 }

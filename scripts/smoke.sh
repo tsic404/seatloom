@@ -61,4 +61,6 @@ for expected in \
     fi
 done
 
+bash scripts/kms-demo-tests.sh
+
 echo "smoke: ok"

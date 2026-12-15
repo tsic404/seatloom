@@ -68,6 +68,7 @@ fn grant_and_issue(fixture: &Fixture) -> Vec<u8> {
     match response {
         ControlResponse::Ok { credential } => credential.expect("credential"),
         ControlResponse::Err { error } => panic!("issue failed: {error}"),
+        other => panic!("unexpected response: {other:?}"),
     }
 }
 
@@ -150,4 +151,134 @@ fn proc_identity_is_bound_to_start_time_and_uid() {
     assert!(verify_process_instance(pid, start, getuid().as_raw()));
     assert!(!verify_process_instance(pid, start + 1, getuid().as_raw()));
     assert!(!verify_process_instance(pid, start, getuid().as_raw() + 1));
+}
+
+#[test]
+fn control_drives_trusted_ui_lifecycle_quarantine_and_trace() {
+    let fixture = fixture(getuid().as_raw());
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+
+    // Trusted UI layers are created by the system control plane.
+    let response = control_call(
+        &mut stream,
+        ControlRequest::TrustedLayerShow {
+            output_id: 1,
+            kind: "safety_base".to_string(),
+            visible_order: 1,
+            opaque: true,
+            covers_output: true,
+        },
+    );
+    let layer_id = match response {
+        ControlResponse::Layer { layer_id } => layer_id,
+        other => panic!("expected layer, got {other:?}"),
+    };
+    assert!(layer_id > 0);
+
+    let response = control_call(&mut stream, ControlRequest::SeatStatus);
+    match response {
+        ControlResponse::Seat {
+            state,
+            input_sealed,
+            trace_events,
+            ..
+        } => {
+            assert!(!state.is_empty());
+            assert!(input_sealed);
+            assert!(trace_events >= 1);
+        }
+        other => panic!("expected seat status, got {other:?}"),
+    }
+
+    // Quarantine isolates the current generation; only a newer generation
+    // clears it.
+    let response = control_call(
+        &mut stream,
+        ControlRequest::QuarantineOutput {
+            output_id: 1,
+            reason: "trusted_coverage_unproven".to_string(),
+        },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }));
+    let response = control_call(&mut stream, ControlRequest::SeatStatus);
+    match response {
+        ControlResponse::Seat {
+            quarantined_outputs,
+            ..
+        } => assert_eq!(quarantined_outputs, vec![1]),
+        other => panic!("expected seat status, got {other:?}"),
+    }
+    let response = control_call(
+        &mut stream,
+        ControlRequest::ReprobeOutput {
+            output_id: 1,
+            generation: 2,
+        },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }));
+    let response = control_call(&mut stream, ControlRequest::SeatStatus);
+    match response {
+        ControlResponse::Seat {
+            quarantined_outputs,
+            ..
+        } => assert!(quarantined_outputs.is_empty()),
+        other => panic!("expected seat status, got {other:?}"),
+    }
+
+    // Sealed ordinary input is dropped and never replayed.
+    let response = control_call(
+        &mut stream,
+        ControlRequest::InputRoute {
+            device_id: 10,
+            device_generation: 1,
+            seat_id: 1,
+            seat_generation: 1,
+            route_generation: 0,
+            authorization_generation: 1,
+            trust: "ordinary".to_string(),
+            kind: "keyboard".to_string(),
+            challenge_id: None,
+            challenge_generation: None,
+        },
+    );
+    match response {
+        ControlResponse::Route { routed, .. } => assert!(!routed),
+        other => panic!("expected route, got {other:?}"),
+    }
+
+    // VT yield with full proof pauses; resume requires a newer device
+    // generation and never opens ordinary input directly.
+    let response = control_call(
+        &mut stream,
+        ControlRequest::SeatVtYield {
+            trusted_coverage_proven: true,
+            stop_scan_proven: true,
+        },
+    );
+    match response {
+        ControlResponse::Seat { state, .. } => assert_eq!(state, "paused"),
+        other => panic!("expected seat, got {other:?}"),
+    }
+    let response = control_call(
+        &mut stream,
+        ControlRequest::SeatVtResume {
+            device_reprobed: true,
+            new_device_generation: 3,
+            target: "greeter".to_string(),
+        },
+    );
+    match response {
+        ControlResponse::Seat { state, .. } => assert_eq!(state, "greeter"),
+        other => panic!("expected seat, got {other:?}"),
+    }
+
+    let response = control_call(&mut stream, ControlRequest::TraceDump);
+    match response {
+        ControlResponse::Trace { json } => {
+            assert!(json.contains("event_schema_version"));
+            assert!(!json.contains("credential"));
+            assert!(!json.contains("/dev/"));
+        }
+        other => panic!("expected trace, got {other:?}"),
+    }
 }

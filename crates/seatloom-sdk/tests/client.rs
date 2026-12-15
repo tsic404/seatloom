@@ -206,6 +206,9 @@ fn submission(frame: &Frame, frame_id: u64) -> SubmitBuffer {
         }],
         desired_present_time_ns: None,
         acquire_fence_slot: 0,
+        color_space: Some("srgb".to_string()),
+        transfer_function: Some("srgb".to_string()),
+        transform: Some(0),
     }
 }
 
@@ -234,7 +237,10 @@ fn connect_reads_outputs_and_capabilities() {
     assert_eq!(client.producer().seat_id, 1);
     assert!(client.producer().producer_id > 0);
     assert_eq!(client.version(), (1, 0));
-    assert_eq!(client.negotiated_capabilities(), ["buffer.v1".to_string()]);
+    assert_eq!(
+        client.negotiated_capabilities(),
+        ["buffer.v1".to_string(), "input.v1".to_string()]
+    );
     let outputs = client.outputs().expect("outputs");
     assert_eq!(outputs.outputs.len(), 1);
     assert_eq!(outputs.outputs[0].alias, "primary");
@@ -409,6 +415,9 @@ fn local_backpressure_blocks_the_65th_outstanding_request() {
                     }],
                     desired_present_time_ns: None,
                     acquire_fence_slot: 0,
+                    color_space: Some("srgb".to_string()),
+                    transfer_function: Some("srgb".to_string()),
+                    transform: Some(0),
                 },
                 fence.as_fd(),
             )
@@ -440,6 +449,9 @@ fn local_backpressure_blocks_the_65th_outstanding_request() {
             }],
             desired_present_time_ns: None,
             acquire_fence_slot: 0,
+            color_space: Some("srgb".to_string()),
+            transfer_function: Some("srgb".to_string()),
+            transform: Some(0),
         },
         fence.as_fd(),
     );
@@ -577,6 +589,9 @@ fn reconnect_after_disconnect_rejects_old_object_generations() {
         }],
         desired_present_time_ns: None,
         acquire_fence_slot: 0,
+        color_space: Some("srgb".to_string()),
+        transfer_function: Some("srgb".to_string()),
+        transform: Some(0),
     };
     let request = new_client
         .submit(old_submission, fence.as_fd())
@@ -630,6 +645,9 @@ fn dummy_submission(frame_id: u64) -> SubmitBuffer {
         }],
         desired_present_time_ns: None,
         acquire_fence_slot: 0,
+        color_space: Some("srgb".to_string()),
+        transfer_function: Some("srgb".to_string()),
+        transform: Some(0),
     }
 }
 

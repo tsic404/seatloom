@@ -29,13 +29,122 @@ pub enum ControlRequest {
         domain: u64,
         reason: String,
     },
+    SeatStatus,
+    SeatLock {
+        trusted_coverage_proven: bool,
+        stop_scan_proven: bool,
+    },
+    SeatUnlock {
+        challenge_current: bool,
+    },
+    SeatLogout {
+        trusted_coverage_proven: bool,
+        stop_scan_proven: bool,
+    },
+    SeatVtYield {
+        trusted_coverage_proven: bool,
+        stop_scan_proven: bool,
+    },
+    SeatVtResume {
+        device_reprobed: bool,
+        new_device_generation: u32,
+        target: String,
+    },
+    SeatHotplug {
+        layout_generation: u32,
+    },
+    SeatGpuReset,
+    SeatCompositorLost,
+    SeatControlPlaneLost {
+        safe_state_proven: bool,
+    },
+    SeatControlPlaneRestored,
+    TrustedLayerShow {
+        output_id: u64,
+        kind: String,
+        visible_order: u32,
+        opaque: bool,
+        covers_output: bool,
+    },
+    TrustedLayerHide {
+        output_id: u64,
+        layer_id: u64,
+    },
+    QuarantineOutput {
+        output_id: u64,
+        reason: String,
+    },
+    ReprobeOutput {
+        output_id: u64,
+        generation: u32,
+    },
+    InputRoute {
+        device_id: u64,
+        device_generation: u32,
+        seat_id: u64,
+        seat_generation: u32,
+        route_generation: u32,
+        authorization_generation: u32,
+        trust: String,
+        kind: String,
+        challenge_id: Option<u64>,
+        challenge_generation: Option<u32>,
+    },
+    TraceDump,
+    InputStatus,
+    TrustedInputPoll,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ControlResponse {
-    Ok { credential: Option<Vec<u8>> },
-    Err { error: String },
+    Ok {
+        credential: Option<Vec<u8>>,
+    },
+    Seat {
+        state: String,
+        input_sealed: bool,
+        quarantined_outputs: Vec<u64>,
+        trace_events: usize,
+    },
+    Layer {
+        layer_id: u64,
+    },
+    Route {
+        routed: bool,
+        target: Option<String>,
+        drop_reason: Option<String>,
+    },
+    Trace {
+        json: String,
+    },
+    Input {
+        enabled: bool,
+    },
+    TrustedInput {
+        events: Vec<TrustedInputEvent>,
+    },
+    Err {
+        error: String,
+    },
+}
+
+/// Normalized input that reached the current trusted challenge. Control
+/// clients are the trusted-UI receiver, so polling drains the daemon queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedInputEvent {
+    pub challenge_id: u64,
+    pub challenge_generation: u32,
+    pub device_id: u64,
+    /// `key`, `button`, `motion`, `motion_absolute` or `touch`.
+    pub kind: String,
+    pub code: u32,
+    pub pressed: bool,
+    pub x: i32,
+    pub y: i32,
+    pub contact_id: u32,
+    /// `none`, `down`, `motion`, `up` or `cancel`.
+    pub phase: String,
 }
 
 const MAX_FRAME: usize = 64 * 1024;

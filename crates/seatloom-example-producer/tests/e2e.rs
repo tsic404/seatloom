@@ -19,11 +19,8 @@ fn daemon(dir: &TempDir) -> seatloomd::DaemonHandle {
     .expect("daemon starts")
 }
 
-#[test]
-fn minimal_producer_runs_end_to_end() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let handle = daemon(&dir);
-    let output = Command::new(env!("CARGO_BIN_EXE_seatloom-example-producer"))
+fn run_producer(handle: &seatloomd::DaemonHandle, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_seatloom-example-producer"))
         .arg("--control-socket")
         .arg(handle.control_path())
         .arg("--producer-socket")
@@ -40,8 +37,16 @@ fn minimal_producer_runs_end_to_end() {
         .arg("640")
         .arg("--height")
         .arg("480")
+        .args(extra)
         .output()
-        .expect("run example producer");
+        .expect("run example producer")
+}
+
+#[test]
+fn minimal_producer_runs_end_to_end() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let handle = daemon(&dir);
+    let output = run_producer(&handle, &[]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -71,5 +76,32 @@ fn minimal_producer_runs_end_to_end() {
             .active_producer(1)
             .is_none(),
         "producer should be disconnected after the run"
+    );
+}
+
+#[test]
+fn two_frame_producer_settles_the_first_read_ticket() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let handle = daemon(&dir);
+    let output = run_producer(&handle, &["--frames", "2"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "producer failed: status={:?} signal={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code(),
+        output.status.signal()
+    );
+    assert!(
+        stdout.contains("producer: submitted frame 2"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("producer: reusable buffer"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("producer: first frame read ticket settled"),
+        "stdout:\n{stdout}"
     );
 }

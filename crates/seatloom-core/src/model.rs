@@ -119,6 +119,12 @@ impl ProcessVerifier for StaticProcessVerifier {
 }
 
 /// Configured output. Generations and ids are assigned by the engine.
+///
+/// The three presentation paths are capability flags: a path is only offered
+/// when it has been probed and verified for this device combination. The
+/// headless stand-in verifies direct scanout only; plane composition and full
+/// system composition require device evidence that the headless backend does
+/// not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputConfig {
     pub alias: String,
@@ -138,6 +144,9 @@ pub struct OutputConfig {
     pub modes: Vec<String>,
     pub budget: u64,
     pub effects: Vec<EffectRef>,
+    pub direct_scanout: bool,
+    pub plane_composition: bool,
+    pub full_system_composition: bool,
 }
 
 impl OutputConfig {
@@ -177,6 +186,9 @@ impl OutputConfig {
             modes: vec!["buffer".to_string()],
             budget: 4 * 1024 * 1024,
             effects: Vec::new(),
+            direct_scanout: true,
+            plane_composition: false,
+            full_system_composition: false,
         }
     }
 
