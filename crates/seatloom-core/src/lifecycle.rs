@@ -201,6 +201,8 @@ pub struct SeatLifecycle {
     seat_generation: u32,
     layout_generation: u32,
     device_generation: u32,
+    pause_generation: u64,
+    effects_sealed: bool,
     challenge_generation: u32,
     attempt_generation: u32,
     producer_generation: u32,
@@ -211,6 +213,14 @@ pub struct SeatLifecycle {
     producer_ready: bool,
     first_frame_proven: bool,
     retire_target: Option<RetireTarget>,
+    pending_resume: Option<PendingResume>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingResume {
+    target: ResumeTarget,
+    device_generation: u32,
+    layout_generation: u32,
 }
 
 impl SeatLifecycle {
@@ -221,6 +231,8 @@ impl SeatLifecycle {
             seat_generation: 1,
             layout_generation: 1,
             device_generation: 1,
+            pause_generation: 0,
+            effects_sealed: false,
             challenge_generation: 0,
             attempt_generation: 0,
             producer_generation: 0,
@@ -231,6 +243,7 @@ impl SeatLifecycle {
             producer_ready: false,
             first_frame_proven: false,
             retire_target: None,
+            pending_resume: None,
         }
     }
 
@@ -254,12 +267,35 @@ impl SeatLifecycle {
         self.device_generation
     }
 
+    pub fn pause_generation(&self) -> u64 {
+        self.pause_generation
+    }
+
     pub fn challenge_generation(&self) -> u32 {
         self.challenge_generation
     }
 
     pub fn attempt_generation(&self) -> u32 {
         self.attempt_generation
+    }
+
+    /// True while every effect commit must be withdrawn: a stop, isolation or
+    /// authority loss advanced the pause generation and no safe surface has
+    /// been published for the resumed device generation yet.
+    pub fn effects_sealed(&self) -> bool {
+        self.effects_sealed
+    }
+
+    /// Withdraw every pending effect without publishing a new state. The
+    /// pause generation is the commit gate: a plan bound to the old value can
+    /// no longer match, and every non-resume commit also refuses while the
+    /// flag is set. Only a published safe surface or a fresh startup clears
+    /// it.
+    pub fn seal_effects(&mut self) -> u64 {
+        self.pause_generation += 1;
+        self.effects_sealed = true;
+        self.pending_resume = None;
+        self.pause_generation
     }
 
     pub fn producer_generation(&self) -> u32 {
@@ -280,6 +316,11 @@ impl SeatLifecycle {
 
     pub fn authorized_domain(&self) -> Option<u64> {
         self.authorized_domain
+    }
+
+    /// Pending retirement target, if the Seat is in `retiring`.
+    pub fn retire_target(&self) -> Option<RetireTarget> {
+        self.retire_target
     }
 
     pub fn producer_ready(&self) -> bool {
@@ -332,6 +373,7 @@ impl SeatLifecycle {
             step.reason = Some(LifecycleReason::MissingOutputProof);
         } else if operating_screen_available {
             self.state = SeatState::Greeter;
+            self.effects_sealed = false;
             self.challenge_generation += 1;
             step.requires_trusted_ui = true;
             step.create_challenge = true;
@@ -376,6 +418,43 @@ impl SeatLifecycle {
         step.requires_full_snapshot = true;
         step.seal_normal_input = true;
         step
+    }
+
+    /// Clear a login that was recorded but whose session launch was not
+    /// committed. While paused it stays paused; other committed login states
+    /// return to the Greeter without reviving the authorization.
+    pub fn abort_authorization(&mut self) -> LifecycleStep {
+        let previous = self.state;
+        let mut step = self.step(previous);
+        self.authorized_login = None;
+        self.authorized_domain = None;
+        self.producer_ready = false;
+        self.first_frame_proven = false;
+        self.pending_resume = None;
+        if !matches!(self.state, SeatState::Paused | SeatState::Quarantined) {
+            self.challenge_generation += 1;
+            self.state = SeatState::Greeter;
+            step.create_challenge = true;
+            step.challenge_generation = Some(self.challenge_generation);
+        }
+        step.seal_normal_input = true;
+        step.requires_trusted_ui = true;
+        step.requires_full_snapshot = true;
+        step.state = self.state;
+        step.reason = Some(LifecycleReason::AuthFailed);
+        step
+    }
+
+    /// Clear the authorization of a login that never owned an accepted
+    /// session without publishing any state. Used when a withdrawn session
+    /// job's late result is reclaimed: cleanup must not move a Seat that has
+    /// since been locked, resumed or isolated.
+    pub fn withdraw_authorization(&mut self) {
+        self.authorized_login = None;
+        self.authorized_domain = None;
+        self.pending_resume = None;
+        self.producer_ready = false;
+        self.first_frame_proven = false;
     }
 
     pub fn auth_failed(&mut self) -> LifecycleStep {
@@ -423,6 +502,9 @@ impl SeatLifecycle {
     /// Producer became active. In recovery a still-valid login advances to
     /// preparing for a full snapshot and new first frame.
     pub fn producer_activated(&mut self, login_still_valid: bool) -> LifecycleStep {
+        if self.effects_sealed {
+            return self.invalid(LifecycleReason::StaleGeneration);
+        }
         match self.state {
             SeatState::Preparing => {
                 let previous = self.state;
@@ -463,6 +545,9 @@ impl SeatLifecycle {
     /// First frame with actual hardware flip evidence and matching current
     /// output/layout/authorization opens ordinary input and reaches desktop.
     pub fn first_frame_presented(&mut self, proof: FirstFrameProof) -> LifecycleStep {
+        if self.effects_sealed {
+            return self.invalid(LifecycleReason::StaleGeneration);
+        }
         if self.state != SeatState::Preparing {
             let mut step = self.invalid(LifecycleReason::StaleGeneration);
             if self.state == SeatState::Desktop {
@@ -621,6 +706,23 @@ impl SeatLifecycle {
         step
     }
 
+    /// A rejected or cancelled unlock stays locked and gets a new challenge;
+    /// the prior attempt can never be reused.
+    pub fn unlock_failed(&mut self) -> LifecycleStep {
+        if self.state != SeatState::Locked {
+            return self.invalid(LifecycleReason::InvalidState);
+        }
+        let previous = self.state;
+        let mut step = self.step(previous);
+        step.seal_normal_input = true;
+        step.requires_trusted_ui = true;
+        self.challenge_generation += 1;
+        step.create_challenge = true;
+        step.challenge_generation = Some(self.challenge_generation);
+        step.reason = Some(LifecycleReason::AuthFailed);
+        step
+    }
+
     pub fn preparation_timeout(&mut self, login_still_valid: bool) -> LifecycleStep {
         if self.state != SeatState::Preparing {
             return self.invalid(LifecycleReason::InvalidState);
@@ -754,7 +856,15 @@ impl SeatLifecycle {
         step
     }
 
-    pub fn vt_resume(&mut self, proof: DeviceResumeProof, target: ResumeTarget) -> LifecycleStep {
+    /// Accept device-resume proof and adopt the new device/layout generations
+    /// without declaring the resumed target. The trusted-surface presentation
+    /// happens before [`SeatLifecycle::vt_resume_finish`], so a failed safe
+    /// frame cannot leave a Greeter or challenge already published.
+    pub fn vt_resume_prepare(
+        &mut self,
+        proof: DeviceResumeProof,
+        target: ResumeTarget,
+    ) -> LifecycleStep {
         if self.state != SeatState::Paused {
             return self.invalid(LifecycleReason::InvalidState);
         }
@@ -766,25 +876,101 @@ impl SeatLifecycle {
         self.first_frame_proven = false;
         if !proof.device_reprobed {
             self.state = SeatState::Quarantined;
+            self.pending_resume = None;
             step.isolate_outputs = true;
             step.reason = Some(LifecycleReason::DeviceNotReprobed);
         } else if proof.new_device_generation <= self.device_generation {
             self.state = SeatState::Quarantined;
+            self.pending_resume = None;
             step.isolate_outputs = true;
             step.reason = Some(LifecycleReason::DeviceGenerationNotNewer);
         } else {
             self.device_generation = proof.new_device_generation;
             self.layout_generation += 1;
-            self.state = target.state();
+            self.pending_resume = Some(PendingResume {
+                target,
+                device_generation: self.device_generation,
+                layout_generation: self.layout_generation,
+            });
             step.requires_trusted_ui = true;
-            if matches!(target, ResumeTarget::Greeter | ResumeTarget::Locked) {
-                self.challenge_generation += 1;
-                step.create_challenge = true;
-                step.challenge_generation = Some(self.challenge_generation);
-            }
         }
         step.state = self.state;
         step
+    }
+
+    /// True while this exact device/layout generation still has an accepted,
+    /// not-yet-published resume target.
+    pub fn resume_is_pending(&self, target: ResumeTarget, device_generation: u32) -> bool {
+        self.state == SeatState::Paused
+            && self.pending_resume.is_some_and(|pending| {
+                pending.target == target
+                    && pending.device_generation == device_generation
+                    && pending.device_generation == self.device_generation
+                    && pending.layout_generation == self.layout_generation
+            })
+    }
+
+    /// Device generation of an accepted resume that has not been published
+    /// yet, if any.
+    pub fn pending_resume_generation(&self) -> Option<u32> {
+        self.pending_resume.map(|pending| pending.device_generation)
+    }
+
+    /// Re-decide the target of an accepted resume for the current login and
+    /// producer facts without waiting for a second device event. The device and
+    /// layout generations stay bound to the ticket that was actually proven.
+    pub fn rebind_pending_resume(&mut self, target: ResumeTarget) -> bool {
+        if self.state != SeatState::Paused {
+            return false;
+        }
+        match self.pending_resume.as_mut() {
+            Some(pending) => {
+                pending.target = target;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Publish the resumed target only after the safe surface is proven.
+    pub fn vt_resume_finish(
+        &mut self,
+        target: ResumeTarget,
+        device_generation: u32,
+    ) -> LifecycleStep {
+        if !self.resume_is_pending(target, device_generation) {
+            return self.invalid(LifecycleReason::InvalidState);
+        }
+        self.pending_resume = None;
+        self.effects_sealed = false;
+        let previous = self.state;
+        let mut step = self.step(previous);
+        self.state = target.state();
+        if matches!(target, ResumeTarget::Greeter) {
+            self.authorized_login = None;
+            self.authorized_domain = None;
+        }
+        step.requires_trusted_ui = true;
+        if matches!(target, ResumeTarget::Greeter | ResumeTarget::Locked) {
+            self.challenge_generation += 1;
+            step.create_challenge = true;
+            step.challenge_generation = Some(self.challenge_generation);
+        }
+        step.state = self.state;
+        step
+    }
+
+    pub fn vt_resume(&mut self, proof: DeviceResumeProof, target: ResumeTarget) -> LifecycleStep {
+        let prepare = self.vt_resume_prepare(proof, target);
+        if prepare.state == SeatState::Paused && prepare.reason.is_none() {
+            let mut finish = self.vt_resume_finish(target, self.device_generation);
+            finish.seal_normal_input = prepare.seal_normal_input;
+            finish.requires_full_snapshot = prepare.requires_full_snapshot;
+            finish.isolate_outputs = prepare.isolate_outputs;
+            finish
+        } else {
+            prepare
+        }
     }
 
     pub fn hotplug(&mut self, layout_generation: u32) -> LifecycleStep {
@@ -817,11 +1003,25 @@ impl SeatLifecycle {
     }
 
     pub fn suspend(&mut self) -> LifecycleStep {
+        let had_pending_resume = self.pending_resume.take().is_some();
+        if self.state == SeatState::Paused && had_pending_resume {
+            self.effects_sealed = true;
+            self.pause_generation += 1;
+            let previous = self.state;
+            let mut step = self.step(previous);
+            step.seal_normal_input = true;
+            step.requires_trusted_ui = true;
+            step.requires_full_snapshot = true;
+            step.state = self.state;
+            return step;
+        }
         if matches!(self.state, SeatState::Paused | SeatState::Quarantined) {
             return self.invalid(LifecycleReason::InvalidState);
         }
         let previous = self.state;
         let mut step = self.step(previous);
+        self.effects_sealed = true;
+        self.pause_generation += 1;
         step.seal_normal_input = true;
         step.requires_trusted_ui = true;
         step.requires_full_snapshot = true;
@@ -833,34 +1033,7 @@ impl SeatLifecycle {
     }
 
     pub fn resume(&mut self, proof: DeviceResumeProof, target: ResumeTarget) -> LifecycleStep {
-        if self.state != SeatState::Paused {
-            return self.invalid(LifecycleReason::InvalidState);
-        }
-        let previous = self.state;
-        let mut step = self.step(previous);
-        step.seal_normal_input = true;
-        step.requires_full_snapshot = true;
-        if !proof.device_reprobed {
-            self.state = SeatState::Quarantined;
-            step.isolate_outputs = true;
-            step.reason = Some(LifecycleReason::DeviceNotReprobed);
-        } else if proof.new_device_generation <= self.device_generation {
-            self.state = SeatState::Quarantined;
-            step.isolate_outputs = true;
-            step.reason = Some(LifecycleReason::DeviceGenerationNotNewer);
-        } else {
-            self.device_generation = proof.new_device_generation;
-            self.state = target.state();
-            step.requires_trusted_ui = true;
-            step.state = self.state;
-            if matches!(target, ResumeTarget::Greeter | ResumeTarget::Locked) {
-                self.challenge_generation += 1;
-                step.create_challenge = true;
-                step.challenge_generation = Some(self.challenge_generation);
-            }
-        }
-        step.state = self.state;
-        step
+        self.vt_resume(proof, target)
     }
 
     fn device_lost(&mut self) -> LifecycleStep {
@@ -870,7 +1043,10 @@ impl SeatLifecycle {
         step.isolate_outputs = true;
         step.requires_trusted_ui = true;
         step.requires_full_snapshot = true;
+        self.pending_resume = None;
         self.device_generation += 1;
+        self.effects_sealed = true;
+        self.pause_generation += 1;
         self.producer_ready = false;
         self.first_frame_proven = false;
         self.state = SeatState::Quarantined;
@@ -908,6 +1084,9 @@ impl SeatLifecycle {
         let previous = self.state;
         let mut step = self.step(previous);
         step.seal_normal_input = true;
+        self.pending_resume = None;
+        self.pause_generation += 1;
+        self.effects_sealed = true;
         self.producer_ready = false;
         self.first_frame_proven = false;
         if safe_state_proven {
@@ -951,6 +1130,7 @@ impl SeatLifecycle {
         step.requires_full_snapshot = true;
         if proof.complete() {
             self.state = SeatState::Checking;
+            self.effects_sealed = false;
             step.state = self.state;
         } else {
             step.isolate_outputs = true;
@@ -962,6 +1142,9 @@ impl SeatLifecycle {
     pub fn quarantine(&mut self) -> LifecycleStep {
         let previous = self.state;
         let mut step = self.step(previous);
+        self.pending_resume = None;
+        self.pause_generation += 1;
+        self.effects_sealed = true;
         step.seal_normal_input = true;
         step.isolate_outputs = true;
         step.requires_full_snapshot = true;
@@ -1172,6 +1355,20 @@ mod tests {
     }
 
     #[test]
+    fn pause_generation_advances_on_stop_and_isolation() {
+        let mut lifecycle = SeatLifecycle::new(1);
+        let step = lifecycle.device_authority_checked(true, true);
+        assert_eq!(step.state, SeatState::Greeter);
+        let initial = lifecycle.pause_generation();
+        let _ = lifecycle.suspend();
+        assert!(lifecycle.pause_generation() > initial);
+        let after_suspend = lifecycle.pause_generation();
+        let _ = lifecycle.quarantine();
+        assert!(lifecycle.pause_generation() > after_suspend);
+        assert_eq!(lifecycle.state(), SeatState::Quarantined);
+    }
+
+    #[test]
     fn vt_yield_resume_and_suspend_require_new_device_generation() {
         let mut lifecycle = SeatLifecycle::new(1);
         prepare_desktop(&mut lifecycle);
@@ -1261,6 +1458,48 @@ mod tests {
         );
         assert_eq!(step.state, SeatState::Greeter);
         assert!(step.create_challenge);
+    }
+
+    #[test]
+    fn suspend_cancels_pending_resume_and_stale_finish_cannot_publish() {
+        let mut lifecycle = SeatLifecycle::new(1);
+        prepare_desktop(&mut lifecycle);
+        lifecycle.vt_yield(TransitionProof::complete(true, true));
+        let base = lifecycle.device_generation();
+        let prepare = lifecycle.vt_resume_prepare(
+            DeviceResumeProof {
+                device_reprobed: true,
+                new_device_generation: base + 1,
+            },
+            ResumeTarget::Greeter,
+        );
+        assert_eq!(prepare.state, SeatState::Paused);
+        let first_generation = lifecycle.device_generation();
+        let challenge = lifecycle.challenge_generation();
+        let suspended = lifecycle.suspend();
+        assert_eq!(suspended.state, SeatState::Paused);
+        assert!(suspended.requires_full_snapshot);
+        let late = lifecycle.vt_resume_finish(ResumeTarget::Greeter, first_generation);
+        assert_eq!(late.state, SeatState::Paused);
+        assert_eq!(late.reason, Some(LifecycleReason::InvalidState));
+        assert_eq!(lifecycle.state(), SeatState::Paused);
+        assert_eq!(lifecycle.challenge_generation(), challenge);
+
+        let fresh = lifecycle.vt_resume_prepare(
+            DeviceResumeProof {
+                device_reprobed: true,
+                new_device_generation: base + 2,
+            },
+            ResumeTarget::Greeter,
+        );
+        assert_eq!(fresh.state, SeatState::Paused);
+        let second_generation = lifecycle.device_generation();
+        let stale = lifecycle.vt_resume_finish(ResumeTarget::Greeter, first_generation);
+        assert_eq!(stale.state, SeatState::Paused);
+        assert_eq!(stale.reason, Some(LifecycleReason::InvalidState));
+        let finished = lifecycle.vt_resume_finish(ResumeTarget::Greeter, second_generation);
+        assert_eq!(finished.state, SeatState::Greeter);
+        assert_eq!(finished.challenge_generation, Some(challenge + 1));
     }
 
     #[test]

@@ -343,3 +343,72 @@ fn support_tool_queries_a_running_daemon() {
         .expect("run seatloom-support");
     assert_eq!(output.status.code(), Some(1));
 }
+
+#[test]
+fn support_tool_reports_seat_and_queues_display_manager_actions() {
+    let fixture = fixture();
+    let socket = fixture.handle.control_path().to_string_lossy().to_string();
+    let status = Command::new(env!("CARGO_BIN_EXE_seatloom-support"))
+        .args([
+            "--control-socket",
+            &socket,
+            "--seat",
+            "1",
+            "--seat-generation",
+            "1",
+            "--status",
+        ])
+        .output()
+        .expect("run seatloom-support --status");
+    assert!(status.status.success());
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("seat:"), "status output: {stdout}");
+    assert!(stdout.contains("checking"), "status output: {stdout}");
+
+    for action in ["--lock", "--logout"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_seatloom-support"))
+            .args([
+                "--control-socket",
+                &socket,
+                "--seat",
+                "1",
+                "--seat-generation",
+                "1",
+                action,
+            ])
+            .output()
+            .expect("run seatloom-support action");
+        assert!(output.status.success(), "action {action} failed");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim(), "ok", "action {action}: {stdout}");
+    }
+}
+
+#[test]
+fn display_manager_requires_a_deployment_session_command() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_seatloomd"))
+        .args([
+            "--display-manager",
+            "--backend",
+            "headless",
+            "--session",
+            "none",
+            "--input",
+            "none",
+            "--producer-socket",
+            dir.path().join("producer.sock").to_str().expect("path"),
+            "--control-socket",
+            dir.path().join("control.sock").to_str().expect("path"),
+        ])
+        .output()
+        .expect("run seatloomd without a session command");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--session-command"),
+        "missing diagnostic: {stderr}"
+    );
+    assert!(!dir.path().join("producer.sock").exists());
+    assert!(!dir.path().join("control.sock").exists());
+}

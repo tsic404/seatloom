@@ -25,7 +25,9 @@ use seatloom_protocol::{
 };
 
 use crate::control::{self, ControlRequest, ControlResponse, TrustedInputEvent};
+use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::proc::{process_start_time, ProcVerifier};
+use crate::vt::VtProof;
 
 /// Daemon endpoints and the authorized account. Only `authority_uid` may issue
 /// login grants and credentials on the control socket.
@@ -43,7 +45,7 @@ enum WriterCommand {
 }
 
 type Writers = Arc<Mutex<HashMap<u64, Sender<WriterCommand>>>>;
-type TrustedInputQueue = Arc<Mutex<Vec<TrustedInputEvent>>>;
+pub type TrustedInputQueue = Arc<Mutex<Vec<TrustedInputEvent>>>;
 const MAX_TRUSTED_INPUT: usize = 64;
 
 /// Route device input through the engine and deliver it to the recipient the
@@ -286,6 +288,9 @@ pub struct DaemonHandle {
     sockets: Arc<Mutex<HashMap<u64, OwnedFd>>>,
     stopped: AtomicBool,
     trusted_inputs: TrustedInputQueue,
+    display_commands: DisplayCommandQueue,
+    managed: bool,
+    vt_proof: Option<Arc<VtProof>>,
 }
 
 impl DaemonHandle {
@@ -312,6 +317,34 @@ impl DaemonHandle {
             writers: self.writers.clone(),
             trusted: self.trusted_inputs.clone(),
         }
+    }
+
+    /// Queue of routed trusted-challenge input. The display manager is the
+    /// consumer when it is enabled; the control-plane poll remains available
+    /// for deployments without the built-in Greeter.
+    pub fn trusted_input_handle(&self) -> TrustedInputQueue {
+        self.trusted_inputs.clone()
+    }
+
+    /// Queue of privileged display-manager commands. The manager consumes it
+    /// from its own worker; the control plane only records the intent.
+    pub fn display_commands(&self) -> DisplayCommandQueue {
+        self.display_commands.clone()
+    }
+
+    /// In-process control dispatch for the multi-Seat supervisor. The caller
+    /// has already authenticated the original peer and bound the Seat id and
+    /// generation; no second socket endpoint exists to bypass that check.
+    pub fn control_request(&self, request: ControlRequest) -> ControlResponse {
+        handle_control_request(
+            request,
+            &self.engine,
+            &self.writers,
+            &self.trusted_inputs,
+            &self.display_commands,
+            self.managed,
+            self.vt_proof.as_ref(),
+        )
     }
 
     pub fn stop(&self) {
@@ -345,11 +378,41 @@ pub fn start(config: DaemonConfig) -> io::Result<DaemonHandle> {
     start_with_backend(config, Box::new(HeadlessBackend::new(clock)))
 }
 
+/// Start the single-Seat daemon with an explicit platform VT proof token.
+/// Production multi-Seat startup constructs this token from the device
+/// session's real grant evidence; library tests inject it directly.
+pub fn start_with_vt_proof(
+    config: DaemonConfig,
+    vt_proof: Option<Arc<VtProof>>,
+) -> io::Result<DaemonHandle> {
+    let clock = Arc::new(SystemClock);
+    let engine = Engine::new(
+        EngineConfig::new(config.seat.clone()),
+        clock,
+        Arc::new(ProcVerifier),
+        CredentialSigner::random(1),
+        Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    start_with_engine_inner(config, engine, false, true, vt_proof)
+}
+
 /// Start the daemon with an explicit output backend. Tests use this to drive
 /// queued presentation and ticket settlement deterministically.
 pub fn start_with_backend(
     config: DaemonConfig,
     backend: Box<dyn seatloom_core::PresentationBackend>,
+) -> io::Result<DaemonHandle> {
+    start_with_backend_mode(config, backend, false)
+}
+
+/// Start the daemon with the managed-display decision fixed before the
+/// control listener accepts its first request, so a low-level mutation can
+/// never race the mode switch.
+pub fn start_with_backend_mode(
+    config: DaemonConfig,
+    backend: Box<dyn seatloom_core::PresentationBackend>,
+    managed_display: bool,
 ) -> io::Result<DaemonHandle> {
     let clock = Arc::new(SystemClock);
     let engine_config = EngineConfig::new(config.seat.clone());
@@ -361,13 +424,52 @@ pub fn start_with_backend(
         backend,
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    start_with_engine(config, engine, managed_display)
+}
+
+/// Start endpoints around an already-built per-Seat engine. The multi-seat
+/// supervisor builds each engine with its own backend and uses this entry so a
+/// Seat cannot be replaced by another Seat's engine.
+pub fn start_with_engine(
+    config: DaemonConfig,
+    engine: Engine,
+    managed_display: bool,
+) -> io::Result<DaemonHandle> {
+    start_with_engine_inner(config, engine, managed_display, true, None)
+}
+
+/// Producer-only start used by the multi-Seat supervisor: control requests are
+/// dispatched in-process after the public entry authenticated the peer, so no
+/// internal control socket exists that could bypass that authorization.
+pub fn start_with_engine_producer_only(
+    config: DaemonConfig,
+    engine: Engine,
+    managed_display: bool,
+    vt_proof: Option<Arc<VtProof>>,
+) -> io::Result<DaemonHandle> {
+    start_with_engine_inner(config, engine, managed_display, false, vt_proof)
+}
+
+fn start_with_engine_inner(
+    config: DaemonConfig,
+    engine: Engine,
+    managed_display: bool,
+    with_control: bool,
+    vt_proof: Option<Arc<VtProof>>,
+) -> io::Result<DaemonHandle> {
     let engine = Arc::new(Mutex::new(engine));
     let writers: Writers = Arc::new(Mutex::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let trusted_inputs: TrustedInputQueue = Arc::new(Mutex::new(Vec::new()));
+    let display_commands: DisplayCommandQueue =
+        Arc::new(Mutex::new(std::collections::VecDeque::new()));
 
     let producer_listener = bind_seqpacket(&config.producer_socket)?;
-    let control_listener = bind_stream(&config.control_socket)?;
+    let control_listener = if with_control {
+        Some(bind_stream(&config.control_socket)?)
+    } else {
+        None
+    };
 
     let producer_engine = engine.clone();
     let producer_writers = writers.clone();
@@ -385,34 +487,39 @@ pub fn start_with_backend(
                 producer_shutdown,
             )
         })?;
-
-    let control_engine = engine.clone();
-    let control_writers = writers.clone();
-    let control_trusted = trusted_inputs.clone();
+    let control_shared = ControlShared {
+        engine: engine.clone(),
+        writers: writers.clone(),
+        trusted: trusted_inputs.clone(),
+        commands: display_commands.clone(),
+        managed: Arc::new(AtomicBool::new(managed_display)),
+        vt_proof: vt_proof.clone(),
+    };
     let control_shutdown = shutdown.clone();
     let authority_uid = config.authority_uid;
-    let control_thread = thread::Builder::new()
-        .name("seatloomd-control-accept".to_string())
-        .spawn(move || {
-            accept_control(
-                control_listener,
-                authority_uid,
-                control_engine,
-                control_writers,
-                control_trusted,
-                control_shutdown,
-            )
-        })?;
+    let mut threads = vec![producer_thread];
+    if let Some(listener) = control_listener {
+        threads.push(
+            thread::Builder::new()
+                .name("seatloomd-control-accept".to_string())
+                .spawn(move || {
+                    accept_control(listener, authority_uid, control_shared, control_shutdown)
+                })?,
+        );
+    }
 
     Ok(DaemonHandle {
         config,
         engine,
         writers,
         shutdown,
-        threads: Mutex::new(vec![producer_thread, control_thread]),
+        threads: Mutex::new(threads),
         sockets,
         stopped: AtomicBool::new(false),
         trusted_inputs,
+        display_commands,
+        managed: managed_display,
+        vt_proof,
     })
 }
 
@@ -672,25 +779,29 @@ fn recv_packet(fd: &OwnedFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
     Ok(Some((buf[..bytes_received].to_vec(), fds)))
 }
 
-fn accept_control(
-    listener: std::os::unix::net::UnixListener,
-    authority_uid: u32,
+#[derive(Clone)]
+struct ControlShared {
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
     trusted: TrustedInputQueue,
+    commands: DisplayCommandQueue,
+    managed: Arc<AtomicBool>,
+    vt_proof: Option<Arc<VtProof>>,
+}
+
+fn accept_control(
+    listener: std::os::unix::net::UnixListener,
+    authority_uid: u32,
+    shared: ControlShared,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let engine = engine.clone();
-                let writers = writers.clone();
-                let trusted = trusted.clone();
+                let shared = shared.clone();
                 let _ = thread::Builder::new()
                     .name("seatloomd-control-connection".to_string())
-                    .spawn(move || {
-                        control_connection(stream, authority_uid, engine, writers, trusted)
-                    });
+                    .spawn(move || control_connection(stream, authority_uid, shared));
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -703,9 +814,7 @@ fn accept_control(
 fn control_connection(
     mut stream: std::os::unix::net::UnixStream,
     authority_uid: u32,
-    engine: Arc<Mutex<Engine>>,
-    writers: Writers,
-    trusted: TrustedInputQueue,
+    shared: ControlShared,
 ) {
     let authorized = getsockopt(&stream, sockopt::PeerCredentials)
         .map(|credentials| credentials.uid() == authority_uid)
@@ -733,7 +842,15 @@ fn control_connection(
                 return;
             }
         };
-        let response = handle_control_request(request, &engine, &writers, &trusted);
+        let response = handle_control_request(
+            request,
+            &shared.engine,
+            &shared.writers,
+            &shared.trusted,
+            &shared.commands,
+            shared.managed.load(Ordering::SeqCst),
+            shared.vt_proof.as_ref(),
+        );
         if control::write_response(&mut stream, &response).is_err() {
             return;
         }
@@ -745,7 +862,24 @@ fn handle_control_request(
     engine: &Arc<Mutex<Engine>>,
     writers: &Writers,
     trusted: &TrustedInputQueue,
+    commands: &DisplayCommandQueue,
+    dm_mode: bool,
+    vt_proof: Option<&Arc<VtProof>>,
 ) -> ControlResponse {
+    if matches!(
+        &request,
+        ControlRequest::SeatVtYield { .. } | ControlRequest::SeatVtResume { .. }
+    ) && vt_proof.is_none_or(|proof| !proof.is_valid())
+    {
+        return ControlResponse::Err {
+            error: "unavailable".to_string(),
+        };
+    }
+    if dm_mode && manages_low_level(&request) {
+        return ControlResponse::Err {
+            error: "request is managed by the built-in display manager".to_string(),
+        };
+    }
     match request {
         ControlRequest::GrantLogin {
             login_instance,
@@ -802,11 +936,27 @@ fn handle_control_request(
                 .filter(|output_id| engine.is_output_quarantined(*output_id))
                 .collect();
             ControlResponse::Seat {
+                seat_id: engine.seat_id(),
+                seat_generation: engine.system().lifecycle().seat_generation(),
                 state: engine.system().state().label().to_string(),
                 input_sealed: engine.system().is_normal_input_sealed(),
                 quarantined_outputs,
                 trace_events: engine.trace().events().len(),
             }
+        }
+        ControlRequest::DisplayLock => {
+            commands
+                .lock()
+                .expect("display command lock")
+                .push_back(DisplayCommand::Lock);
+            ControlResponse::Ok { credential: None }
+        }
+        ControlRequest::DisplayLogout => {
+            commands
+                .lock()
+                .expect("display command lock")
+                .push_back(DisplayCommand::Logout);
+            ControlResponse::Ok { credential: None }
         }
         ControlRequest::SeatLock {
             trusted_coverage_proven,
@@ -815,7 +965,7 @@ fn handle_control_request(
             let step = engine.lock().expect("engine lock").system_mut().lock(
                 seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
             );
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::SeatUnlock { challenge_current } => {
             let step = engine
@@ -823,7 +973,7 @@ fn handle_control_request(
                 .expect("engine lock")
                 .system_mut()
                 .unlock_authenticated(challenge_current);
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::SeatLogout {
             trusted_coverage_proven,
@@ -832,16 +982,22 @@ fn handle_control_request(
             let step = engine.lock().expect("engine lock").system_mut().logout(
                 seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
             );
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::SeatVtYield {
             trusted_coverage_proven,
             stop_scan_proven,
         } => {
-            let step = engine.lock().expect("engine lock").system_mut().vt_yield(
-                seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
-            );
-            step_response(step)
+            let mut guard = engine.lock().expect("engine lock");
+            guard.seal_effects();
+            let step = guard
+                .system_mut()
+                .vt_yield(seatloom_core::TransitionProof::complete(
+                    trusted_coverage_proven,
+                    stop_scan_proven,
+                ));
+            drop(guard);
+            step_response(step, engine)
         }
         ControlRequest::SeatVtResume {
             device_reprobed,
@@ -865,26 +1021,28 @@ fn handle_control_request(
                 },
                 target,
             );
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::SeatHotplug { layout_generation } => {
             let step = engine
                 .lock()
                 .expect("engine lock")
                 .hotplug(layout_generation);
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::SeatGpuReset => {
-            let step = engine.lock().expect("engine lock").gpu_reset();
-            step_response(step)
+            let mut guard = engine.lock().expect("engine lock");
+            guard.seal_effects();
+            let step = guard.gpu_reset();
+            drop(guard);
+            step_response(step, engine)
         }
         ControlRequest::SeatCompositorLost => {
-            let step = engine
-                .lock()
-                .expect("engine lock")
-                .system_mut()
-                .compositor_disconnected();
-            step_response(step)
+            let mut guard = engine.lock().expect("engine lock");
+            guard.seal_effects();
+            let step = guard.system_mut().compositor_disconnected();
+            drop(guard);
+            step_response(step, engine)
         }
         ControlRequest::SeatControlPlaneLost { safe_state_proven } => {
             let step = engine
@@ -892,7 +1050,7 @@ fn handle_control_request(
                 .expect("engine lock")
                 .system_mut()
                 .control_plane_lost(safe_state_proven);
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::SeatControlPlaneRestored => {
             let step = engine
@@ -900,7 +1058,7 @@ fn handle_control_request(
                 .expect("engine lock")
                 .system_mut()
                 .control_plane_restored();
-            step_response(step)
+            step_response(step, engine)
         }
         ControlRequest::TrustedLayerShow {
             output_id,
@@ -1103,8 +1261,14 @@ fn handle_control_request(
     }
 }
 
-fn step_response(step: seatloom_core::LifecycleStep) -> ControlResponse {
+fn step_response(
+    step: seatloom_core::LifecycleStep,
+    engine: &Arc<Mutex<Engine>>,
+) -> ControlResponse {
+    let engine = engine.lock().expect("engine lock");
     ControlResponse::Seat {
+        seat_id: engine.seat_id(),
+        seat_generation: engine.system().lifecycle().seat_generation(),
         state: step.state.label().to_string(),
         input_sealed: step.seal_normal_input,
         quarantined_outputs: Vec::new(),
@@ -1200,4 +1364,150 @@ pub fn apply_input_startup(
         std::fs::write(path, format!("ready\ninput={state}\n"))?;
     }
     Ok(())
+}
+
+/// Requests a managed Seat refuses at the control endpoint. The built-in
+/// display manager is the only commit owner there, so these low-level
+/// mutations (and caller-supplied presentation proofs) would be a second
+/// writer. The platform's session events still reach the same seal entry.
+fn manages_low_level(request: &ControlRequest) -> bool {
+    matches!(
+        request,
+        ControlRequest::GrantLogin { .. }
+            | ControlRequest::IssueCredential { .. }
+            | ControlRequest::RevokeDomain { .. }
+            | ControlRequest::SeatLock { .. }
+            | ControlRequest::SeatUnlock { .. }
+            | ControlRequest::SeatLogout { .. }
+            | ControlRequest::SeatVtYield { .. }
+            | ControlRequest::SeatVtResume { .. }
+            | ControlRequest::SeatHotplug { .. }
+            | ControlRequest::SeatGpuReset
+            | ControlRequest::SeatCompositorLost
+            | ControlRequest::SeatControlPlaneLost { .. }
+            | ControlRequest::SeatControlPlaneRestored
+            | ControlRequest::TrustedLayerShow { .. }
+            | ControlRequest::TrustedLayerHide { .. }
+            | ControlRequest::QuarantineOutput { .. }
+            | ControlRequest::ReprobeOutput { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seatloom_core::{
+        CredentialSigner, EngineConfig, HeadlessBackend, ManualClock, OutputConfig, SeatConfig,
+    };
+
+    fn fixture() -> (
+        Arc<Mutex<Engine>>,
+        Writers,
+        TrustedInputQueue,
+        DisplayCommandQueue,
+    ) {
+        let clock = Arc::new(ManualClock::new(1));
+        let engine = Engine::new(
+            EngineConfig::new(SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            }),
+            clock.clone(),
+            Arc::new(crate::proc::ProcVerifier),
+            CredentialSigner::new([1; 32], 1),
+            Box::new(HeadlessBackend::new(clock)),
+        )
+        .expect("engine");
+        (
+            Arc::new(Mutex::new(engine)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        )
+    }
+
+    #[test]
+    fn managed_display_refuses_low_level_mutations_without_side_effects() {
+        let (engine, writers, trusted, commands) = fixture();
+        engine
+            .lock()
+            .expect("engine")
+            .display_manager_ready(true, true);
+        let challenge_before = engine.lock().expect("engine").system().trusted_challenge();
+        let layers_before = engine
+            .lock()
+            .expect("engine")
+            .system()
+            .trusted_layers(1)
+            .len();
+        let requests = vec![
+            ControlRequest::GrantLogin {
+                login_instance: 1,
+                login_generation: 1,
+                domain: 1,
+                seat: 1,
+                uid: 1000,
+                authorized_outputs: None,
+            },
+            ControlRequest::IssueCredential {
+                login_instance: 1,
+                login_generation: 1,
+                process_pid: 42,
+                process_start_time: 7,
+                role: 1,
+                purpose: 1,
+                domain: 1,
+                seat: 1,
+            },
+            ControlRequest::RevokeDomain {
+                domain: 1,
+                reason: "unavailable".to_string(),
+            },
+            ControlRequest::SeatLock {
+                trusted_coverage_proven: true,
+                stop_scan_proven: true,
+            },
+            ControlRequest::SeatUnlock {
+                challenge_current: true,
+            },
+            ControlRequest::SeatLogout {
+                trusted_coverage_proven: true,
+                stop_scan_proven: true,
+            },
+            ControlRequest::SeatVtYield {
+                trusted_coverage_proven: true,
+                stop_scan_proven: true,
+            },
+            ControlRequest::SeatVtResume {
+                device_reprobed: true,
+                new_device_generation: 9,
+                target: "greeter".to_string(),
+            },
+            ControlRequest::TrustedLayerShow {
+                output_id: 1,
+                kind: "greeter".to_string(),
+                visible_order: 10,
+                opaque: true,
+                covers_output: true,
+            },
+            ControlRequest::QuarantineOutput {
+                output_id: 1,
+                reason: "stop_scan_unproven".to_string(),
+            },
+        ];
+        for request in requests {
+            let response =
+                handle_control_request(request, &engine, &writers, &trusted, &commands, true, None);
+            assert!(
+                matches!(response, ControlResponse::Err { .. }),
+                "managed display must refuse the low-level request"
+            );
+        }
+        let engine = engine.lock().expect("engine");
+        assert_eq!(engine.system().state(), seatloom_core::SeatState::Greeter);
+        assert_eq!(engine.login_count(), 0);
+        assert_eq!(engine.system().trusted_challenge(), challenge_before);
+        assert_eq!(engine.system().trusted_layers(1).len(), layers_before);
+        assert!(!engine.system().lifecycle().effects_sealed());
+    }
 }

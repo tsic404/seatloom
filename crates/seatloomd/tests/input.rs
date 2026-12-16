@@ -15,9 +15,10 @@ use seatloom_protocol::{
 use seatloom_sdk::{Client, ConnectOptions, EventKind, SdkError};
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 use seatloomd::proc::process_start_time;
+use seatloomd::vt::VtProof;
 use seatloomd::{
-    apply_input_startup, input_startup_for_devices, pump_input, start, DaemonConfig, DaemonHandle,
-    InputStartup,
+    apply_input_startup, input_startup_for_devices, pump_input, start_with_vt_proof, DaemonConfig,
+    DaemonHandle, InputStartup,
 };
 use tempfile::TempDir;
 
@@ -32,12 +33,15 @@ fn fixture() -> Fixture {
         seat_id: 1,
         outputs: vec![OutputConfig::standard("primary", 320, 240)],
     };
-    let handle = start(DaemonConfig {
-        producer_socket: dir.path().join("producer.sock"),
-        control_socket: dir.path().join("control.sock"),
-        seat,
-        authority_uid: getuid().as_raw(),
-    })
+    let handle = start_with_vt_proof(
+        DaemonConfig {
+            producer_socket: dir.path().join("producer.sock"),
+            control_socket: dir.path().join("control.sock"),
+            seat,
+            authority_uid: getuid().as_raw(),
+        },
+        Some(std::sync::Arc::new(VtProof::new(true))),
+    )
     .expect("daemon starts");
     Fixture { _dir: dir, handle }
 }

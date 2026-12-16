@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::model::{BufferId, Clock, OutputId, SnapshotId};
 use crate::presentation::PresentationPath;
+use crate::render::OwnedSurface;
 use crate::trusted_ui::TrustedLayerKind;
 
 /// Trusted layer metadata the backend needs to compose or place a trusted
@@ -18,6 +19,14 @@ pub struct TrustedLayerDescriptor {
     pub visible_order: u32,
     pub opaque: bool,
     pub covers_output: bool,
+}
+/// One system-owned trusted layer with its already rendered pixels. The
+/// control plane verifies the metadata against its active trusted stack; the
+/// backend only composes these system surfaces and never reads Domain content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemLayer {
+    pub descriptor: TrustedLayerDescriptor,
+    pub pixels: OwnedSurface,
 }
 
 /// A frame offered to the output backend together with the imported storage
@@ -188,6 +197,19 @@ pub struct ScanoutStopEvidence {
 pub trait PresentationBackend: Send {
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision;
 
+    /// Present a system-owned frame that contains only trusted layers. This is
+    /// the boot, Greeter and lock-screen path: no producer buffer or Domain
+    /// authorization exists yet, but the output still needs a real commit.
+    fn submit_system(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+    ) -> BackendDecision {
+        let _ = (output_id, output_generation, layers);
+        BackendDecision::Rejected(Reason::Unsupported)
+    }
+
     /// Stable name of the selected output path for the support entry. It
     /// reports which backend answered, never a device path or identifier.
     fn label(&self) -> &'static str {
@@ -254,6 +276,28 @@ impl PresentationBackend for HeadlessBackend {
             gpu_complete: true,
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
+        })
+    }
+
+    fn submit_system(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+    ) -> BackendDecision {
+        let _ = (output_id, output_generation);
+        let output_frame_id = self.next_output_frame_id;
+        self.next_output_frame_id += 1;
+        BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            output_frame_id,
+            monotonic_time_ns: self.clock.mono_ns(),
+            scanout_complete: true,
+            gpu_complete: true,
+            layer_ids: layers
+                .iter()
+                .map(|layer| layer.descriptor.layer_id)
+                .collect(),
+            submission_sequence: output_frame_id,
         })
     }
 
