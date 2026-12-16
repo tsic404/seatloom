@@ -348,6 +348,15 @@ pub struct Capabilities {
     pub modes: Vec<String>,
     pub budget: u64,
     pub effects: Vec<EffectRef>,
+    /// Capabilities this connection currently holds on the output. A producer
+    /// re-queries after `CAPABILITIES_CHANGED` to learn whether a negotiated
+    /// tier such as `input.v1` is still effective. Optional on the wire: a 1.0
+    /// peer omits it and reads an empty list.
+    pub capabilities: Vec<String>,
+    /// Connection-scoped generation of the effective set. Optional on the
+    /// wire (0 = the peer does not report one); it lets a client discard a
+    /// reply that was snapshotted before a capability change.
+    pub negotiated_generation: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +479,14 @@ pub struct CapabilitiesChanged {
     pub output_id: u64,
     pub output_generation: u32,
     pub capability_generation: u32,
+    /// Effective capabilities for this connection after the change. The
+    /// connection-scoped set can change without the output's capability
+    /// generation moving, so the event carries the new set explicitly.
+    /// Optional on the wire, like `Capabilities::capabilities`.
+    pub capabilities: Vec<String>,
+    /// Connection-scoped generation of the new effective set, sharing its
+    /// version space with `Welcome::capability_generation`.
+    pub negotiated_generation: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -730,6 +747,12 @@ impl Message {
                 w.list(6, string_list(&caps.modes));
                 w.u64(7, caps.budget);
                 w.list(8, caps.effects.iter().map(encode_effect_ref).collect());
+                if !caps.capabilities.is_empty() {
+                    w.push(9, false, Value::List(string_list(&caps.capabilities)));
+                }
+                if caps.negotiated_generation != 0 {
+                    w.push(10, false, Value::U32(caps.negotiated_generation));
+                }
                 Ok(w.finish())
             }
             Message::Close => Ok(Vec::new()),
@@ -871,6 +894,12 @@ impl Message {
                 w.u64(2, changed.output_id);
                 w.u32(3, changed.output_generation);
                 w.u32(4, changed.capability_generation);
+                if !changed.capabilities.is_empty() {
+                    w.push(5, false, Value::List(string_list(&changed.capabilities)));
+                }
+                if changed.negotiated_generation != 0 {
+                    w.push(6, false, Value::U32(changed.negotiated_generation));
+                }
                 Ok(w.finish())
             }
             Message::Revoked(revoked) => {
@@ -973,7 +1002,7 @@ impl Message {
                 })
             }
             Kind::Capabilities => {
-                let r = TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6, 7, 8])?;
+                let r = TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
                 let formats = r
                     .list_known(4, &[1, 2])?
                     .iter()
@@ -995,6 +1024,11 @@ impl Message {
                     .iter()
                     .map(decode_effect_ref)
                     .collect::<Result<Vec<_>, _>>()?;
+                let capabilities = match r.optional_list(9)? {
+                    Some(items) => decode_string_list(&items)?,
+                    None => Vec::new(),
+                };
+                let negotiated_generation = r.optional_u32(10)?.unwrap_or(0);
                 Message::Capabilities(Capabilities {
                     output_id: r.u64(1)?,
                     output_generation: r.u32(2)?,
@@ -1004,6 +1038,8 @@ impl Message {
                     modes,
                     budget: r.u64(7)?,
                     effects,
+                    capabilities,
+                    negotiated_generation,
                 })
             }
             Kind::Close => {
@@ -1157,12 +1193,18 @@ impl Message {
                 })
             }
             Kind::CapabilitiesChanged => {
-                let r = TlvReader::parse_known(payload, &[1, 2, 3, 4])?;
+                let r = TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6])?;
+                let capabilities = match r.optional_list(5)? {
+                    Some(items) => decode_string_list(&items)?,
+                    None => Vec::new(),
+                };
                 Message::CapabilitiesChanged(CapabilitiesChanged {
                     event_id: r.u64(1)?,
                     output_id: r.u64(2)?,
                     output_generation: r.u32(3)?,
                     capability_generation: r.u32(4)?,
+                    capabilities,
+                    negotiated_generation: r.optional_u32(6)?.unwrap_or(0),
                 })
             }
             Kind::Revoked => {

@@ -15,9 +15,9 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::stat::fstat;
 use seatloom_protocol::{
     Accepted, ActivateProducer, BufferDescriptor, BufferDestroyed, BufferRegistered, BufferRetired,
-    BufferReusable, Capabilities, DiscardReason, Discarded, GetCapabilities, Hello, Message,
-    OutputView, Outputs, ProducerActive, ProtocolError, Reason, Rect, ReleaseBuffer, Revoked,
-    SubmitBuffer, Unsupported, Welcome,
+    BufferReusable, Capabilities, CapabilitiesChanged, DiscardReason, Discarded, GetCapabilities,
+    Hello, Message, OutputView, Outputs, ProducerActive, ProtocolError, Reason, Rect,
+    ReleaseBuffer, Revoked, SubmitBuffer, Unsupported, Welcome,
 };
 
 use crate::backend::{BackendDecision, BackendFrame, PresentationBackend};
@@ -47,6 +47,14 @@ pub const SERVER_CAPABILITY: &str = "buffer.v1";
 /// Capability that opts a producer connection into normalized input events.
 pub const INPUT_CAPABILITY: &str = "input.v1";
 pub const MAX_CREDENTIAL_LEN: usize = 4096;
+
+/// Per-connection plan for one effective-capability change: the outputs the
+/// connection may see and the generations its notification must carry.
+#[derive(Debug)]
+struct CapabilityChangePlan {
+    connection: u64,
+    capabilities: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -127,6 +135,21 @@ struct Connection {
     phase: Phase,
     negotiated: Option<Negotiated>,
     producer_id: Option<u64>,
+    /// The connection asked for input.v1 at HELLO. Only those connections are
+    /// notified when the effective input capability changes.
+    wants_input: bool,
+    /// Required capabilities from HELLO. ACTIVATE re-checks them, because the
+    /// effective set can change between WELCOME and activation.
+    required: Vec<String>,
+    /// Connection-scoped generation of the effective capability set, shared
+    /// with `WELCOME` and advanced on every real change. A reply that was
+    /// snapshotted before a change carries the old number, so a client can
+    /// discard it instead of rolling its cached set back.
+    negotiated_generation: u32,
+    /// Generation announced in `WELCOME`. ACTIVATE compares it with the current
+    /// one: a change while the connection was still negotiating produces no
+    /// event, so the change is replayed when the connection becomes active.
+    welcome_generation: u32,
     outstanding: HashMap<u64, Pending>,
     event_id: u64,
     buffers: HashMap<u64, BufferState>,
@@ -216,6 +239,10 @@ pub struct Engine {
     next_buffer_id: u64,
     next_snapshot_id: u64,
     next_barrier_id: u64,
+    /// Requests for closed tiers, keyed by stable tier name (`unknown` for
+    /// names outside the table). The map is bounded by the table size plus one
+    /// bucket, so client-supplied strings cannot grow it.
+    capability_refusals: std::collections::BTreeMap<String, u64>,
 }
 
 fn reader_evidence_kind(kind: ConsumerKind) -> EvidenceKind {
@@ -287,6 +314,7 @@ impl Engine {
             next_producer_id: 1,
             next_buffer_id: 1,
             next_snapshot_id: 1,
+            capability_refusals: std::collections::BTreeMap::new(),
             next_barrier_id: 1,
         })
     }
@@ -309,6 +337,103 @@ impl Engine {
             .iter()
             .find(|output| output.output_id == output_id)
             .map(|output| output.config.alias.as_str())
+    }
+
+    /// Record a refused tier request. The key is always a table name or the
+    /// `unknown` bucket, never the raw client string.
+    fn record_capability_refusal(&mut self, wire: &str) {
+        *self
+            .capability_refusals
+            .entry(wire.to_string())
+            .or_insert(0) += 1;
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        self.backend.label()
+    }
+
+    /// Tiers this deployment actually announces. A table row that is frozen
+    /// and proven is announced only while the feature is effective: `input.v1`
+    /// requires working input routing, so a deployment that opened no input
+    /// device reports `buffer.v1` alone.
+    pub fn announced_capabilities(&self) -> Vec<&'static str> {
+        crate::support::announced_wires(self.input_enabled)
+    }
+
+    /// Refused tier requests since start, ordered by tier name.
+    pub fn capability_refusals(&self) -> Vec<crate::support::RefusedCapability> {
+        self.capability_refusals
+            .iter()
+            .map(|(wire, count)| crate::support::RefusedCapability {
+                wire: wire.clone(),
+                count: *count,
+            })
+            .collect()
+    }
+
+    /// Evaluate an explicit enable request. An announced tier reports success;
+    /// every other tier is refused with its status and unlift condition and is
+    /// counted, so the attempt is observable without changing the announced
+    /// set.
+    pub fn request_tier(&mut self, wire: &str) -> crate::support::TierDecision {
+        let decision = crate::support::TierDecision::from_request(wire, self.input_enabled);
+        if !decision.announced {
+            let key = crate::capability::spec(wire)
+                .map(|spec| spec.wire)
+                .unwrap_or("unknown");
+            self.record_capability_refusal(key);
+        }
+        decision
+    }
+
+    /// What this deployment announces and refuses. This is the product support
+    /// entry: announced tiers, every closed tier with its unlift condition, the
+    /// per-output paths and refresh announcement, and the refusal counters.
+    pub fn support_report(&self) -> crate::support::SupportReport {
+        let quarantined_outputs = self
+            .seat
+            .outputs
+            .iter()
+            .map(|output| output.output_id)
+            .filter(|output_id| self.is_output_quarantined(*output_id))
+            .collect();
+        let outputs = self
+            .seat
+            .outputs
+            .iter()
+            .map(|output| crate::support::SupportOutput {
+                alias: output.config.alias.clone(),
+                output_id: output.output_id,
+                generation: output.generation,
+                capability_generation: output.capability_generation,
+                width: output.config.width,
+                height: output.config.height,
+                refresh_min_mhz: output.config.refresh_min_mhz,
+                refresh_max_mhz: output.config.refresh_max_mhz,
+                refresh_announced: output.config.refresh_min_mhz != 0
+                    && crate::capability::refresh_announced(output.config.refresh_min_mhz)
+                    && crate::capability::refresh_announced(output.config.refresh_max_mhz),
+                modes: output.config.modes.clone(),
+                direct_scanout: output.config.direct_scanout,
+                plane_composition: output.config.plane_composition,
+                full_system_composition: output.config.full_system_composition,
+            })
+            .collect();
+        crate::support::SupportReport {
+            schema: crate::support::SUPPORT_SCHEMA_VERSION,
+            backend: self.backend.label(),
+            announced: self.announced_capabilities(),
+            tiers: crate::support::all_tiers(self.input_enabled),
+            refused: self.capability_refusals(),
+            seat: crate::support::SupportSeat {
+                seat_id: self.seat.seat_id,
+                state: self.system.state().label().to_string(),
+                device_generation: self.system.device_generation(),
+                input_sealed: self.system.is_normal_input_sealed(),
+                quarantined_outputs,
+            },
+            outputs,
+        }
     }
 
     pub fn issuer_generation(&self) -> u32 {
@@ -341,8 +466,106 @@ impl Engine {
     /// Record whether the daemon attached a working device input source.
     /// Control status exposes this so a degraded `--input auto` start is
     /// observable instead of living only in a log line.
-    pub fn set_input_enabled(&mut self, enabled: bool) {
+    /// Publish the effective input state. A real transition updates the
+    /// negotiated capability set and returns one `CAPABILITIES_CHANGED` event
+    /// per output for every active producer that asked for input, so a
+    /// connected producer observes the withdrawal or renegotiation (C-100)
+    /// instead of silently losing input. `INPUT_CAPABILITY` is added back when
+    /// routing becomes effective again.
+    pub fn set_input_enabled(&mut self, enabled: bool) -> Vec<DeliveredEvents> {
+        if self.input_enabled == enabled {
+            return Vec::new();
+        }
         self.input_enabled = enabled;
+        // The negotiated capability set is connection-scoped, so only the
+        // connections that asked for input change. The output-scoped
+        // `capability_generation` deliberately stays put: it guards formats,
+        // sync types, modes, budget and effects, none of which move with
+        // input routing. Advancing it here invalidated Buffer-only producers'
+        // snapshots without any way for them to learn about it.
+        let mut plan: Vec<CapabilityChangePlan> = Vec::new();
+        for (connection, conn) in self.connections.iter_mut() {
+            if !conn.wants_input {
+                continue;
+            }
+            let Some(negotiated) = conn.negotiated.as_mut() else {
+                continue;
+            };
+            negotiated
+                .capabilities
+                .retain(|capability| capability != INPUT_CAPABILITY);
+            if enabled {
+                negotiated.capabilities.push(INPUT_CAPABILITY.to_string());
+            }
+            conn.negotiated_generation += 1;
+            if conn.phase != Phase::Active {
+                continue;
+            }
+            let capabilities = negotiated.capabilities.clone();
+            plan.push(CapabilityChangePlan {
+                connection: *connection,
+                capabilities,
+            });
+        }
+        let mut deliveries = Vec::new();
+        for CapabilityChangePlan {
+            connection,
+            capabilities,
+        } in plan
+        {
+            let Some(conn) = self.connections.get_mut(&connection) else {
+                continue;
+            };
+            let Some(producer) = conn
+                .producer_id
+                .and_then(|producer_id| self.producers.get(&producer_id))
+            else {
+                continue;
+            };
+            let Some(domain) = self.domains.get(&producer.domain) else {
+                continue;
+            };
+            let outputs: Vec<_> = self
+                .seat
+                .outputs
+                .iter()
+                .filter(|output| {
+                    domain
+                        .authorized_outputs
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&output.config.alias))
+                })
+                .map(|output| {
+                    (
+                        output.output_id,
+                        output.generation,
+                        output.capability_generation,
+                    )
+                })
+                .collect();
+            let generation = conn.generation;
+            let negotiated_generation = conn.negotiated_generation;
+            let mut events = Vec::new();
+            for (output_id, output_generation, capability_generation) in outputs {
+                conn.event_id += 1;
+                events.push(WireMessage {
+                    message: Message::CapabilitiesChanged(CapabilitiesChanged {
+                        event_id: conn.event_id,
+                        output_id,
+                        output_generation,
+                        capability_generation,
+                        capabilities: capabilities.clone(),
+                        negotiated_generation,
+                    }),
+                    request_id: 0,
+                    generation,
+                });
+            }
+            if !events.is_empty() {
+                deliveries.push(DeliveredEvents { connection, events });
+            }
+        }
+        deliveries
     }
 
     pub fn input_enabled(&self) -> bool {
@@ -757,6 +980,10 @@ impl Engine {
                 phase: Phase::AwaitingHello,
                 negotiated: None,
                 producer_id: None,
+                wants_input: false,
+                required: Vec::new(),
+                negotiated_generation: 1,
+                welcome_generation: 1,
                 outstanding: HashMap::new(),
                 event_id: 0,
                 buffers: HashMap::new(),
@@ -1254,34 +1481,94 @@ impl Engine {
             };
         };
         for required in &hello.required {
-            if required != SERVER_CAPABILITY && required != INPUT_CAPABILITY {
-                return HandleOutcome {
-                    out: vec![self.wire(
-                        connection,
-                        0,
-                        Message::Unsupported(Unsupported {
-                            reason: Reason::Unsupported,
-                            detail: Some(format!("unsupported capability {required}")),
-                        }),
-                    )],
-                    close: true,
-                };
+            match crate::capability::gate(required) {
+                crate::capability::GateDecision::Announced => {
+                    let Some(spec) = crate::capability::spec(required) else {
+                        continue;
+                    };
+                    if spec.tier == crate::capability::Tier::Input && !self.input_enabled {
+                        self.record_capability_refusal(spec.wire);
+                        return HandleOutcome {
+                            out: vec![self.wire(
+                                connection,
+                                0,
+                                Message::Unsupported(Unsupported {
+                                    reason: Reason::Unsupported,
+                                    detail: Some(
+                                        "input.v1 is frozen but not effective on this deployment: \
+                                         input routing is disabled; buffer.v1 remains available"
+                                            .to_string(),
+                                    ),
+                                }),
+                            )],
+                            close: true,
+                        };
+                    }
+                }
+                crate::capability::GateDecision::Refused(spec) => {
+                    self.record_capability_refusal(spec.wire);
+                    return HandleOutcome {
+                        out: vec![self.wire(
+                            connection,
+                            0,
+                            Message::Unsupported(Unsupported {
+                                reason: Reason::Unsupported,
+                                detail: Some(crate::capability::refusal_detail(spec)),
+                            }),
+                        )],
+                        close: true,
+                    };
+                }
+                crate::capability::GateDecision::Unknown => {
+                    self.record_capability_refusal("unknown");
+                    return HandleOutcome {
+                        out: vec![self.wire(
+                            connection,
+                            0,
+                            Message::Unsupported(Unsupported {
+                                reason: Reason::Unsupported,
+                                detail: Some(format!("unknown capability {required}")),
+                            }),
+                        )],
+                        close: true,
+                    };
+                }
+            }
+        }
+        // An optional tier that is not announced stays closed while the
+        // announced ones keep working: that is the defined buffer fallback,
+        // not an error. Record it so the support entry shows the attempt.
+        let announced = self.announced_capabilities();
+        for offered in &hello.optional {
+            if !announced.iter().any(|wire| wire == offered) {
+                let key = crate::capability::spec(offered)
+                    .map(|spec| spec.wire)
+                    .unwrap_or("unknown");
+                self.record_capability_refusal(key);
             }
         }
         let mut capabilities = Vec::new();
-        for capability in [SERVER_CAPABILITY, INPUT_CAPABILITY] {
+        for wire in &announced {
             if hello
                 .required
                 .iter()
                 .chain(hello.optional.iter())
-                .any(|offered| offered == capability)
+                .any(|offered| offered == *wire)
             {
-                capabilities.push(capability.to_string());
+                capabilities.push((*wire).to_string());
             }
         }
         let generation = self.connection_generation(connection);
+        let wants_input = hello
+            .required
+            .iter()
+            .chain(hello.optional.iter())
+            .any(|capability| capability == INPUT_CAPABILITY);
         if let Some(conn) = self.connections.get_mut(&connection) {
             conn.phase = Phase::Negotiated;
+            conn.wants_input = wants_input;
+            conn.required = hello.required.clone();
+            conn.welcome_generation = conn.negotiated_generation;
             conn.negotiated = Some(Negotiated {
                 capabilities: capabilities.clone(),
             });
@@ -1292,7 +1579,11 @@ impl Engine {
                     version_major: seatloom_protocol::PROTOCOL_MAJOR,
                     version_minor: minor,
                     capabilities,
-                    capability_generation: 1,
+                    capability_generation: self
+                        .connections
+                        .get(&connection)
+                        .map(|conn| conn.negotiated_generation)
+                        .unwrap_or(1),
                 }),
                 request_id,
                 generation,
@@ -1322,6 +1613,30 @@ impl Engine {
                 request_id,
                 Reason::Unavailable,
                 "not negotiated",
+            );
+        }
+        // The effective capability set can change between WELCOME and
+        // ACTIVATE. A required capability that was negotiated at WELCOME but
+        // is no longer effective must give a definite refusal instead of a
+        // silent downgrade.
+        let announced = self.announced_capabilities();
+        let missing = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| {
+                conn.required
+                    .iter()
+                    .find(|required| !announced.contains(&required.as_str()))
+            })
+            .cloned();
+        if let Some(missing) = missing {
+            if let Some(spec) = crate::capability::spec(&missing) {
+                self.record_capability_refusal(spec.wire);
+            }
+            return self.conn_error(
+                connection,
+                Reason::Unsupported,
+                format!("required capability {missing} is no longer effective"),
             );
         }
         let credentials = activate.credential;
@@ -1394,25 +1709,83 @@ impl Engine {
             domain.active_producer = Some(producer_id);
         }
         let generation = self.connection_generation(connection);
+        let (negotiated_generation, welcome_generation, capabilities) = self
+            .connections
+            .get(&connection)
+            .map(|conn| {
+                (
+                    conn.negotiated_generation,
+                    conn.welcome_generation,
+                    conn.negotiated
+                        .as_ref()
+                        .map(|negotiated| negotiated.capabilities.clone())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or((1, 1, Vec::new()));
         if let Some(conn) = self.connections.get_mut(&connection) {
             conn.phase = Phase::Active;
             conn.producer_id = Some(producer_id);
         }
         self.system.producer_activated(true);
-        HandleOutcome {
-            out: vec![WireMessage {
-                message: Message::ProducerActive(ProducerActive {
-                    producer_id,
-                    domain_id: claims.domain,
-                    seat_id: claims.seat,
-                    connection_generation: generation,
-                    authorization_generation,
-                }),
-                request_id,
-                generation,
-            }],
-            close: false,
+        let mut out = vec![WireMessage {
+            message: Message::ProducerActive(ProducerActive {
+                producer_id,
+                domain_id: claims.domain,
+                seat_id: claims.seat,
+                connection_generation: generation,
+                authorization_generation,
+            }),
+            request_id,
+            generation,
+        }];
+        // The effective set can change between WELCOME and ACTIVATE; that
+        // change produced no event because the connection was not active yet.
+        // Replay it here so the producer never starts from the stale WELCOME
+        // set.
+        if negotiated_generation != welcome_generation {
+            let outputs: Vec<(u64, u32, u32)> = self
+                .domains
+                .get(&claims.domain)
+                .map(|domain| {
+                    self.seat
+                        .outputs
+                        .iter()
+                        .filter(|output| {
+                            domain
+                                .authorized_outputs
+                                .as_ref()
+                                .is_none_or(|names| names.contains(&output.config.alias))
+                        })
+                        .map(|output| {
+                            (
+                                output.output_id,
+                                output.generation,
+                                output.capability_generation,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(conn) = self.connections.get_mut(&connection) {
+                for (output_id, output_generation, capability_generation) in outputs {
+                    conn.event_id += 1;
+                    out.push(WireMessage {
+                        message: Message::CapabilitiesChanged(CapabilitiesChanged {
+                            event_id: conn.event_id,
+                            output_id,
+                            output_generation,
+                            capability_generation,
+                            capabilities: capabilities.clone(),
+                            negotiated_generation,
+                        }),
+                        request_id: 0,
+                        generation,
+                    });
+                }
+            }
         }
+        HandleOutcome { out, close: false }
     }
 
     fn handle_get_outputs(&mut self, connection: u64, request_id: u64) -> HandleOutcome {
@@ -1525,6 +1898,19 @@ impl Engine {
         {
             return Err(Reason::Unavailable);
         }
+        let (capabilities, negotiated_generation) = self
+            .connections
+            .get(&connection)
+            .map(|conn| {
+                (
+                    conn.negotiated
+                        .as_ref()
+                        .map(|negotiated| negotiated.capabilities.clone())
+                        .unwrap_or_default(),
+                    conn.negotiated_generation,
+                )
+            })
+            .unwrap_or_default();
         Ok(Message::Capabilities(Capabilities {
             output_id: output.output_id,
             output_generation: output.generation,
@@ -1534,6 +1920,8 @@ impl Engine {
             modes: output.config.modes.clone(),
             budget: output.config.budget,
             effects: output.config.effects.clone(),
+            capabilities,
+            negotiated_generation,
         }))
     }
 

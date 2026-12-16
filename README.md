@@ -72,6 +72,39 @@ composition. Frame submissions must carry their own color space, transfer
 function and transform; the protocol does not default them from the output
 configuration.
 
+## Capability tiers and support entry
+
+Only a tier that is frozen in the merged design *and* proven by evidence is
+announced, and only while it is effective: today that is `buffer.v1`, with
+`input.v1` joining it only while input routing is effective (a deployment that
+opened no input device announces `buffer.v1` alone). Every other tier — Scene,
+Graph, Shader (`C-101`–`C-106`, draft/candidate), DRI3/GLX, cross-GPU, guest
+window export, the 60/120/144/240 Hz refresh tiers and multi-Seat — stays closed
+and is refused with the condition that would lift it:
+
+```sh
+seatloom-support                       # announced and closed tiers
+seatloom-support --tier refresh.120    # refused, exit 1, prints the unlift condition
+seatloomd --enable-tier graph.v1       # refused, the daemon does not start with it
+```
+
+A producer that lists a closed tier as *optional* keeps the Buffer path (the
+defined fallback); one that requires it receives `UNSUPPORTED` and the
+connection closes. The same holds for `input.v1` while input routing is not
+effective: it is not announced, an optional request falls back to Buffer, and a
+required one is refused. Losing the last input device withdraws the capability
+and notifies connected producers with `CAPABILITIES_CHANGED`; restoring routing
+re-announces it. A presentation mode without a proven tier is rejected at
+configuration time, so no deployment can advertise a candidate mode. A refresh
+window (`refresh_min_mhz`/`refresh_max_mhz`) is accepted as the C-90 timing
+information passed to producers, but it announces nothing: the `refresh.*`
+tiers stay closed, the support report keeps `refresh_announced = false`, and a
+producer may claim a frame time only for a `refresh.<rate>` tier it negotiated,
+so an unproven window is refused at the producer entry and Buffer is used.
+The gate table is `crates/seatloom-core/src/capability.rs`; the recorded
+evidence and 待证 items are in `docs/support-matrix.md`. SDK integration and
+error mapping are in `docs/sdk.md`.
+
 ## System output backend and device entry
 
 The daemon can run the real DRM/KMS output path, loaded at runtime so hosts
@@ -149,7 +182,23 @@ bash scripts/smoke.sh
 
 CI (`.github/workflows/ci.yml`) runs formatting, clippy with
 `-D warnings`, the full test suite, the conformance fixtures, the smoke test,
-and a line-coverage gate of at least 80%.
+and a line-coverage gate of at least 80%. The packaging gate
+(`packaging/tests.sh`: reproducibility, install, upgrade and downgrade
+refusal) is required in CI but not wired yet: the automation identity cannot
+push workflow changes. See `docs/operations.md` for the pending permission and
+the job to add.
+
+Packaging, installation and version verification live in `packaging/`:
+
+```sh
+bash packaging/build.sh          # reproducible artifact in dist/
+bash packaging/install.sh dist/seatloom-*.tar.gz --prefix /usr/local
+seatloom-support                 # support matrix + package identity
+```
+
+`packaging/tests.sh` proves that two clean builds of the same commit and
+version are byte-identical, then installs, upgrades and refuses a downgrade.
+See `docs/operations.md` for the full flow.
 
 ## Running the demo
 
@@ -349,15 +398,23 @@ than the demo binary, because they need the daemon lifecycle.
 - `crates/seatloom-sdk` — producer client: request IDs, event delivery in
   queue or callback mode, FD handling and the 64 outstanding request limit.
 - `crates/seatloomd` — the daemon: `SOCK_SEQPACKET` producer endpoint,
-  protected `SOCK_STREAM` control endpoint, and process-identity proof checks.
+  protected `SOCK_STREAM` control endpoint, process-identity proof checks, the
+  `seatloomd` and `seatloom-support` binaries, and the support entry
+  (`support_info`, `package`).
 - `crates/seatloom-example-producer` — minimal third-party Buffer-only
   producer (supervisor + child).
 - `crates/seatloom-example-compositor` — reference client compositor on the
   SDK: announced-surface admission, settlement audit, multi-output frames,
   reconnect and revocation handling.
+- `crates/seatloom-core/src/capability.rs` and `src/support.rs` — the
+  capability gate table and the support report it feeds.
+- `packaging/` — reproducible artifact, installer/upgrader and the packaging
+  gate script.
+- `docs/` — support matrix and evidence records, SDK integration guide,
+  operations guide.
 
 ## Contributing
 
-There is no published contribution guide, release process, or security policy
-beyond the design repository; open an issue here for now. No license has been
-declared.
+There is no published contribution guide or security policy beyond the design
+repository; open an issue here for now. The workspace metadata declares
+`MIT OR Apache-2.0`; no license text is checked in yet.

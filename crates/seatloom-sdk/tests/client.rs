@@ -14,8 +14,9 @@ use nix::unistd::{getuid, pipe, write};
 use seatloom_core::{IssueRequest, LoginGrant, OutputConfig, PresentationBackend, SeatConfig};
 use seatloom_protocol::{
     encode_record, parse_record, Accepted, ActivateProducer, BufferDescriptor, BufferReusable,
-    Message, PlaneDesc, Presented, ProducerActive, ProtocolError, Reason, ReuseReason,
-    SubmitBuffer, VersionRange, Welcome, HEADER_LEN, MAX_FDS, MAX_PAYLOAD,
+    CapabilitiesChanged, Header, Kind, Message, PlaneDesc, Presented, ProducerActive,
+    ProtocolError, Reason, ReuseReason, SubmitBuffer, Tlv, TlvWriter, Value, VersionRange, Welcome,
+    HEADER_LEN, MAX_FDS, MAX_PAYLOAD,
 };
 use seatloom_sdk::{BufferHandle, Client, ConnectOptions, Event, EventKind, EventMode, SdkError};
 use seatloomd::{start, start_with_backend, DaemonConfig, DaemonHandle};
@@ -70,6 +71,14 @@ impl TestDaemon {
                 authorized_outputs: None,
             })
             .expect("grant login");
+        // Model a deployment with effective input routing so the fixture can
+        // negotiate input.v1; a daemon that never enables input advertises
+        // buffer.v1 alone.
+        handle
+            .engine()
+            .lock()
+            .expect("engine")
+            .set_input_enabled(true);
         TestDaemon {
             _dir: dir,
             handle,
@@ -227,6 +236,61 @@ fn drain_until_complete(client: &Client, request: u64) -> Vec<Event> {
         );
     }
     events
+}
+
+#[test]
+fn capability_change_refreshes_the_sdk_view_and_the_wire_query() {
+    let daemon = TestDaemon::new(None);
+    let client = daemon.connect();
+    assert!(client
+        .negotiated_capabilities()
+        .iter()
+        .any(|capability| capability == "input.v1"));
+    let outputs = client.outputs().expect("outputs");
+    let output = &outputs.outputs[0];
+    let before = client
+        .capabilities(output.output_id, output.output_generation)
+        .expect("capabilities");
+    assert!(before
+        .capabilities
+        .iter()
+        .any(|capability| capability == "input.v1"));
+
+    daemon.handle.device_input().set_input_enabled(false);
+
+    let changed = loop {
+        match client
+            .next_event(Some(Duration::from_secs(2)))
+            .expect("event")
+        {
+            event if matches!(event.kind, EventKind::CapabilitiesChanged { .. }) => break event,
+            _ => continue,
+        }
+    };
+    let EventKind::CapabilitiesChanged { capabilities, .. } = changed.kind else {
+        unreachable!()
+    };
+    assert_eq!(capabilities, vec!["buffer.v1".to_string()]);
+    assert!(
+        !client
+            .negotiated_capabilities()
+            .iter()
+            .any(|capability| capability == "input.v1"),
+        "the SDK must not keep the WELCOME cache"
+    );
+    let after = client
+        .capabilities(output.output_id, output.output_generation)
+        .expect("capabilities");
+    assert_eq!(
+        after.capabilities,
+        vec!["buffer.v1".to_string()],
+        "the wire query must expose the current effective set"
+    );
+    assert_eq!(
+        after.capability_generation, before.capability_generation,
+        "the output-scoped generation must not move with input routing"
+    );
+    client.disconnect().expect("disconnect");
 }
 
 #[test]
@@ -615,6 +679,12 @@ enum FakeScript {
     DuplicateEvents,
     SyncConflict,
     AsyncIncompleteError,
+    /// Sends a capability change before the activation reply and answers the
+    /// next `GET_CAPABILITIES` with a snapshot taken before that change.
+    HandshakeRace,
+    /// Behaves like a 1.0 daemon: its `CAPABILITIES` reply has no capability
+    /// set or negotiated generation at all.
+    LegacyCapabilitiesReply,
 }
 
 fn start_scripted(script: FakeScript) -> (TempDir, Client, std::thread::JoinHandle<()>) {
@@ -649,6 +719,95 @@ fn dummy_submission(frame_id: u64) -> SubmitBuffer {
         transfer_function: Some("srgb".to_string()),
         transform: Some(0),
     }
+}
+
+/// A 1.0 daemon omits the capability set and the negotiated generation. That
+/// absence is "no information", never "the effective set is empty", so the
+/// negotiated `buffer.v1` must survive the query and Buffer keeps working.
+#[test]
+fn a_legacy_capabilities_reply_does_not_clear_the_negotiated_set() {
+    let (_dir, client, server) = start_scripted(FakeScript::LegacyCapabilitiesReply);
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec!["buffer.v1".to_string()]
+    );
+
+    let reply = client.capabilities(1, 1).expect("capabilities");
+    assert!(
+        reply.capabilities.is_empty(),
+        "a 1.0 reply carries no capability set"
+    );
+    assert_eq!(reply.negotiated_generation, 0);
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec!["buffer.v1".to_string()],
+        "a reply without the field must not clear the negotiated set"
+    );
+    assert_eq!(
+        client.capability_generation(),
+        1,
+        "the handshake generation must be kept"
+    );
+
+    // The Buffer path still works after the legacy reply.
+    let fence = ready_fence();
+    let request = client
+        .submit(dummy_submission(1), fence.as_fd())
+        .expect("submit");
+    let events = drain_until_complete(&client, request);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event.kind, EventKind::Presented { .. })));
+
+    client.disconnect().expect("disconnect");
+    drop(client);
+    let _ = server.join();
+}
+
+/// The activation reply can be preceded by a capability change, and a query
+/// reply snapshotted before such a change can arrive after it. Neither may
+/// fail the handshake nor roll the cached set back.
+#[test]
+fn capability_change_races_the_handshake_and_stale_replies_do_not_roll_back() {
+    let (_dir, client, server) = start_scripted(FakeScript::HandshakeRace);
+
+    // connect() succeeded even though the change arrived before PRODUCER_ACTIVE,
+    // and the set is already settled when it returns.
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec!["buffer.v1".to_string()]
+    );
+    assert_eq!(client.capability_generation(), 2);
+
+    // The change is also delivered as an event, not swallowed by the handshake.
+    let event = client
+        .next_event(Some(Duration::from_secs(2)))
+        .expect("early capability event");
+    match event.kind {
+        EventKind::CapabilitiesChanged { capabilities, .. } => {
+            assert_eq!(capabilities, vec!["buffer.v1".to_string()])
+        }
+        other => panic!("expected capabilities change, got {other:?}"),
+    }
+
+    // A reply snapshotted before the change still reports its stale content and
+    // its older generation, but must not replace the newer cached set.
+    let stale = client.capabilities(1, 1).expect("capabilities");
+    assert_eq!(stale.negotiated_generation, 1);
+    assert!(stale
+        .capabilities
+        .iter()
+        .any(|capability| capability == "input.v1"));
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec!["buffer.v1".to_string()],
+        "a stale query reply must not roll the cached set back"
+    );
+    assert_eq!(client.capability_generation(), 2);
+
+    client.disconnect().expect("disconnect");
+    drop(client);
+    let _ = server.join();
 }
 
 #[test]
@@ -722,7 +881,7 @@ fn scripted_server(listener: OwnedFd, script: FakeScript) {
     let raw = accept(listener.as_raw_fd()).expect("accept");
     // SAFETY: accept returned an owned descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    if !fake_handshake(&fd) {
+    if !fake_handshake_scripted(&fd, script) {
         return;
     }
     while let Some((bytes, fds)) = fake_recv(&fd) {
@@ -737,6 +896,103 @@ fn scripted_server(listener: OwnedFd, script: FakeScript) {
         match (script, message) {
             (_, Message::Close) => {
                 fake_send(&fd, &Message::CloseAck, header.request_id, 1);
+            }
+            (FakeScript::LegacyCapabilitiesReply, Message::GetCapabilities(_)) => {
+                // A 1.0 payload: tags 1..8 only, no capability set or
+                // negotiated generation.
+                let mut writer = TlvWriter::new();
+                writer.u64(1, 1);
+                writer.u32(2, 1);
+                writer.u32(3, 1);
+                writer.list(
+                    4,
+                    vec![vec![
+                        Tlv {
+                            tag: 1,
+                            required: true,
+                            value: Value::U32(FOURCC_XR24),
+                        },
+                        Tlv {
+                            tag: 2,
+                            required: true,
+                            value: Value::U64(0),
+                        },
+                    ]],
+                );
+                writer.list(
+                    5,
+                    vec![vec![Tlv {
+                        tag: 1,
+                        required: true,
+                        value: Value::U16(1),
+                    }]],
+                );
+                writer.list(
+                    6,
+                    vec![vec![Tlv {
+                        tag: 1,
+                        required: true,
+                        value: Value::Utf8("buffer".to_string()),
+                    }]],
+                );
+                writer.u64(7, 0);
+                writer.list(8, Vec::new());
+                fake_send_payload(
+                    &fd,
+                    Kind::Capabilities,
+                    &writer.finish(),
+                    header.request_id,
+                    1,
+                );
+            }
+            (FakeScript::LegacyCapabilitiesReply, Message::SubmitBuffer(_)) => {
+                let request_id = header.request_id;
+                let accepted = Message::Accepted(Accepted {
+                    event_id: 10,
+                    frame_id: 1,
+                    snapshot_id: 1,
+                    request_complete: false,
+                });
+                let presented = Message::Presented(Presented {
+                    event_id: 11,
+                    frame_id: 1,
+                    snapshot_id: 1,
+                    output_id: 1,
+                    output_generation: 1,
+                    output_frame_id: 7,
+                    monotonic_time_ns: 9,
+                    request_complete: false,
+                });
+                let reusable = Message::BufferReusable(BufferReusable {
+                    event_id: 12,
+                    frame_id: 1,
+                    snapshot_id: 1,
+                    buffer_id: 1,
+                    buffer_generation: 1,
+                    ticket_id: 3,
+                    reason: ReuseReason::AllReadersReleased,
+                    request_complete: true,
+                });
+                fake_send(&fd, &accepted, request_id, 1);
+                fake_send(&fd, &presented, request_id, 1);
+                fake_send(&fd, &reusable, request_id, 1);
+            }
+            (FakeScript::HandshakeRace, Message::GetCapabilities(_)) => {
+                // The reply was snapshotted before the withdrawal: stale
+                // content with the older negotiated generation.
+                let stale = Message::Capabilities(seatloom_protocol::Capabilities {
+                    output_id: 1,
+                    output_generation: 1,
+                    capability_generation: 1,
+                    formats: Vec::new(),
+                    sync_types: Vec::new(),
+                    modes: Vec::new(),
+                    budget: 0,
+                    effects: Vec::new(),
+                    capabilities: vec!["buffer.v1".to_string(), "input.v1".to_string()],
+                    negotiated_generation: 1,
+                });
+                fake_send(&fd, &stale, header.request_id, 1);
             }
             (FakeScript::SyncConflict, Message::GetOutputs) => {
                 let error = Message::Error(ProtocolError {
@@ -792,7 +1048,14 @@ fn scripted_server(listener: OwnedFd, script: FakeScript) {
     }
 }
 
-fn fake_handshake(fd: &OwnedFd) -> bool {
+fn handshake_capabilities(script: FakeScript) -> Vec<String> {
+    match script {
+        FakeScript::HandshakeRace => vec!["buffer.v1".to_string(), "input.v1".to_string()],
+        _ => vec!["buffer.v1".to_string()],
+    }
+}
+
+fn fake_handshake_scripted(fd: &OwnedFd, script: FakeScript) -> bool {
     let Some((hello_bytes, hello_fds)) = fake_recv(fd) else {
         return false;
     };
@@ -806,7 +1069,7 @@ fn fake_handshake(fd: &OwnedFd) -> bool {
     let welcome = Message::Welcome(Welcome {
         version_major: 1,
         version_minor: 0,
-        capabilities: vec!["buffer.v1".to_string()],
+        capabilities: handshake_capabilities(script),
         capability_generation: 1,
     });
     fake_send(fd, &welcome, 1, 1);
@@ -824,6 +1087,19 @@ fn fake_handshake(fd: &OwnedFd) -> bool {
         Message::decode_payload(activate_header.kind, activate_payload),
         Ok(Message::ActivateProducer(ActivateProducer { .. }))
     ));
+    if matches!(script, FakeScript::HandshakeRace) {
+        // The withdrawal lands between HELLO and ACTIVATE: the event is sent
+        // before the activation reply on purpose.
+        let changed = Message::CapabilitiesChanged(CapabilitiesChanged {
+            event_id: 1,
+            output_id: 1,
+            output_generation: 1,
+            capability_generation: 1,
+            capabilities: vec!["buffer.v1".to_string()],
+            negotiated_generation: 2,
+        });
+        fake_send(fd, &changed, 0, 1);
+    }
     let active = Message::ProducerActive(ProducerActive {
         producer_id: 1,
         domain_id: 1,
@@ -852,7 +1128,7 @@ fn fake_server(listener: OwnedFd, received: Arc<AtomicU64>) {
     let raw = accept(listener.as_raw_fd()).expect("accept");
     // SAFETY: accept returned an owned descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    if !fake_handshake(&fd) {
+    if !fake_handshake_scripted(&fd, FakeScript::SyncConflict) {
         return;
     }
     while let Some((bytes, fds)) = fake_recv(&fd) {
@@ -878,6 +1154,16 @@ fn fake_server(listener: OwnedFd, received: Arc<AtomicU64>) {
 
 fn fake_send(fd: &OwnedFd, message: &Message, request_id: u64, generation: u32) {
     let bytes = encode_record(message, request_id, generation, 0).expect("encode");
+    let iov = [std::io::IoSlice::new(&bytes)];
+    sendmsg::<()>(fd.as_raw_fd(), &iov, &[], MsgFlags::MSG_NOSIGNAL, None).expect("send");
+}
+
+/// Send a hand-built payload, so a test can produce the exact bytes a 1.0 peer
+/// would write instead of the current encoder's output.
+fn fake_send_payload(fd: &OwnedFd, kind: Kind, payload: &[u8], request_id: u64, generation: u32) {
+    let header = Header::new(kind, request_id, generation, payload.len(), 0);
+    let mut bytes = header.encode().to_vec();
+    bytes.extend_from_slice(payload);
     let iov = [std::io::IoSlice::new(&bytes)];
     sendmsg::<()>(fd.as_raw_fd(), &iov, &[], MsgFlags::MSG_NOSIGNAL, None).expect("send");
 }

@@ -7,8 +7,10 @@
 //! domains.
 
 pub mod control;
+pub mod package;
 pub mod proc;
 pub mod server;
+pub mod support_info;
 
 pub use control::{ControlRequest, ControlResponse};
 pub use server::{

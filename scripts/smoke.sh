@@ -19,7 +19,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Pin every environment-dependent selection: the smoke test is a
+# deterministic protocol check, and a host with DRM master access or readable
+# input devices must not change which backend or input path it exercises.
 target/debug/seatloomd \
+    --backend headless \
+    --session none \
+    --input none \
     --producer-socket "$work/producer.sock" \
     --control-socket "$work/control.sock" \
     --output primary=640x480 \

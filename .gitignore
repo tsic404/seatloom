@@ -2,3 +2,4 @@
 *.profraw
 *.profdata
 lcov.info
+/dist

@@ -267,6 +267,10 @@ pub struct LibInputSource {
     pending: Vec<DeviceEvent>,
     /// Devices libinput currently holds open for this seat.
     devices_open: usize,
+    /// Set when the libinput context cannot be dispatched any more. A faulted
+    /// source cannot prove that any device still routes input, so it reports
+    /// no devices instead of the last count it happened to observe.
+    faulted: bool,
 }
 
 // SAFETY: the libinput context is owned and only used by the single input
@@ -337,6 +341,7 @@ impl LibInputSource {
             devices: HashMap::new(),
             pending: Vec::new(),
             devices_open: 0,
+            faulted: false,
         };
         // `assign_seat` only schedules device opening; dispatch now so a seat
         // whose device nodes are all unreadable is not mistaken for usable
@@ -496,23 +501,41 @@ impl InputSource for LibInputSource {
             nix::poll::PollFlags::POLLIN,
         )];
         let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let ready = nix::poll::poll(
-            &mut pollfd,
-            nix::poll::PollTimeout::try_from(timeout_ms).unwrap_or(nix::poll::PollTimeout::MAX),
-        )
-        .map_err(|err| BackendError::Io(format!("poll libinput fd: {err}")))?;
+        let ready = loop {
+            match nix::poll::poll(
+                &mut pollfd,
+                nix::poll::PollTimeout::try_from(timeout_ms).unwrap_or(nix::poll::PollTimeout::MAX),
+            ) {
+                // A signal between poll and the event loop is retryable: the
+                // device state is unchanged.
+                Err(nix::errno::Errno::EINTR) => continue,
+                Ok(ready) => break ready,
+                Err(err) => {
+                    self.faulted = true;
+                    return Err(BackendError::Io(format!("poll libinput fd: {err}")));
+                }
+            }
+        };
         if ready == 0 {
             return Ok(Vec::new());
         }
         let rc = unsafe { (self.api.dispatch)(self.libinput) };
         if rc < 0 {
+            // The context can no longer be driven. The cached device count is
+            // then no evidence that input still routes, so withdraw it.
+            self.faulted = true;
             return Err(BackendError::Io("libinput_dispatch failed".to_string()));
         }
+        self.faulted = false;
         Ok(self.drain_events())
     }
 
     fn device_count(&self) -> usize {
-        self.devices_open
+        if self.faulted {
+            0
+        } else {
+            self.devices_open
+        }
     }
 }
 
@@ -587,6 +610,7 @@ mod tests {
         slot: 0,
     }];
     static ADDED_INDEX: AtomicUsize = AtomicUsize::new(0);
+    static DISPATCH_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn added_only_get_event(_li: *mut c_void) -> *mut c_void {
         let index = ADDED_INDEX.fetch_add(1, Ordering::SeqCst);
@@ -638,7 +662,12 @@ mod tests {
         0
     }
     unsafe extern "C" fn fake_dispatch(_li: *mut c_void) -> c_int {
-        0
+        if DISPATCH_FAILURES.load(Ordering::SeqCst) > 0 {
+            DISPATCH_FAILURES.fetch_sub(1, Ordering::SeqCst);
+            -1
+        } else {
+            0
+        }
     }
     unsafe extern "C" fn fake_get_key(_event: *mut c_void) -> u32 {
         77
@@ -715,7 +744,66 @@ mod tests {
             devices: HashMap::new(),
             pending: Vec::new(),
             devices_open: 0,
+            faulted: false,
         }
+    }
+
+    /// A faulted libinput context cannot prove that any device still routes
+    /// input. The cached open-device count must be withdrawn while it is
+    /// faulted and restored on the next successful dispatch.
+    #[test]
+    fn dispatch_failure_withdraws_the_cached_device_count_and_recovers() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        ADDED_INDEX.store(0, Ordering::SeqCst);
+        let (read, write_end) = nix::unistd::pipe().expect("pipe");
+        nix::unistd::write(&write_end, b"x").expect("signal readable");
+        let mut api = fake_api();
+        api.get_event = added_only_get_event;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&read);
+        let mut source = test_source(api, fd);
+
+        // Normal phase: one device opens, so it reports one device.
+        nix::unistd::write(&write_end, b"x").expect("signal readable");
+        let events = source.poll(Duration::ZERO).expect("poll");
+        assert!(matches!(events[0], DeviceEvent::Added { .. }));
+        assert_eq!(
+            InputSource::device_count(&source),
+            1,
+            "an open device must be reported"
+        );
+
+        // Persistent failure: dispatch keeps failing while the cached count
+        // still says one device opened.
+        DISPATCH_FAILURES.store(2, Ordering::SeqCst);
+        nix::unistd::write(&write_end, b"x").expect("signal readable");
+        assert!(source.poll(Duration::ZERO).is_err());
+        assert_eq!(
+            source.devices_open, 1,
+            "the stale count is retained internally, as the reviewer reported"
+        );
+        assert_eq!(
+            InputSource::device_count(&source),
+            0,
+            "a faulted source must not announce a device it can no longer route"
+        );
+        nix::unistd::write(&write_end, b"x").expect("signal readable");
+        assert!(source.poll(Duration::ZERO).is_err());
+        assert_eq!(
+            InputSource::device_count(&source),
+            0,
+            "a sustained failure keeps the device withdrawn"
+        );
+
+        // Recovery: a successful dispatch restores the observed count.
+        nix::unistd::write(&write_end, b"x").expect("signal readable");
+        assert!(source.poll(Duration::ZERO).is_ok());
+        assert_eq!(
+            InputSource::device_count(&source),
+            1,
+            "recovery must restore the device"
+        );
+        drop(read);
+        drop(write_end);
     }
 
     #[test]

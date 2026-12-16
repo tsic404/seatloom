@@ -62,6 +62,8 @@ pub enum EventKind {
         output_id: u64,
         output_generation: u32,
         capability_generation: u32,
+        /// Effective capabilities for this connection after the change.
+        capabilities: Vec<String>,
     },
     Revoked {
         domain_id: u64,
@@ -226,6 +228,7 @@ impl Event {
                 output_id: changed.output_id,
                 output_generation: changed.output_generation,
                 capability_generation: changed.capability_generation,
+                capabilities: changed.capabilities.clone(),
             },
         }
     }

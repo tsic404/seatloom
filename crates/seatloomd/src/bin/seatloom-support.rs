@@ -1,0 +1,302 @@
+//! Product support entry for Seatloom.
+//!
+//! The tool answers three questions with the same table the daemon gates on:
+//! what this build announces, what it keeps closed (and the condition that
+//! would lift it), and what a running deployment currently has effective. An
+//! explicit `--tier` attempt is refused for every closed tier, so an operator
+//! sees the refusal and the unlift condition instead of a silent fallback.
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Parser;
+use seatloom_core::{SupportTier, SUPPORT_SCHEMA_VERSION};
+use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
+use seatloomd::support_info;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "seatloom-support",
+    about = "Report the Seatloom support matrix and capability-tier decisions"
+)]
+struct Args {
+    /// Control socket of a running seatloomd. Without it the static matrix of
+    /// this build is printed.
+    #[arg(long)]
+    control_socket: Option<PathBuf>,
+
+    /// Attempt to enable one capability tier. A closed tier is refused.
+    #[arg(long)]
+    tier: Option<String>,
+
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match (args.control_socket.as_deref(), args.tier.as_deref()) {
+        (Some(path), Some(tier)) => remote_tier(path, tier, args.json),
+        (Some(path), None) => remote_report(path, args.json),
+        (None, Some(tier)) => local_tier(tier, args.json),
+        (None, None) => {
+            let value = serde_json::json!({
+                "schema": SUPPORT_SCHEMA_VERSION,
+                "package": seatloomd::package::identity_json(),
+                "announced": seatloom_core::support::announced_wires(false),
+                "tiers": support_info::tier_rows(false),
+            });
+            if args.json {
+                println!("{value}");
+            } else {
+                print_announced(&value);
+                print_tiers();
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn print_announced(value: &serde_json::Value) {
+    let package = &value["package"];
+    println!(
+        "package: {} {} commit={} target={}",
+        package["name"].as_str().unwrap_or("unknown"),
+        package["version"].as_str().unwrap_or("unknown"),
+        package["commit"].as_str().unwrap_or("unknown"),
+        package["target"].as_str().unwrap_or("unknown"),
+    );
+    print_announced_block(value);
+}
+
+fn print_announced_block(value: &serde_json::Value) {
+    let announced = value["announced"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    println!("announced: {announced}");
+}
+
+fn print_tiers() {
+    println!("tiers:");
+    for tier in support_info::tier_rows(false) {
+        print_tier(&tier);
+    }
+}
+
+fn print_tier(tier: &SupportTier) {
+    let state = if tier.announced {
+        "announced"
+    } else {
+        "closed"
+    };
+    println!(
+        "  {:<22} {:<9} {:<7} {}",
+        tier.wire,
+        tier.status.label(),
+        state,
+        if tier.announced {
+            tier.note.to_string()
+        } else {
+            format!("unlift: {}", tier.unlift)
+        }
+    );
+}
+
+fn local_tier(tier: &str, json: bool) -> ExitCode {
+    let decision = seatloom_core::TierDecision::from_request(tier, false);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&decision).expect("decision serializes")
+        );
+    } else {
+        println!(
+            "{}: {} status={} evidence={} reason={}",
+            decision.wire,
+            if decision.announced {
+                "announced"
+            } else {
+                "refused"
+            },
+            decision.status,
+            decision.evidence,
+            decision.reason.unwrap_or("none"),
+        );
+        if !decision.announced {
+            println!("unlift: {}", decision.unlift);
+        }
+    }
+    if decision.announced {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn remote_tier(path: &Path, tier: &str, json: bool) -> ExitCode {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("seatloom-support: {path:?}: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let request = ControlRequest::EnableTier {
+        tier: tier.to_string(),
+    };
+    if let Err(err) = write_request(&mut stream, &request) {
+        eprintln!("seatloom-support: {err}");
+        return ExitCode::from(2);
+    }
+    let response = match read_response(&mut stream) {
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            eprintln!("seatloom-support: daemon closed the control channel");
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("seatloom-support: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match response {
+        ControlResponse::Tier {
+            wire,
+            announced,
+            spec_status,
+            evidence,
+            clause,
+            unlift,
+            reason,
+        } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "wire": wire,
+                        "announced": announced,
+                        "status": spec_status,
+                        "evidence": evidence,
+                        "clause": clause,
+                        "unlift": unlift,
+                        "reason": reason,
+                    })
+                );
+            } else {
+                println!(
+                    "{wire}: {} status={spec_status} evidence={evidence} reason={}",
+                    if announced { "announced" } else { "refused" },
+                    reason.unwrap_or_else(|| "none".to_string()),
+                );
+                if !announced {
+                    println!("unlift: {unlift}");
+                }
+            }
+            if announced {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        ControlResponse::Err { error } => {
+            eprintln!("seatloom-support: {error}");
+            ExitCode::from(2)
+        }
+        other => {
+            eprintln!("seatloom-support: unexpected response {other:?}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn remote_report(path: &Path, json: bool) -> ExitCode {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("seatloom-support: {path:?}: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = write_request(&mut stream, &ControlRequest::SupportInfo) {
+        eprintln!("seatloom-support: {err}");
+        return ExitCode::from(2);
+    }
+    let response = match read_response(&mut stream) {
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            eprintln!("seatloom-support: daemon closed the control channel");
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("seatloom-support: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let ControlResponse::Support { json: body } = response else {
+        eprintln!("seatloom-support: unexpected response");
+        return ExitCode::from(2);
+    };
+    if json {
+        println!("{body}");
+        return ExitCode::SUCCESS;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        println!("{body}");
+        return ExitCode::SUCCESS;
+    };
+    print_announced(&value);
+    println!(
+        "seat: {} device_generation={} input_sealed={}",
+        value["seat"]["state"].as_str().unwrap_or("unknown"),
+        value["seat"]["device_generation"],
+        value["seat"]["input_sealed"],
+    );
+    if let Some(outputs) = value["outputs"].as_array() {
+        for output in outputs {
+            println!(
+                "output {}: {}x{} modes={} refresh={}..{} announced={}",
+                output["alias"].as_str().unwrap_or("unknown"),
+                output["width"],
+                output["height"],
+                output["modes"],
+                output["refresh_min_mhz"],
+                output["refresh_max_mhz"],
+                output["refresh_announced"],
+            );
+        }
+    }
+    if let Some(refused) = value["refused"].as_array() {
+        for entry in refused {
+            println!(
+                "refused {}: {}",
+                entry["wire"].as_str().unwrap_or("unknown"),
+                entry["count"]
+            );
+        }
+    }
+    if let Some(tiers) = value["tiers"].as_array() {
+        for tier in tiers {
+            println!(
+                "  {:<22} {:<9} {:<7} {}",
+                tier["wire"].as_str().unwrap_or("unknown"),
+                tier["status"].as_str().unwrap_or("unknown"),
+                if tier["announced"].as_bool().unwrap_or(false) {
+                    "announced"
+                } else {
+                    "closed"
+                },
+                tier["unlift"].as_str().unwrap_or("")
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}

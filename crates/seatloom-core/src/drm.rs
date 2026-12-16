@@ -690,6 +690,9 @@ impl DrmKmsBackend {
 }
 
 impl PresentationBackend for DrmKmsBackend {
+    fn label(&self) -> &'static str {
+        "drm"
+    }
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
         if !self.enabled {
             return BackendDecision::Uncertain(Reason::Unavailable);
