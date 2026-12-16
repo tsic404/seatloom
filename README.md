@@ -264,6 +264,74 @@ scanout is a separate reader-control action and does not itself deliver a
 reusable receipt. Producers that submit a real DMA-BUF can use `direct`
 scanout instead.
 
+## Client compositor example
+
+`crates/seatloom-example-compositor` is a reference client compositor built on
+`seatloom-sdk`. It is not the product compositor (`luwe-compositor`, a separate
+repository): it exists to exercise the announced producer surface end to end.
+
+```sh
+target/debug/seatloom-example-compositor \
+    --control-socket /run/seatloom/control.sock \
+    --producer-socket /run/seatloom/producer.sock \
+    --login 1 --domain 1 --seat 1 --frames 2
+```
+
+The supervisor grants the login, starts itself again in compositor mode and
+delivers the one-time credential over the child's protected stdin (standing in
+for the session manager). Compositor mode connects, enumerates every authorized
+output, snapshots each output's capabilities, imports one full-frame Buffer per
+output, submits it, prints the settlement sequence and retires the Buffer. It
+also prints the tier decisions it made, so a refused or degraded path is
+visible in the run itself.
+
+Only the complete-Buffer path is announced. Scene, Render Graph and restricted
+Shader tiers have no wire message, X11 DRI3/GLX, per-window guest export and
+cross-GPU zero copy have no evidence on this surface, and an output that
+advertises no measured refresh interval cannot carry a refresh claim. The
+example refuses those with a stable reason, or falls back to the announced
+Buffer path when the caller only preferred them, and never announces them
+itself:
+
+```text
+compositor: tier=scene decision=fallback_to_buffer reason=not_announced
+compositor: tier=x11_dri3 decision=refused reason=not_representable
+compositor: refresh refused output=primary hz=60 reason=unmeasured_refresh
+```
+
+The `decision=` lines are the announced-surface probe: they report what the
+example *would* do, before any frame exists. `--tier scene --fallback` turns
+that decision into an attempt and prints the action it actually took, with the
+request it created:
+
+```text
+compositor: tier=scene fallback=buffer reason=not_announced output=secondary request=6
+```
+
+Without `--fallback` a non-Buffer tier is required, so it is refused before any
+import (`required=true decision=refused`).
+
+Every `PRESENTED` line says what the example actually observed. A `PRESENTED`
+event is a protocol receipt; the producer protocol does not carry backend
+internals, so this client holds no KMS flip, vblank or plane evidence. The
+backend label is an operator declaration (`--backend stand-in|drm`), and runs
+against the headless/virtual backend are labelled as a stand-in:
+
+```text
+compositor: presented request=7 evidence=protocol receipt only; backend label=stand-in
+(virtual/headless stand-in, not a physical output); no KMS/flip evidence is observed by this client
+```
+
+The integration tests drive a real daemon and assert the settlement order and
+generation rules: `ACCEPTED` then `PRESENTED`/`DISCARDED` then one
+`BUFFER_REUSABLE` per reader ticket, a request only reusable after its
+completing receipt, `event_id` strictly increasing and delivered once,
+multi-output snapshots, revocation that never reports reusable storage,
+reconnect into a new epoch that rejects old identifiers, and a control-plane
+loss that requires re-querying the output generation before presenting again.
+Reconnect, revocation and control-plane recovery are driven by the tests rather
+than the demo binary, because they need the daemon lifecycle.
+
 ## Repository layout
 
 - `crates/seatloom-protocol` — record header, TLV encoding, message vocabulary,
@@ -284,6 +352,9 @@ scanout instead.
   protected `SOCK_STREAM` control endpoint, and process-identity proof checks.
 - `crates/seatloom-example-producer` — minimal third-party Buffer-only
   producer (supervisor + child).
+- `crates/seatloom-example-compositor` — reference client compositor on the
+  SDK: announced-surface admission, settlement audit, multi-output frames,
+  reconnect and revocation handling.
 
 ## Contributing
 

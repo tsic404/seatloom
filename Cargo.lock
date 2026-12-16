@@ -380,6 +380,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "seatloom-example-compositor"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nix",
+ "seatloom-core",
+ "seatloom-protocol",
+ "seatloom-sdk",
+ "seatloomd",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "seatloom-example-producer"
 version = "0.1.0"
 dependencies = [
