@@ -6,6 +6,7 @@ members = [
     "crates/seatloom-sdk",
     "crates/seatloomd",
     "crates/seatloom-example-producer",
+    "crates/seatloom-example-compositor",
 ]
 
 [workspace.package]
