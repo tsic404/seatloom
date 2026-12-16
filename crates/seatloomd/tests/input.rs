@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::process;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::unistd::getuid;
 use seatloom_core::{
@@ -207,6 +207,9 @@ fn auto_input_unavailable_is_visible_in_ready_file_and_status() {
 #[test]
 fn routed_device_input_reaches_producer_with_ordered_events_and_sequence_ids() {
     let fixture = fixture();
+    // Negotation happens at HELLO: input.v1 is only announced (and therefore
+    // negotiated) while input routing is effective, so enable it first.
+    apply_input_startup(&fixture.handle, InputStartup::Enabled, None).expect("input enabled");
     let client = connect_client(&fixture, false);
     present_first_frame(&client);
     let producer_id = client.producer().producer_id;
@@ -697,19 +700,368 @@ fn input_worker_publishes_device_hotplug_and_last_removal() {
         devices: 0,
     };
     let sink = fixture.handle.device_input();
-    let engine = fixture.handle.engine();
     let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
     assert!(!input_status(&mut stream), "input starts disabled");
 
-    pump_input(&mut source, &sink, &engine, 1, Duration::ZERO).expect("first pump");
+    pump_input(&mut source, &sink, 1, Duration::ZERO).expect("first pump");
     assert!(
         input_status(&mut stream),
         "the first opened device must publish enabled input"
     );
 
-    pump_input(&mut source, &sink, &engine, 1, Duration::ZERO).expect("second pump");
+    pump_input(&mut source, &sink, 1, Duration::ZERO).expect("second pump");
     assert!(
         !input_status(&mut stream),
         "removing the last device must publish disabled input"
     );
+}
+
+/// Mirrors `LibInputSource`'s fault contract: while dispatch keeps failing the
+/// cached open-device count stays behind but the source reports no routable
+/// device, and a later successful poll restores it.
+struct FaultingInput {
+    devices_open: usize,
+    faulted: bool,
+    failing: bool,
+}
+
+impl InputSource for FaultingInput {
+    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DeviceEvent>, BackendError> {
+        if self.failing {
+            self.faulted = true;
+            return Err(BackendError::Io("libinput_dispatch failed".to_string()));
+        }
+        self.faulted = false;
+        Ok(Vec::new())
+    }
+
+    fn device_count(&self) -> usize {
+        if self.faulted {
+            0
+        } else {
+            self.devices_open
+        }
+    }
+}
+
+#[test]
+fn last_device_removal_notifies_the_connected_producer() {
+    let fixture = fixture();
+    apply_input_startup(&fixture.handle, InputStartup::Enabled, None).expect("input enabled");
+    let client = connect_client(&fixture, false);
+    present_first_frame(&client);
+    let sink = fixture.handle.device_input();
+    let mut source = ScriptedInput {
+        steps: VecDeque::from(vec![(vec![DeviceEvent::Removed { device_id: 7 }], 0)]),
+        devices: 1,
+    };
+
+    pump_input(&mut source, &sink, 1, Duration::ZERO).expect("pump");
+
+    let mut capability_change = None;
+    for _ in 0..8 {
+        match client.next_event(Some(Duration::from_millis(500))) {
+            Ok(event) => {
+                if let EventKind::CapabilitiesChanged {
+                    output_id,
+                    capabilities,
+                    ..
+                } = event.kind
+                {
+                    capability_change = Some((output_id, capabilities));
+                    break;
+                }
+            }
+            Err(err) => panic!("no capability change after last device removal: {err}"),
+        }
+    }
+    let (output_id, capabilities) =
+        capability_change.expect("removal must notify the connected producer");
+    assert_eq!(output_id, 1);
+    assert_eq!(
+        capabilities,
+        vec!["buffer.v1".to_string()],
+        "the event must carry the withdrawn effective set, not just a version"
+    );
+    assert!(
+        !client
+            .negotiated_capabilities()
+            .iter()
+            .any(|capability| capability == "input.v1"),
+        "the SDK must not keep the WELCOME cache after the withdrawal"
+    );
+    assert!(!fixture
+        .handle
+        .engine()
+        .lock()
+        .expect("engine")
+        .input_enabled());
+}
+
+/// One source across the three phases the reviewer named: healthy, sustained
+/// dispatch failure while the cached count still says one device, and recovery.
+/// The announcement and the connected producer's negotiated capability must
+/// follow the real routing state, not the cached count.
+#[test]
+fn sustained_input_failure_withdraws_and_recovery_restores_the_routed_capability() {
+    let fixture = fixture();
+    apply_input_startup(&fixture.handle, InputStartup::Enabled, None).expect("input enabled");
+    let client = connect_client(&fixture, false);
+    present_first_frame(&client);
+    let sink = fixture.handle.device_input();
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    let mut source = FaultingInput {
+        devices_open: 1,
+        faulted: false,
+        failing: false,
+    };
+
+    assert!(pump_input(&mut source, &sink, 1, Duration::ZERO).is_ok());
+    assert!(input_status(&mut stream), "a healthy source is announced");
+
+    // Sustained failure: the stale count still says one open device.
+    source.failing = true;
+    for _ in 0..2 {
+        assert!(pump_input(&mut source, &sink, 1, Duration::ZERO).is_err());
+        assert_eq!(source.devices_open, 1, "the cached count stays stale");
+        assert!(
+            !input_status(&mut stream),
+            "a faulted source must withdraw the announced capability"
+        );
+    }
+    let withdrawal = wait_for_capabilities(&client);
+    assert!(
+        !withdrawal.iter().any(|capability| capability == "input.v1"),
+        "the connected producer must be told input is gone: {withdrawal:?}"
+    );
+
+    // Recovery restores the capability and tells the producer again.
+    source.failing = false;
+    assert!(pump_input(&mut source, &sink, 1, Duration::ZERO).is_ok());
+    assert!(input_status(&mut stream), "recovery re-announces input");
+    let recovery = wait_for_capabilities(&client);
+    assert!(
+        recovery.iter().any(|capability| capability == "input.v1"),
+        "the producer must learn that input is back: {recovery:?}"
+    );
+    assert!(
+        client
+            .negotiated_capabilities()
+            .iter()
+            .any(|capability| capability == "input.v1"),
+        "the SDK must not keep the WELCOME cache after recovery"
+    );
+}
+
+fn wait_for_capabilities(client: &Client) -> Vec<String> {
+    for _ in 0..16 {
+        match client.next_event(Some(Duration::from_secs(2))) {
+            Ok(event) => {
+                if let EventKind::CapabilitiesChanged { capabilities, .. } = event.kind {
+                    return capabilities;
+                }
+            }
+            Err(err) => panic!("no capabilities change: {err}"),
+        }
+    }
+    panic!("no capabilities change arrived");
+}
+
+/// A connection that requested no tier except `input.v1` negotiates an empty
+/// additional set: WELCOME carries only `input.v1`, and withdrawing it makes the
+/// real effective set empty with a non-zero generation. The SDK must apply that
+/// empty set (it is not the "peer sent no information" case) and recover.
+#[test]
+fn withdrawing_the_only_negotiated_tier_empties_the_reported_set() {
+    let fixture = fixture();
+    apply_input_startup(&fixture.handle, InputStartup::Enabled, None).expect("input enabled");
+    let credential = grant_and_issue(&fixture);
+    let mut options = ConnectOptions::new(fixture.handle.producer_path(), credential);
+    options.required_capabilities = Vec::new();
+    options.optional_capabilities = vec!["input.v1".to_string()];
+    let client = Client::connect(options).expect("connect with only input.v1");
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec!["input.v1".to_string()]
+    );
+    assert_eq!(client.capability_generation(), 1);
+
+    fixture.handle.device_input().set_input_enabled(false);
+    let capabilities = wait_for_capabilities(&client);
+    assert!(
+        capabilities.is_empty(),
+        "the withdrawal must announce the empty effective set: {capabilities:?}"
+    );
+    assert!(
+        client.negotiated_capabilities().is_empty(),
+        "an empty set with a generation is a real state and must be applied"
+    );
+    assert_eq!(
+        client.capability_generation(),
+        2,
+        "the applied set must carry its generation"
+    );
+
+    fixture.handle.device_input().set_input_enabled(true);
+    let capabilities = wait_for_capabilities(&client);
+    assert_eq!(capabilities, vec!["input.v1".to_string()]);
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec!["input.v1".to_string()]
+    );
+    assert_eq!(client.capability_generation(), 3);
+}
+
+/// Real Engine, real sockets: submit frames continuously while the input
+/// capability is withdrawn and restored. Every withdrawal must reach the
+/// client as a `CAPABILITIES_CHANGED` event in id order; a change event
+/// enqueued after a larger-id frame event would be silently dropped by the
+/// client's ordering guard.
+#[test]
+fn concurrent_frames_do_not_hide_a_capability_withdrawal() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+    let fixture = fixture();
+    apply_input_startup(&fixture.handle, InputStartup::Enabled, None).expect("input enabled");
+    let client = Arc::new(connect_client(&fixture, false));
+    let outputs = client.outputs().expect("outputs");
+    let output_id = outputs
+        .outputs
+        .iter()
+        .find(|output| output.alias == "primary")
+        .expect("primary output")
+        .output_id;
+    let output_generation = outputs
+        .outputs
+        .iter()
+        .find(|output| output.alias == "primary")
+        .expect("primary output")
+        .output_generation;
+    let capability_generation = client
+        .capabilities(output_id, output_generation)
+        .expect("capabilities")
+        .capability_generation;
+
+    let mut buffers = Vec::new();
+    for _ in 0..4 {
+        let width = 320u32;
+        let height = 240u32;
+        let stride = width * 4;
+        let file = tempfile::tempfile().expect("temp file");
+        file.set_len(u64::from(stride) * u64::from(height))
+            .expect("size");
+        let descriptor = BufferDescriptor {
+            width,
+            height,
+            fourcc: FOURCC_XR24,
+            modifier: 0,
+            planes: vec![PlaneDesc {
+                fd_slot: 0,
+                offset: 0,
+                stride,
+            }],
+            sync_type: 1,
+        };
+        let buffer = client
+            .register_buffer(&descriptor, &[file.as_fd()])
+            .expect("buffer registered");
+        buffers.push(buffer);
+    }
+
+    let submitted = Arc::new(AtomicU64::new(0));
+    let submitter = {
+        let client = client.clone();
+        let buffers = buffers.clone();
+        let submitted = submitted.clone();
+        std::thread::spawn(move || {
+            let mut frame_id = 1u64;
+            loop {
+                if client.is_closed() || client.is_disconnected() {
+                    return;
+                }
+                let buffer = buffers[(frame_id as usize) % buffers.len()];
+                let submission = SubmitBuffer {
+                    frame_id,
+                    output_id,
+                    output_generation,
+                    capability_generation,
+                    buffer_id: buffer.id,
+                    buffer_generation: buffer.generation,
+                    content_revision: frame_id,
+                    damage: vec![Rect {
+                        x: 0,
+                        y: 0,
+                        width: 320,
+                        height: 240,
+                    }],
+                    desired_present_time_ns: None,
+                    acquire_fence_slot: 0,
+                    color_space: Some("srgb".to_string()),
+                    transfer_function: Some("srgb".to_string()),
+                    transform: Some(0),
+                };
+                let (fence_read, fence_write) = nix::unistd::pipe().expect("fence");
+                nix::unistd::write(fence_write.as_fd(), b"x").expect("signal");
+                drop(fence_write);
+                if client.submit(submission, fence_read.as_fd()).is_ok() {
+                    submitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                frame_id += 1;
+                if frame_id > 2000 {
+                    return;
+                }
+            }
+        })
+    };
+
+    let sink = fixture.handle.device_input();
+    let toggles = 25u32;
+    let mut withdrawals = 0u32;
+    let mut recoveries = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for _ in 0..toggles {
+        assert!(Instant::now() < deadline, "the test did not finish");
+        sink.set_input_enabled(false);
+        withdrawals += wait_for_capabilities_until(&client, false, deadline);
+        sink.set_input_enabled(true);
+        recoveries += wait_for_capabilities_until(&client, true, deadline);
+    }
+    assert_eq!(
+        withdrawals, toggles,
+        "every withdrawal must be delivered, not dropped as out of order"
+    );
+    assert_eq!(
+        recoveries, toggles,
+        "every recovery must be delivered, not dropped as out of order"
+    );
+    assert!(
+        client
+            .negotiated_capabilities()
+            .iter()
+            .any(|capability| capability == "input.v1"),
+        "the last state was a recovery, so the SDK must hold it"
+    );
+    submitter.join().expect("submitter");
+    assert!(submitted.load(std::sync::atomic::Ordering::SeqCst) > toggles as u64);
+    // Buffers and the last frames are still outstanding; dropping the client
+    // closes the connection without pretending it settled.
+}
+
+fn wait_for_capabilities_until(client: &Client, expect_input: bool, deadline: Instant) -> u32 {
+    let mut seen = 0;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no capability change before the deadline"
+        );
+        if let Ok(event) = client.next_event(Some(Duration::from_millis(200))) {
+            if let EventKind::CapabilitiesChanged { capabilities, .. } = event.kind {
+                let present = capabilities.iter().any(|c| c == "input.v1");
+                if present == expect_input {
+                    seen += 1;
+                    return seen;
+                }
+            }
+        }
+    }
 }

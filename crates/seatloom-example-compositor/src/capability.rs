@@ -228,6 +228,15 @@ impl Announced {
         let Some(hz) = requested_hz else {
             return Ok(None);
         };
+        // C-100: a producer may rely only on a capability the connection
+        // actually negotiated. The `refresh.<rate>` tiers stay closed until
+        // physical evidence exists, so a configured output window is timing
+        // information, never an authorisation to claim a frame time. The
+        // caller falls back to the proven Buffer path.
+        let tier = format!("refresh.{hz}");
+        if !self.capabilities.iter().any(|value| value == &tier) {
+            return Err(Refusal::UnmeasuredRefresh);
+        }
         let requested_mhz = hz.saturating_mul(1000);
         match self.refresh() {
             Refresh::Unmeasured => Err(Refusal::UnmeasuredRefresh),
@@ -313,6 +322,8 @@ mod tests {
             modes: modes.iter().map(|mode| mode.to_string()).collect(),
             budget: 0,
             effects: Vec::new(),
+            capabilities: vec!["buffer.v1".to_string()],
+            negotiated_generation: 1,
         }
     }
 
@@ -417,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_inside_a_measured_interval_is_not_guessed() {
+    fn a_configured_window_alone_never_authorises_a_refresh_claim() {
         let mut output = view();
         output.refresh_min_mhz = 59_000;
         output.refresh_max_mhz = 144_000;
@@ -431,12 +442,36 @@ mod tests {
             Refresh::Measured {
                 min_mhz: 59_000,
                 max_mhz: 144_000
-            }
+            },
+            "the window stays available as timing information"
+        );
+        // No refresh tier is negotiated, so every claim is refused and the
+        // caller falls back to Buffer.
+        assert_eq!(
+            surface.plan_present_time(Some(60)),
+            Err(Refusal::UnmeasuredRefresh)
+        );
+        assert_eq!(
+            surface.plan_present_time(Some(144)),
+            Err(Refusal::UnmeasuredRefresh)
+        );
+    }
+
+    #[test]
+    fn a_negotiated_refresh_tier_authorises_a_claim_inside_the_window() {
+        let mut output = view();
+        output.refresh_min_mhz = 59_000;
+        output.refresh_max_mhz = 144_000;
+        let surface = Announced::new(
+            &[BUFFER_CAPABILITY.to_string(), "refresh.60".to_string()],
+            &output,
+            &caps(&[BUFFER_MODE]),
         );
         assert_eq!(surface.plan_present_time(Some(60)), Ok(None));
         assert_eq!(
-            surface.plan_present_time(Some(240)),
-            Err(Refusal::UnmeasuredRefresh)
+            surface.plan_present_time(Some(144)),
+            Err(Refusal::UnmeasuredRefresh),
+            "only the negotiated tier is usable"
         );
     }
 

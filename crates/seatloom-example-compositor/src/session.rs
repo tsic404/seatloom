@@ -725,6 +725,8 @@ mod tests {
                 modes: vec!["buffer".to_string()],
                 budget: 0,
                 effects: Vec::new(),
+                capabilities: vec!["buffer.v1".to_string()],
+                negotiated_generation: 1,
             },
         };
         assert_eq!(snapshot.first_format().expect("format").modifier, 0);

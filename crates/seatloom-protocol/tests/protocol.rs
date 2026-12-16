@@ -172,6 +172,8 @@ fn samples() -> Vec<Message> {
                 id: "blur".to_string(),
                 version: 1,
             }],
+            capabilities: vec!["buffer.v1".to_string(), "input.v1".to_string()],
+            negotiated_generation: 2,
         }),
         Message::Close,
         Message::CloseAck,
@@ -270,6 +272,8 @@ fn samples() -> Vec<Message> {
             output_id: 4,
             output_generation: 2,
             capability_generation: 4,
+            capabilities: vec!["buffer.v1".to_string()],
+            negotiated_generation: 3,
         }),
         Message::Revoked(Revoked {
             event_id: 11,
@@ -368,4 +372,85 @@ fn error_codes_are_stable() {
     assert_eq!(Kind::from_code(25), Ok(Kind::Error));
     assert_eq!(Kind::from_name("presented"), Some(Kind::Presented));
     assert!(Kind::from_name("bogus").is_none());
+}
+
+/// Both supported wire versions must keep querying each other. The new
+/// `capabilities`/`negotiated_generation` fields are optional TLVs, so a 1.0
+/// decoder ignores them and a 1.0 encoder's payload decodes with empty/zero
+/// values.
+#[test]
+fn capabilities_queries_are_bidirectional_between_supported_versions() {
+    let current = Message::Capabilities(Capabilities {
+        output_id: 4,
+        output_generation: 2,
+        capability_generation: 3,
+        formats: vec![Format {
+            fourcc: 0x3432_5258,
+            modifier: 0,
+        }],
+        sync_types: vec![1],
+        modes: vec!["buffer".to_string()],
+        budget: 1024,
+        effects: Vec::new(),
+        capabilities: vec!["buffer.v1".to_string()],
+        negotiated_generation: 2,
+    });
+    let payload = current.encode_payload().expect("encode");
+
+    // A 1.0 decoder knows tags 1..8 only; optional tags must not make it fail.
+    let legacy = TlvReader::parse_known(&payload, &[1, 2, 3, 4, 5, 6, 7, 8])
+        .expect("a 1.0 decoder ignores optional tags");
+    assert_eq!(legacy.u64(1).expect("output id"), 4);
+    assert_eq!(legacy.u32(2).expect("output generation"), 2);
+    assert_eq!(legacy.u32(3).expect("capability generation"), 3);
+    assert_eq!(legacy.u64(7).expect("budget"), 1024);
+
+    // A 1.0 encoder omits the new tags; the current decoder accepts it.
+    let mut writer = TlvWriter::new();
+    writer.u64(1, 4);
+    writer.u32(2, 2);
+    writer.u32(3, 3);
+    writer.list(4, Vec::new());
+    writer.list(5, Vec::new());
+    writer.list(6, Vec::new());
+    writer.u64(7, 1024);
+    writer.list(8, Vec::new());
+    let legacy = Message::decode_payload(Kind::Capabilities, &writer.finish())
+        .expect("a 1.0 payload decodes");
+    match legacy {
+        Message::Capabilities(caps) => {
+            assert!(caps.capabilities.is_empty());
+            assert_eq!(caps.negotiated_generation, 0);
+        }
+        other => panic!("expected capabilities, got {other:?}"),
+    }
+
+    let changed = Message::CapabilitiesChanged(CapabilitiesChanged {
+        event_id: 9,
+        output_id: 4,
+        output_generation: 2,
+        capability_generation: 3,
+        capabilities: vec!["buffer.v1".to_string()],
+        negotiated_generation: 2,
+    });
+    let payload = changed.encode_payload().expect("encode");
+    let legacy = TlvReader::parse_known(&payload, &[1, 2, 3, 4])
+        .expect("a 1.0 decoder ignores optional tags");
+    assert_eq!(legacy.u64(1).expect("event id"), 9);
+    assert_eq!(legacy.u32(4).expect("capability generation"), 3);
+
+    let mut writer = TlvWriter::new();
+    writer.u64(1, 9);
+    writer.u64(2, 4);
+    writer.u32(3, 2);
+    writer.u32(4, 3);
+    match Message::decode_payload(Kind::CapabilitiesChanged, &writer.finish())
+        .expect("a 1.0 payload decodes")
+    {
+        Message::CapabilitiesChanged(changed) => {
+            assert!(changed.capabilities.is_empty());
+            assert_eq!(changed.negotiated_generation, 0);
+        }
+        other => panic!("expected capabilities_changed, got {other:?}"),
+    }
 }

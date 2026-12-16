@@ -4,7 +4,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -109,8 +109,18 @@ struct Inner {
     timeout: Duration,
     producer: ProducerActive,
     version: (u16, u16),
-    capabilities: Vec<String>,
-    capability_generation: u32,
+    /// Effective capability set for this connection. `WELCOME` seeds it and
+    /// `CAPABILITIES_CHANGED`/`CAPABILITIES` refresh it, so a producer can
+    /// always read whether a negotiated tier such as `input.v1` is still in
+    /// force instead of trusting a stale handshake snapshot.
+    /// Effective capability set and its connection-scoped generation. One lock
+    /// keeps the pair consistent for readers.
+    capabilities: RwLock<(u32, Vec<String>)>,
+    /// Events that arrived while the activation reply was still in flight.
+    /// They are replayed by the reader thread, in arrival order, so a
+    /// capability change is never lost and never ordered before the reader
+    /// can deliver it.
+    early: Mutex<Vec<(Message, u64)>>,
 }
 
 impl Inner {
@@ -224,6 +234,19 @@ impl Inner {
     }
 
     fn route_message(&self, message: Message, request_id: u64) {
+        // Refresh the cached effective set before delivering anything that can
+        // observe it, so a producer reacting to the change never reads the
+        // WELCOME snapshot. The update is monotonic: a reply snapshotted before
+        // a change can arrive after its event, and must not roll the set back.
+        match &message {
+            Message::Capabilities(caps) => {
+                self.adopt_capabilities(caps.negotiated_generation, &caps.capabilities);
+            }
+            Message::CapabilitiesChanged(changed) => {
+                self.adopt_capabilities(changed.negotiated_generation, &changed.capabilities);
+            }
+            _ => {}
+        }
         match &message {
             Message::Error(error) => {
                 if request_id == 0 {
@@ -298,6 +321,12 @@ impl Inner {
                 }
             }
         }
+    }
+
+    fn adopt_capabilities(&self, generation: u32, capabilities: &[String]) {
+        let mut cached = self.capabilities.write().expect("capabilities lock");
+        let (cached_generation, cached_set) = &mut *cached;
+        adopt(cached_generation, cached_set, generation, capabilities);
     }
 
     fn deliver_event(&self, event: Event) {
@@ -379,7 +408,35 @@ fn decrement_counter(counter: &AtomicU64) {
     }
 }
 
+/// Apply a capability update.
+///
+/// "No set and no generation" is the only encoding of "the peer provides no
+/// information" (a 1.0 peer sends neither field): keep the negotiated set.
+/// An empty set that carries a generation is a real state — every announced
+/// tier can be withdrawn from a connection that negotiated nothing else — so it
+/// is applied. A set that is provably older never replaces a newer one.
+fn adopt(
+    cached_generation: &mut u32,
+    cached: &mut Vec<String>,
+    incoming_generation: u32,
+    incoming: &[String],
+) {
+    if incoming.is_empty() && incoming_generation == 0 {
+        return;
+    }
+    let fresh = incoming_generation == 0 || incoming_generation >= *cached_generation;
+    if !fresh {
+        return;
+    }
+    *cached_generation = (*cached_generation).max(incoming_generation);
+    *cached = incoming.to_vec();
+}
+
 fn reader_loop(inner: Arc<Inner>) {
+    let early = std::mem::take(&mut *inner.early.lock().expect("early lock"));
+    for (message, request_id) in early {
+        inner.route_message(message, request_id);
+    }
     loop {
         match inner.transport.recv() {
             Ok(Some((bytes, fds))) => {
@@ -489,20 +546,52 @@ impl Client {
         let send_result = transport.send(&encoded.0, &[]).map_err(SdkError::Io);
         drop(encoded);
         send_result?;
-        let (_, response) = recv_handshake(&transport)?;
-        let producer = match response {
-            Message::ProducerActive(active) => active,
-            Message::Error(error) => return Err(SdkError::from_reason(error.reason)),
-            Message::Unsupported(unsupported) => {
-                return Err(SdkError::from_reason(unsupported.reason))
-            }
-            other => {
-                return Err(SdkError::Protocol(format!(
-                    "unexpected activation reply {}",
-                    other.kind().name()
-                )))
+        // The activation reply can be preceded by an asynchronous event, for
+        // example a capability change that landed between HELLO and ACTIVATE.
+        // Buffer those instead of failing the handshake and replay them once
+        // the reader is running.
+        let mut early = Vec::new();
+        let producer = loop {
+            let (_, response) = recv_handshake(&transport)?;
+            match response {
+                Message::ProducerActive(active) => break active,
+                Message::Error(error) => return Err(SdkError::from_reason(error.reason)),
+                Message::Unsupported(unsupported) => {
+                    return Err(SdkError::from_reason(unsupported.reason))
+                }
+                other => {
+                    if Event::from_message(&other, 0).is_some() {
+                        early.push((other, 0));
+                        continue;
+                    }
+                    return Err(SdkError::Protocol(format!(
+                        "unexpected activation reply {}",
+                        other.kind().name()
+                    )));
+                }
             }
         };
+        // Settle the cached set from any capability message that arrived before
+        // the activation reply, so `connect` returns an already-current view.
+        let mut negotiated_capabilities = capabilities;
+        let mut negotiated_generation = capability_generation;
+        for (message, _) in &early {
+            match message {
+                Message::Capabilities(caps) => adopt(
+                    &mut negotiated_generation,
+                    &mut negotiated_capabilities,
+                    caps.negotiated_generation,
+                    &caps.capabilities,
+                ),
+                Message::CapabilitiesChanged(changed) => adopt(
+                    &mut negotiated_generation,
+                    &mut negotiated_capabilities,
+                    changed.negotiated_generation,
+                    &changed.capabilities,
+                ),
+                _ => {}
+            }
+        }
         let inner = Arc::new(Inner {
             transport,
             next_request: AtomicU64::new(2),
@@ -519,8 +608,8 @@ impl Client {
             timeout: options.request_timeout,
             producer,
             version,
-            capabilities,
-            capability_generation,
+            capabilities: RwLock::new((negotiated_generation, negotiated_capabilities)),
+            early: Mutex::new(early),
         });
         let reader_inner = inner.clone();
         let reader = thread::Builder::new()
@@ -541,12 +630,17 @@ impl Client {
         self.inner.version
     }
 
-    pub fn negotiated_capabilities(&self) -> &[String] {
-        &self.inner.capabilities
+    pub fn negotiated_capabilities(&self) -> Vec<String> {
+        self.inner
+            .capabilities
+            .read()
+            .expect("capabilities lock")
+            .1
+            .clone()
     }
 
     pub fn capability_generation(&self) -> u32 {
-        self.inner.capability_generation
+        self.inner.capabilities.read().expect("capabilities lock").0
     }
 
     pub fn is_disconnected(&self) -> bool {

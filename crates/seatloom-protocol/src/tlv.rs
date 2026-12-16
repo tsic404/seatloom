@@ -457,6 +457,28 @@ impl TlvReader {
         }
     }
 
+    pub fn optional_u32(&self, tag: u16) -> Result<Option<u32>, WireError> {
+        match self.find_optional(tag) {
+            Some(Value::U32(value)) => Ok(Some(*value)),
+            Some(_) => Err(WireError::WrongType(tag)),
+            None => Ok(None),
+        }
+    }
+
+    /// An optional list; a peer that predates the field simply omits it.
+    pub fn optional_list(&self, tag: u16) -> Result<Option<Vec<TlvReader>>, WireError> {
+        match self.find_optional(tag) {
+            Some(Value::List(items)) => Ok(Some(
+                items
+                    .iter()
+                    .map(|item| TlvReader::from_fields(item.clone()))
+                    .collect(),
+            )),
+            Some(_) => Err(WireError::WrongType(tag)),
+            None => Ok(None),
+        }
+    }
+
     pub fn optional_u16(&self, tag: u16) -> Result<Option<u16>, WireError> {
         match self.find_optional(tag) {
             Some(Value::U16(value)) => Ok(Some(*value)),

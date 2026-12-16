@@ -773,16 +773,22 @@ fn a_busy_close_keeps_the_connection_usable() {
 }
 
 #[test]
-fn the_refresh_interval_is_checked_in_hertz_on_the_selected_output() {
+fn a_configured_refresh_interval_never_authorises_a_claim() {
     let harness = Harness::with_output_configs(vec![
         measured("primary", 320, 240, 59_000, 144_000),
         standard("secondary", 160, 120),
     ]);
     let mut session = harness.session();
+    // The window is timing information only. No `refresh.<rate>` tier is
+    // negotiated, so every claim is refused and the caller keeps Buffer.
     assert_eq!(
         session.plan_present_time(0, Some(60)),
-        Ok(None),
-        "60 Hz is inside the advertised 59-144 Hz interval, converted once"
+        Err(Refusal::UnmeasuredRefresh),
+        "an advertised 59-144 Hz window alone must not authorise a claim"
+    );
+    assert_eq!(
+        session.plan_present_time(0, Some(144)),
+        Err(Refusal::UnmeasuredRefresh)
     );
     assert_eq!(
         session.plan_present_time(0, Some(240)),
@@ -790,8 +796,7 @@ fn the_refresh_interval_is_checked_in_hertz_on_the_selected_output() {
     );
     assert_eq!(
         session.plan_present_time(1, Some(60)),
-        Err(Refusal::UnmeasuredRefresh),
-        "the second output advertises no measured interval"
+        Err(Refusal::UnmeasuredRefresh)
     );
     assert_eq!(session.plan_present_time(1, None), Ok(None));
 

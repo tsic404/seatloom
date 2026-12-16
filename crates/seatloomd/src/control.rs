@@ -30,6 +30,15 @@ pub enum ControlRequest {
         reason: String,
     },
     SeatStatus,
+    /// Refuse or accept an explicit capability-tier enable request. The
+    /// daemon never widens its announced set at runtime; the response carries
+    /// the tier status and the condition that would lift it.
+    EnableTier {
+        tier: String,
+    },
+    /// Product support entry: announced tiers, closed tiers with unlift
+    /// conditions, per-output paths and refusal counters.
+    SupportInfo,
     SeatLock {
         trusted_coverage_proven: bool,
         stop_scan_proven: bool,
@@ -117,6 +126,18 @@ pub enum ControlResponse {
     },
     Trace {
         json: String,
+    },
+    Support {
+        json: String,
+    },
+    Tier {
+        wire: String,
+        announced: bool,
+        spec_status: String,
+        evidence: String,
+        clause: String,
+        unlift: String,
+        reason: Option<String>,
     },
     Input {
         enabled: bool,

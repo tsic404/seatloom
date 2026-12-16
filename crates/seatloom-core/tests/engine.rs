@@ -1440,3 +1440,263 @@ fn standard_output_advertises_no_unverified_refresh_range() {
     assert_eq!(output.refresh_min_mhz, 0);
     assert_eq!(output.refresh_max_mhz, 0);
 }
+
+#[test]
+fn input_change_notifies_only_affected_mixed_producers_in_one_engine() {
+    let mut h = Harness::new(Box::new(QueuedBackend));
+    h.engine.set_input_enabled(true);
+
+    // Affected producer: Buffer plus optional input.
+    let input_conn = h.engine.open_connection(peer());
+    let outcome = h.send_on(input_conn, hello_message(&["buffer.v1"], &["input.v1"]));
+    assert!(!outcome.close);
+    match &outcome.out[0].message {
+        Message::Welcome(welcome) => assert!(
+            welcome.capabilities.iter().any(|cap| cap == "input.v1"),
+            "input.v1 must negotiate while routing is effective"
+        ),
+        other => panic!("expected welcome, got {other:?}"),
+    }
+    let credential = h.credential_for(PID, START, h.domain);
+    assert!(!h.activate_on(input_conn, credential).close);
+    assert!(h.engine.connection_input_capability(input_conn));
+
+    // Buffer-only producer on its own login/domain in the same Engine.
+    h.engine
+        .grant_login(LoginGrant {
+            login_instance: 2,
+            login_generation: 1,
+            domain: 2,
+            seat: SEAT,
+            uid: UID,
+            authorized_outputs: None,
+        })
+        .expect("second login");
+    let buffer_conn = h.engine.open_connection(peer());
+    assert!(
+        !h.send_on(buffer_conn, hello_message(&["buffer.v1"], &[]))
+            .close
+    );
+    let credential = h
+        .engine
+        .issue_credential(IssueRequest {
+            login_instance: 2,
+            login_generation: 1,
+            process_pid: PID,
+            process_start_time: START,
+            role: 1,
+            purpose: 1,
+            domain: 2,
+            seat: SEAT,
+        })
+        .expect("credential");
+    assert!(!h.activate_on(buffer_conn, credential).close);
+
+    let outputs: Vec<(u64, u32, u32)> = h
+        .engine
+        .support_report()
+        .outputs
+        .iter()
+        .map(|output| {
+            (
+                output.output_id,
+                output.generation,
+                output.capability_generation,
+            )
+        })
+        .collect();
+
+    // Withdrawal reaches only the affected connection; the output capability
+    // generation stays valid for everyone.
+    let deliveries = h.engine.set_input_enabled(false);
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "Buffer-only producer must not be notified"
+    );
+    assert_eq!(deliveries[0].connection, input_conn);
+    assert!(!h.engine.connection_input_capability(input_conn));
+    assert_eq!(
+        deliveries[0].events.len(),
+        outputs.len(),
+        "one event per authorized output"
+    );
+    let mut seen_outputs = Vec::new();
+    for event in &deliveries[0].events {
+        assert_eq!(event.request_id, 0, "capability events carry no request");
+        match &event.message {
+            Message::CapabilitiesChanged(changed) => {
+                seen_outputs.push(changed.output_id);
+                assert_eq!(
+                    changed.capabilities,
+                    vec!["buffer.v1".to_string()],
+                    "the event must carry the new effective set"
+                );
+                assert_eq!(
+                    changed.negotiated_generation, 2,
+                    "the effective set advances its own generation"
+                );
+                let expected = outputs
+                    .iter()
+                    .find(|(id, _, _)| *id == changed.output_id)
+                    .expect("authorized output");
+                assert_eq!(changed.output_generation, expected.1);
+            }
+            other => panic!("expected capabilities_changed, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        seen_outputs,
+        outputs.iter().map(|(id, _, _)| *id).collect::<Vec<_>>()
+    );
+
+    // Buffer-only producer keeps submitting with its unchanged snapshot.
+    let (buffer_id, generation) = h.register_buffer_on(buffer_conn);
+    let outcome = h.submit_on(buffer_conn, 1, buffer_id, generation);
+    assert!(
+        matches!(outcome.out[0].message, Message::Accepted(_)),
+        "a Buffer-only producer must keep submitting: {:?}",
+        outcome.out[0].message
+    );
+    assert_eq!(
+        h.engine.support_report().outputs[0].capability_generation,
+        outputs[0].2,
+        "the output-scoped generation must not move with input routing"
+    );
+
+    // The affected producer re-queries, sees input.v1 gone and submits.
+    let outcome = h.send_on(
+        input_conn,
+        Message::GetCapabilities(seatloom_protocol::GetCapabilities {
+            output_id: 1,
+            output_generation: 1,
+        }),
+    );
+    match &outcome.out[0].message {
+        Message::Capabilities(caps) => assert_eq!(
+            caps.capabilities,
+            vec!["buffer.v1".to_string()],
+            "a re-query must reveal the withdrawal"
+        ),
+        other => panic!("expected capabilities, got {other:?}"),
+    }
+    let (buffer_id, generation) = h.register_buffer_on(input_conn);
+    let outcome = h.submit_on(input_conn, 1, buffer_id, generation);
+    assert!(matches!(outcome.out[0].message, Message::Accepted(_)));
+
+    // Recovery: the affected producer learns the new set and keeps submitting.
+    let deliveries = h.engine.set_input_enabled(true);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].connection, input_conn);
+    assert_eq!(deliveries[0].events.len(), outputs.len());
+    assert!(h.engine.connection_input_capability(input_conn));
+    for event in &deliveries[0].events {
+        assert_eq!(event.request_id, 0, "capability events carry no request");
+        match &event.message {
+            Message::CapabilitiesChanged(changed) => {
+                assert_eq!(
+                    changed.capabilities,
+                    vec!["buffer.v1".to_string(), "input.v1".to_string()]
+                );
+                assert_eq!(
+                    changed.negotiated_generation, 3,
+                    "each real change advances the connection generation"
+                );
+            }
+            other => panic!("expected capabilities_changed, got {other:?}"),
+        }
+    }
+    let (buffer_id, generation) = h.register_buffer_on(input_conn);
+    let outcome = h.submit_on(input_conn, 2, buffer_id, generation);
+    assert!(matches!(outcome.out[0].message, Message::Accepted(_)));
+
+    // Unrelated output generations never moved.
+    let after: Vec<(u64, u32, u32)> = h
+        .engine
+        .support_report()
+        .outputs
+        .iter()
+        .map(|output| {
+            (
+                output.output_id,
+                output.generation,
+                output.capability_generation,
+            )
+        })
+        .collect();
+    assert_eq!(after, outputs);
+}
+
+#[test]
+fn activation_replays_a_capability_change_that_happened_while_negotiating() {
+    let mut h = Harness::new(Box::new(QueuedBackend));
+    h.engine.set_input_enabled(true);
+    let conn = h.engine.open_connection(peer());
+    let outcome = h.send_on(conn, hello_message(&["buffer.v1"], &["input.v1"]));
+    assert!(!outcome.close);
+    match &outcome.out[0].message {
+        Message::Welcome(welcome) => assert!(welcome
+            .capabilities
+            .iter()
+            .any(|capability| capability == "input.v1")),
+        other => panic!("expected welcome, got {other:?}"),
+    }
+
+    // Optional input is withdrawn while the connection is still negotiating:
+    // this produces no event (it was not active), so activation must replay it.
+    h.engine.set_input_enabled(false);
+    let credential = h.credential_for(PID, START, h.domain);
+    let outcome = h.activate_on(conn, credential);
+    assert!(!outcome.close, "optional loss must not refuse activation");
+    assert!(matches!(outcome.out[0].message, Message::ProducerActive(_)));
+    let outputs = h.engine.support_report().outputs.len();
+    assert_eq!(
+        outcome.out.len(),
+        1 + outputs,
+        "one catch-up event per authorized output"
+    );
+    for event in &outcome.out[1..] {
+        assert_eq!(event.request_id, 0);
+        match &event.message {
+            Message::CapabilitiesChanged(changed) => {
+                assert_eq!(changed.capabilities, vec!["buffer.v1".to_string()]);
+                assert_eq!(changed.negotiated_generation, 2);
+            }
+            other => panic!("expected capabilities_changed, got {other:?}"),
+        }
+    }
+    assert!(!h.engine.connection_input_capability(conn));
+
+    // The producer starts from the replayed set and submits Buffer normally.
+    let (buffer_id, generation) = h.register_buffer_on(conn);
+    let outcome = h.submit_on(conn, 1, buffer_id, generation);
+    assert!(matches!(outcome.out[0].message, Message::Accepted(_)));
+}
+
+#[test]
+fn required_input_withdrawn_between_welcome_and_activate_is_refused() {
+    let mut h = Harness::new(Box::new(QueuedBackend));
+    h.engine.set_input_enabled(true);
+    let conn = h.engine.open_connection(peer());
+    let outcome = h.send_on(conn, hello_message(&["buffer.v1", "input.v1"], &[]));
+    assert!(!outcome.close);
+    match &outcome.out[0].message {
+        Message::Welcome(welcome) => assert!(welcome
+            .capabilities
+            .iter()
+            .any(|capability| capability == "input.v1")),
+        other => panic!("expected welcome, got {other:?}"),
+    }
+
+    h.engine.set_input_enabled(false);
+    let credential = h.credential_for(PID, START, h.domain);
+    let outcome = h.activate_on(conn, credential);
+    assert!(outcome.close, "activation must not succeed silently");
+    assert_eq!(error_reason(&outcome), Some(Reason::Unsupported));
+    assert!(h
+        .engine
+        .support_report()
+        .refused
+        .iter()
+        .any(|entry| entry.wire == "input.v1"));
+}

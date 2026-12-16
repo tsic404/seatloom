@@ -188,6 +188,12 @@ pub struct ScanoutStopEvidence {
 pub trait PresentationBackend: Send {
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision;
 
+    /// Stable name of the selected output path for the support entry. It
+    /// reports which backend answered, never a device path or identifier.
+    fn label(&self) -> &'static str {
+        "unspecified"
+    }
+
     /// Called when the device session is disabled/enabled (VT switch,
     /// logind/libseat seat handoff). A real backend stops accepting commits
     /// while disabled and re-probes on enable.
@@ -249,6 +255,10 @@ impl PresentationBackend for HeadlessBackend {
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
         })
+    }
+
+    fn label(&self) -> &'static str {
+        "headless"
     }
 }
 

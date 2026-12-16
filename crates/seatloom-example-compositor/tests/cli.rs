@@ -211,7 +211,7 @@ fn a_fallback_attempt_runs_on_every_selected_output() {
 }
 
 #[test]
-fn the_refresh_claim_follows_the_selected_output() {
+fn a_configured_refresh_window_never_authorises_a_claim() {
     let mut primary = OutputConfig::standard("primary", 320, 240);
     primary.refresh_min_mhz = 59_000;
     primary.refresh_max_mhz = 144_000;
@@ -221,23 +221,23 @@ fn the_refresh_claim_follows_the_selected_output() {
         vec![primary, OutputConfig::standard("secondary", 160, 120)],
     );
 
-    let approved = run(&handle, &["--output", "primary", "--refresh-hz", "60"]);
-    let stdout = String::from_utf8_lossy(&approved.stdout);
-    assert!(approved.status.success(), "stdout:\n{stdout}");
-    assert!(
-        stdout.contains("compositor: refresh accepted output=primary hz=60"),
-        "a 59-144 Hz output must accept 60 Hz after a single conversion:\n{stdout}"
-    );
-
-    let refused = run(&handle, &["--output", "secondary", "--refresh-hz", "60"]);
-    let stdout = String::from_utf8_lossy(&refused.stdout);
-    assert!(refused.status.success(), "stdout:\n{stdout}");
-    assert!(
-        stdout.contains(
-            "compositor: refresh refused output=secondary hz=60 reason=unmeasured_refresh"
-        ),
-        "the second output has no measured interval:\n{stdout}"
-    );
+    // A window is timing information only: no refresh tier is negotiated, so
+    // the producer entry point refuses every claim and falls back to Buffer.
+    for (output, hz) in [("primary", "60"), ("primary", "144"), ("secondary", "60")] {
+        let run = run(&handle, &["--output", output, "--refresh-hz", hz]);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "stdout:\n{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "compositor: refresh refused output={output} hz={hz} reason=unmeasured_refresh"
+            )),
+            "an unproven window must not authorise a {hz} Hz claim on {output}:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("refresh accepted"),
+            "no claim may be accepted without a negotiated tier:\n{stdout}"
+        );
+    }
 }
 
 #[test]

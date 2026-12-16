@@ -56,6 +56,24 @@ pub struct DeviceInputSink {
 }
 
 impl DeviceInputSink {
+    /// Publish the effective input state and deliver any capability-change
+    /// events the engine produced for already-connected producers.
+    pub fn set_input_enabled(&self, enabled: bool) -> bool {
+        let mut engine = self.engine.lock().expect("engine lock");
+        let deliveries = engine.set_input_enabled(enabled);
+        // Enqueue before releasing the engine lock: every event id is allocated
+        // under this lock, so holding it across the send is what keeps the
+        // per-connection order equal to the id order. A larger id that jumps
+        // ahead would make the client discard the smaller change event.
+        let writers = self.writers.lock().expect("writers lock");
+        for delivery in deliveries {
+            if let Some(sender) = writers.get(&delivery.connection) {
+                let _ = sender.send(WriterCommand::Messages(delivery.events));
+            }
+        }
+        enabled
+    }
+
     /// Route one libinput event. Every queued delivery is consumed so the
     /// engine's per-recipient queues cannot accumulate across polls.
     pub fn deliver(&self, seat_id: u64, event: &DeviceEvent) -> Option<RouteDecision> {
@@ -566,7 +584,11 @@ fn reader_loop(
                 return;
             }
         };
-        let outcome = engine.lock().expect("engine lock").handle(
+        // Hold the engine lock across the send: event ids are allocated under
+        // it, so this is what keeps enqueue order equal to id order and stops a
+        // finer-grained change event from being discarded as out of order.
+        let mut guard = engine.lock().expect("engine lock");
+        let outcome = guard.handle(
             connection,
             Inbound {
                 message,
@@ -575,7 +597,9 @@ fn reader_loop(
                 fds,
             },
         );
-        if sender.send(WriterCommand::Messages(outcome.out)).is_err() {
+        let sent = sender.send(WriterCommand::Messages(outcome.out)).is_ok();
+        drop(guard);
+        if !sent {
             return;
         }
         if outcome.close {
@@ -1025,14 +1049,32 @@ fn handle_control_request(
                 json: engine.trace_json(),
             }
         }
+        ControlRequest::EnableTier { tier } => {
+            let decision = engine.lock().expect("engine lock").request_tier(&tier);
+            ControlResponse::Tier {
+                wire: decision.wire,
+                announced: decision.announced,
+                spec_status: decision.status,
+                evidence: decision.evidence,
+                clause: decision.clause.to_string(),
+                unlift: decision.unlift.to_string(),
+                reason: decision.reason.map(|reason| reason.to_string()),
+            }
+        }
+        ControlRequest::SupportInfo => {
+            let engine = engine.lock().expect("engine lock");
+            ControlResponse::Support {
+                json: crate::support_info::runtime_report(&engine),
+            }
+        }
         ControlRequest::RevokeDomain { domain, reason } => {
             let reason = Reason::from_name(&reason).unwrap_or(Reason::Unavailable);
-            match engine
-                .lock()
-                .expect("engine lock")
-                .revoke_domain(domain, reason)
-            {
+            let mut guard = engine.lock().expect("engine lock");
+            match guard.revoke_domain(domain, reason) {
                 Ok(deliveries) => {
+                    // Same ordering rule as the input sink: send while the
+                    // engine lock is still held, because event ids are
+                    // allocated under it.
                     for delivery in deliveries {
                         if let Some(sender) = writers
                             .lock()
@@ -1042,6 +1084,7 @@ fn handle_control_request(
                             let _ = sender.send(WriterCommand::Messages(delivery.events));
                         }
                     }
+                    drop(guard);
                     ControlResponse::Ok { credential: None }
                 }
                 Err(err) => control_error(err),
@@ -1123,19 +1166,23 @@ pub fn input_startup_for_devices(requested: &str, devices: usize) -> InputStartu
 pub fn pump_input(
     source: &mut dyn InputSource,
     sink: &DeviceInputSink,
-    engine: &Arc<Mutex<Engine>>,
     seat_id: u64,
     timeout: Duration,
 ) -> Result<usize, BackendError> {
-    let events = source.poll(timeout)?;
+    let events = match source.poll(timeout) {
+        Ok(events) => events,
+        Err(err) => {
+            // A poll failure must not skip state publication: a device that
+            // disappeared may be exactly why the poll failed.
+            sink.set_input_enabled(source.device_count() > 0);
+            return Err(err);
+        }
+    };
     for event in &events {
         let _ = sink.deliver(seat_id, event);
     }
     let devices = source.device_count();
-    engine
-        .lock()
-        .expect("engine lock")
-        .set_input_enabled(devices > 0);
+    sink.set_input_enabled(devices > 0);
     Ok(devices)
 }
 
@@ -1147,11 +1194,7 @@ pub fn apply_input_startup(
     ready_file: Option<&Path>,
 ) -> io::Result<()> {
     let enabled = startup == InputStartup::Enabled;
-    handle
-        .engine()
-        .lock()
-        .expect("engine lock")
-        .set_input_enabled(enabled);
+    handle.device_input().set_input_enabled(enabled);
     if let Some(path) = ready_file {
         let state = if enabled { "enabled" } else { "disabled" };
         std::fs::write(path, format!("ready\ninput={state}\n"))?;

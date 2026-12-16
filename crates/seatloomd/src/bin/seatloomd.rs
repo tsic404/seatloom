@@ -65,6 +65,21 @@ struct Args {
     /// Optional file written with `ready` once both endpoints are listening.
     #[arg(long)]
     ready_file: Option<PathBuf>,
+
+    /// Attempt to enable a capability tier (repeatable). A tier that is not
+    /// frozen and proven is refused and the daemon does not start with it.
+    #[arg(long = "enable-tier", value_name = "TIER")]
+    enable_tier: Vec<String>,
+
+    /// Print the build and package identity as JSON, then exit.
+    #[arg(long)]
+    package_identity: bool,
+
+    /// Print the support matrix for the configured deployment as JSON, then
+    /// exit. The running daemon reports the authoritative view on its control
+    /// plane.
+    #[arg(long)]
+    support_info: bool,
 }
 
 fn parse_outputs(specs: &[String]) -> Vec<OutputConfig> {
@@ -85,6 +100,28 @@ fn parse_outputs(specs: &[String]) -> Vec<OutputConfig> {
         outputs.push(OutputConfig::standard(alias, width, height));
     }
     outputs
+}
+/// Evaluate `--enable-tier` requests against the effective state this process
+/// can know before any input device is opened. `input.v1` is negotiated from
+/// the live input state at connect time, so it is refused here as
+/// `not_effective` instead of reported enabled.
+fn apply_tier_requests(requests: &[String]) -> Result<Vec<String>, String> {
+    let mut accepted = Vec::new();
+    for wire in requests {
+        let decision = seatloom_core::TierDecision::from_request(wire, false);
+        if decision.announced {
+            accepted.push(decision.wire.clone());
+            continue;
+        }
+        return Err(format!(
+            "capability {} refused: not announced status={} reason={} (unlift: {}); omit --enable-tier to run the proven buffer.v1 path",
+            decision.wire,
+            decision.status,
+            decision.reason.unwrap_or("unknown"),
+            decision.unlift
+        ));
+    }
+    Ok(accepted)
 }
 
 fn apply_composition_mode(outputs: &mut [OutputConfig], mode: &str) -> Result<(), &'static str> {
@@ -233,6 +270,23 @@ fn main() {
         eprintln!("seatloomd: {err}");
         std::process::exit(1);
     }
+    if args.package_identity {
+        println!("{}", seatloomd::package::identity_json());
+        return;
+    }
+    if args.support_info {
+        println!(
+            "{}",
+            seatloomd::support_info::static_report(&args.backend, &args.composition_mode, &outputs)
+        );
+        return;
+    }
+    // A closed tier is refused here, before any device is opened: an explicit
+    // enable request either starts the announced set or does not start.
+    if let Err(err) = apply_tier_requests(&args.enable_tier) {
+        eprintln!("seatloomd: {err}");
+        std::process::exit(2);
+    }
     let clock = Arc::new(SystemClock);
 
     let mut session = None;
@@ -358,6 +412,13 @@ fn main() {
         handle.control_path().display(),
         selected_backend
     );
+    let announced = handle
+        .engine()
+        .lock()
+        .expect("engine lock")
+        .announced_capabilities()
+        .join(" ");
+    println!("seatloomd: capability tiers announced: {announced}");
 
     let mut workers = Vec::new();
     if let Some(session) = session {
@@ -403,7 +464,6 @@ fn main() {
 
     if let Some(mut source) = input_source {
         let sink = handle.device_input();
-        let engine = handle.engine();
         let seat_id = args.seat_id;
         workers.push(
             std::thread::Builder::new()
@@ -415,7 +475,6 @@ fn main() {
                         match pump_input(
                             &mut source,
                             &sink,
-                            &engine,
                             seat_id,
                             std::time::Duration::from_millis(100),
                         ) {
@@ -627,6 +686,22 @@ mod tests {
             seatloom_core::SeatState::Quarantined
         );
         assert_eq!(engine.system().device_generation(), generation);
+    }
+
+    #[test]
+    fn tier_requests_accept_only_announced_tiers() {
+        assert_eq!(
+            apply_tier_requests(&["buffer.v1".to_string()]).expect("announced"),
+            vec!["buffer.v1".to_string()]
+        );
+        let err = apply_tier_requests(&["scene.v1".to_string()]).expect_err("candidate");
+        assert!(err.contains("scene.v1 refused"), "{err}");
+        assert!(err.contains("unlift"), "{err}");
+        let err = apply_tier_requests(&["nope".to_string()]).expect_err("unknown");
+        assert!(err.contains("reason=unknown"), "{err}");
+        let err = apply_tier_requests(&["input.v1".to_string()]).expect_err("not effective");
+        assert!(err.contains("input.v1 refused"), "{err}");
+        assert!(err.contains("reason=not_effective"), "{err}");
     }
 
     #[test]

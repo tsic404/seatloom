@@ -208,6 +208,17 @@ impl OutputConfig {
         if self.refresh_min_mhz > self.refresh_max_mhz {
             return Err(ConfigError::InvalidOutput);
         }
+        // Announcing a tier turns it into a promise. A presentation mode
+        // without a proven table row stays closed even when a configuration
+        // sets it, so no deployment can leak a candidate or unverified tier.
+        // A configured refresh window is timing information for producers
+        // (C-90), not a refresh-tier promise: the `refresh.*` tiers stay in
+        // the closed table and a producer still has to measure any claim.
+        for mode in &self.modes {
+            if !crate::capability::mode_announced(mode) {
+                return Err(ConfigError::UnannouncedMode(mode.clone()));
+            }
+        }
         Ok(())
     }
 }
@@ -299,6 +310,8 @@ pub enum ConfigError {
     InvalidCredentialTtl,
     #[error("engine limits must be nonzero")]
     InvalidLimits,
+    #[error("presentation mode {0} is not announced")]
+    UnannouncedMode(String),
 }
 
 /// Login grant recorded by the system control plane after the login authority
