@@ -26,7 +26,9 @@ use crate::credential::{
     ROLE_COMPOSITOR,
 };
 use crate::diagnostic::{EvidenceKind, TraceEvent, TraceName, TraceResult};
-use crate::input::{InputEvent, InputKind, InputPayload, InputTrust, RouteDecision, RouteTarget};
+use crate::input::{
+    DropReason, InputEvent, InputKind, InputPayload, InputTrust, RouteDecision, RouteTarget,
+};
 use crate::input_device::DeviceEvent;
 use crate::ledger::{
     ConsumerKind, DiscardOutcome, FlipOutcome, FrameMeta, HardwareFlipEvidence, ReaderEvidence,
@@ -214,6 +216,71 @@ struct QuarantinedBuffer {
     fds: Vec<OwnedFd>,
     ticket_ids: Vec<TicketId>,
 }
+struct SessionTransitionState {
+    next_ticket: u64,
+    serving: u64,
+}
+
+struct SessionTransitionGate {
+    state: std::sync::Mutex<SessionTransitionState>,
+    ready: std::sync::Condvar,
+}
+
+impl SessionTransitionGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SessionTransitionState {
+                next_ticket: 0,
+                serving: 0,
+            }),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn ticket(&self) -> u64 {
+        let mut state = self.state.lock().expect("session transition lock");
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        ticket
+    }
+
+    fn wait(&self, ticket: u64) {
+        let mut state = self.state.lock().expect("session transition lock");
+        while state.serving != ticket {
+            state = self.ready.wait(state).expect("session transition wait");
+        }
+    }
+
+    fn finish(&self, ticket: u64) {
+        let mut state = self.state.lock().expect("session transition lock");
+        debug_assert_eq!(state.serving, ticket);
+        state.serving += 1;
+        self.ready.notify_all();
+    }
+}
+
+/// One ordered backend session enable/disable effect. Obtained under the
+/// Engine lock, run after dropping it.
+pub struct SessionTransition {
+    gate: std::sync::Arc<SessionTransitionGate>,
+    ticket: u64,
+    enabled: bool,
+}
+
+impl SessionTransition {
+    pub fn run(
+        self,
+        backend: &std::sync::Arc<std::sync::Mutex<Box<dyn PresentationBackend>>>,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.gate.wait(self.ticket);
+        let result = backend
+            .lock()
+            .expect("backend lock")
+            .set_session_enabled(self.enabled);
+        self.gate.finish(self.ticket);
+        result
+    }
+}
 
 /// The Seatloom control plane.
 pub struct Engine {
@@ -221,7 +288,19 @@ pub struct Engine {
     clock: std::sync::Arc<dyn crate::model::Clock>,
     verifier: std::sync::Arc<dyn ProcessVerifier>,
     signer: CredentialSigner,
-    backend: Box<dyn PresentationBackend>,
+    backend: std::sync::Arc<std::sync::Mutex<Box<dyn PresentationBackend>>>,
+    /// Monotonic deadline per authorized domain: authentication must reach a
+    /// contemporary first frame before it passes. Cleared when the first frame
+    /// lands or the domain is withdrawn.
+    authorization_deadlines: HashMap<u64, u64>,
+    /// Monotonic epoch bumped whenever a backend session enable commits. A
+    /// stop worker that started under an older epoch must not run its late
+    /// disable over a newer enable.
+    session_enable_epoch: u64,
+    /// FIFO ordering for backend session enable/disable effects. Tickets are
+    /// taken under the Engine lock and waited outside it, so a blocked backend
+    /// call never holds the Engine lock a stop watchdog needs.
+    session_transitions: std::sync::Arc<SessionTransitionGate>,
     seat: SeatState,
     logins: HashMap<u64, LoginState>,
     domains: HashMap<DomainId, DomainState>,
@@ -292,7 +371,10 @@ impl Engine {
             clock,
             verifier,
             signer,
-            backend,
+            backend: std::sync::Arc::new(std::sync::Mutex::new(backend)),
+            authorization_deadlines: HashMap::new(),
+            session_enable_epoch: 0,
+            session_transitions: std::sync::Arc::new(SessionTransitionGate::new()),
             seat: SeatState {
                 seat_id,
                 outputs,
@@ -349,7 +431,7 @@ impl Engine {
     }
 
     pub fn backend_label(&self) -> &'static str {
-        self.backend.label()
+        self.backend.lock().expect("backend lock").label()
     }
 
     /// Tiers this deployment actually announces. A table row that is frozen
@@ -421,7 +503,7 @@ impl Engine {
             .collect();
         crate::support::SupportReport {
             schema: crate::support::SUPPORT_SCHEMA_VERSION,
-            backend: self.backend.label(),
+            backend: self.backend.lock().expect("backend lock").label(),
             announced: self.announced_capabilities(),
             tiers: crate::support::all_tiers(self.input_enabled),
             refused: self.capability_refusals(),
@@ -454,13 +536,72 @@ impl Engine {
         &mut self.system
     }
 
-    /// Forward a device-session enable/disable transition to the output
-    /// backend. A disabled session must reject new commits until re-probed.
-    pub fn set_session_enabled(
-        &mut self,
-        enabled: bool,
-    ) -> Result<(), crate::backend::BackendError> {
-        self.backend.set_session_enabled(enabled)
+    /// Withdraw every pending effect at the stop entry. The pause generation
+    /// advances and ordinary input seals without publishing a state.
+    pub fn seal_effects(&mut self) -> u64 {
+        self.system.seal_effects()
+    }
+
+    /// True while non-resume effects must not commit.
+    pub fn effects_sealed(&self) -> bool {
+        self.system.lifecycle().effects_sealed()
+    }
+
+    pub fn mono_now(&self) -> u64 {
+        self.clock.mono_ns()
+    }
+
+    pub fn set_authorization_deadline(&mut self, domain: u64, deadline_ns: u64) {
+        self.authorization_deadlines.insert(domain, deadline_ns);
+    }
+
+    fn authorization_deadline_expired(&self, domain: u64) -> bool {
+        self.authorization_deadlines
+            .get(&domain)
+            .is_some_and(|deadline| self.clock.mono_ns() > *deadline)
+    }
+
+    /// True only while this login instance is the current authorized login of
+    /// that domain; a stale job cannot claim a newer login's authorization.
+    pub fn login_is_authorized(&self, login_instance: u64, domain: u64) -> bool {
+        let Some(login) = self.logins.get(&login_instance) else {
+            return false;
+        };
+        if login.domain != domain {
+            return false;
+        }
+        let lifecycle = self.system.lifecycle();
+        lifecycle.authorized_domain() == Some(domain)
+            && lifecycle.authorized_login() == Some(u64::from(login.login_generation))
+    }
+
+    /// Claim a backend session-enable transition and advance the enable epoch
+    /// in the same Engine commit. The caller must drop the Engine guard and run
+    /// the returned transition, so no backend lock is taken under Engine.
+    pub fn begin_session_enable(&mut self) -> SessionTransition {
+        self.session_enable_epoch += 1;
+        SessionTransition {
+            gate: self.session_transitions.clone(),
+            ticket: self.session_transitions.ticket(),
+            enabled: true,
+        }
+    }
+
+    /// Claim a backend disable for a stop that started under `epoch`. Returns
+    /// `None` once a newer enable committed, so the late disable never lands.
+    pub fn claim_session_disable(&mut self, epoch: u64) -> Option<SessionTransition> {
+        if self.session_enable_epoch != epoch {
+            return None;
+        }
+        Some(SessionTransition {
+            gate: self.session_transitions.clone(),
+            ticket: self.session_transitions.ticket(),
+            enabled: false,
+        })
+    }
+
+    pub fn session_enable_epoch(&self) -> u64 {
+        self.session_enable_epoch
     }
 
     /// Record whether the daemon attached a working device input source.
@@ -594,11 +735,14 @@ impl Engine {
     }
 
     pub fn backend_last_flip(&self) -> Option<crate::backend::FlipCompletion> {
-        self.backend.last_flip()
+        self.backend.lock().expect("backend lock").last_flip()
     }
 
     pub fn backend_last_scanout_stop(&self) -> Option<crate::backend::ScanoutStopEvidence> {
-        self.backend.last_scanout_stop()
+        self.backend
+            .lock()
+            .expect("backend lock")
+            .last_scanout_stop()
     }
 
     /// Stop scanout on an output and return the backend's kernel-state
@@ -610,10 +754,23 @@ impl Engine {
         let generation = self.output_generation(output_id).ok_or_else(|| {
             crate::backend::BackendError::Unavailable("unknown output".to_string())
         })?;
-        let evidence = self.backend.stop_scanout(output_id, generation)?;
-        // The physical scanout reader ended, but events for another producer
-        // connection cannot be delivered from this call path. Quarantine those
-        // frames instead of synthesizing a reusable event on the wrong socket.
+        let evidence = self
+            .backend
+            .lock()
+            .expect("backend lock")
+            .stop_scanout(output_id, generation)?;
+        self.settle_scanout_stop(output_id);
+        Ok(evidence)
+    }
+
+    pub fn backend_handle(&self) -> std::sync::Arc<std::sync::Mutex<Box<dyn PresentationBackend>>> {
+        self.backend.clone()
+    }
+
+    /// Ledger quarantine after a scanout stop the display manager performed
+    /// outside the Engine lock. Kept separate so a blocked backend stop never
+    /// holds the Engine lock the deadline watchdog needs.
+    pub fn settle_scanout_stop(&mut self, output_id: u64) {
         let snapshots: Vec<u64> = self
             .connections
             .values()
@@ -624,7 +781,6 @@ impl Engine {
         for snapshot in snapshots {
             self.ledger.quarantine_frame(snapshot);
         }
-        Ok(evidence)
     }
 
     /// Route a libinput device event into this Seat through the same
@@ -652,6 +808,9 @@ impl Engine {
                 kind,
                 payload,
             } => {
+                if self.system.lifecycle().effects_sealed() {
+                    return Some(RouteDecision::Dropped(DropReason::Sealed));
+                }
                 let state = self.system.state();
                 let trusted = matches!(
                     state,
@@ -847,6 +1006,35 @@ impl Engine {
         step
     }
 
+    pub fn resume_prepare(
+        &mut self,
+        proof: crate::lifecycle::DeviceResumeProof,
+        target: crate::lifecycle::ResumeTarget,
+    ) -> crate::lifecycle::LifecycleStep {
+        let step = self.system.resume_prepare(proof, target);
+        self.sync_layout_generation();
+        if !step.isolate_outputs && step.reason.is_none() {
+            self.advance_output_generations();
+        }
+        step
+    }
+
+    pub fn resume_is_pending(
+        &self,
+        target: crate::lifecycle::ResumeTarget,
+        device_generation: u32,
+    ) -> bool {
+        self.system.resume_is_pending(target, device_generation)
+    }
+
+    pub fn resume_finish(
+        &mut self,
+        target: crate::lifecycle::ResumeTarget,
+        device_generation: u32,
+    ) -> crate::lifecycle::LifecycleStep {
+        self.system.resume_finish(target, device_generation)
+    }
+
     pub fn gpu_reset(&mut self) -> crate::lifecycle::LifecycleStep {
         self.system.gpu_reset()
     }
@@ -882,6 +1070,173 @@ impl Engine {
             self.system.quarantine_output(output_id, generation, reason);
             self.system.seal_input();
         }
+    }
+
+    /// True while any authorized Domain has an active producer connection.
+    /// The display manager uses this to stop covering the preparing desktop
+    /// before the first producer frame arrives.
+    pub fn has_active_producer(&self) -> bool {
+        self.domains
+            .values()
+            .any(|domain| domain.active_producer.is_some())
+    }
+
+    /// True when the Domain still owns a live, non-revoked producer.
+    pub fn active_producer_for(&self, domain: DomainId) -> bool {
+        self.domains
+            .get(&domain)
+            .and_then(|state| state.active_producer)
+            .and_then(|producer_id| self.producers.get(&producer_id))
+            .is_some_and(|producer| !producer.revoked && producer.domain == domain)
+    }
+
+    /// Present a system-owned trusted frame with caller-rendered pixels.
+    ///
+    /// The caller cannot add, hide or reorder trusted layers: every rendered
+    /// layer must match the active trusted stack for the output generation.
+    /// Only a confirmed backend flip proves coverage; an uncertain commit
+    /// quarantines the output instead of claiming the safe surface is visible.
+    pub fn present_system_frame(
+        &mut self,
+        output_id: u64,
+        rendered: &[(u64, crate::render::OwnedSurface)],
+    ) -> Result<crate::backend::FlipCompletion, crate::backend::BackendError> {
+        let Some(output) = self
+            .seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == output_id)
+        else {
+            return Err(crate::backend::BackendError::Unavailable(
+                "unknown output".to_string(),
+            ));
+        };
+        let generation = output.generation;
+        let (width, height) = (output.config.width, output.config.height);
+        if self.system.is_output_quarantined(output_id, generation) {
+            return Err(crate::backend::BackendError::Unsupported(
+                "output is quarantined".to_string(),
+            ));
+        }
+        let active: Vec<crate::trusted_ui::TrustedLayer> = self
+            .system
+            .trusted_layers(output_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        if active.is_empty() {
+            return Err(crate::backend::BackendError::Unsupported(
+                "no trusted layer is active".to_string(),
+            ));
+        }
+        if rendered.len() != active.len() {
+            return Err(crate::backend::BackendError::Unavailable(
+                "rendered trusted layer set does not match the active stack".to_string(),
+            ));
+        }
+        let mut layers = Vec::with_capacity(active.len());
+        for layer in &active {
+            let Some((_, pixels)) = rendered.iter().find(|(id, _)| *id == layer.layer_id) else {
+                return Err(crate::backend::BackendError::Unavailable(
+                    "rendered trusted layer set does not match the active stack".to_string(),
+                ));
+            };
+            if pixels.width != width || pixels.height != height {
+                return Err(crate::backend::BackendError::Unsupported(
+                    "trusted surface geometry does not match the output".to_string(),
+                ));
+            }
+            layers.push(crate::backend::SystemLayer {
+                descriptor: crate::backend::TrustedLayerDescriptor {
+                    layer_id: layer.layer_id,
+                    kind: layer.kind,
+                    visible_order: layer.visible_order,
+                    opaque: layer.opaque,
+                    covers_output: layer.covers_output,
+                },
+                pixels: pixels.clone(),
+            });
+        }
+        let layer_ids: Vec<u64> = active.iter().map(|layer| layer.layer_id).collect();
+        let decision = self
+            .backend
+            .lock()
+            .expect("backend lock")
+            .submit_system(output_id, generation, &layers);
+        match decision {
+            BackendDecision::Presented(crate::backend::FlipEvidence::FlipConfirmed {
+                output_frame_id,
+                monotonic_time_ns,
+                layer_ids: presented,
+                submission_sequence,
+                ..
+            }) => {
+                if presented != layer_ids
+                    || !self
+                        .system
+                        .confirm_trusted_displayed(output_id, generation, &layer_ids)
+                {
+                    self.system.quarantine_output(
+                        output_id,
+                        generation,
+                        QuarantineReason::TrustedCoverageUnproven,
+                    );
+                    self.system.seal_input();
+                    let _ = self.system.quarantine();
+                    return Err(crate::backend::BackendError::Unavailable(
+                        "trusted coverage was not proven by the flip".to_string(),
+                    ));
+                }
+                let trace_id = self.system.next_trace_id();
+                let event =
+                    TraceEvent::new(self.clock.mono_ns(), trace_id, TraceName::FramePresented)
+                        .with_frame(output_frame_id, None)
+                        .with_output(output_id, generation, None)
+                        .with_transition("flip_confirmed")
+                        .with_result(TraceResult::Presented)
+                        .with_evidence(EvidenceKind::HardwareFlip);
+                let _ = self.system.record_event(event);
+                Ok(crate::backend::FlipCompletion {
+                    output_id,
+                    output_generation: generation,
+                    output_frame_id,
+                    submission_sequence,
+                    vblank: crate::backend::VblankStamp {
+                        sequence: 0,
+                        tv_sec: 0,
+                        tv_usec: 0,
+                        monotonic_time_ns,
+                    },
+                    planes: Vec::new(),
+                })
+            }
+            BackendDecision::Uncertain(_) => {
+                self.system.quarantine_output(
+                    output_id,
+                    generation,
+                    QuarantineReason::UnknownCommitOutcome,
+                );
+                self.system.seal_input();
+                let _ = self.system.quarantine();
+                Err(crate::backend::BackendError::Protocol(
+                    "system frame commit outcome is unknown".to_string(),
+                ))
+            }
+            BackendDecision::Queued => Err(crate::backend::BackendError::Unavailable(
+                "queued system frame has no presentation evidence".to_string(),
+            )),
+            BackendDecision::Rejected(reason) => Err(crate::backend::BackendError::Unsupported(
+                format!("system frame rejected: {}", reason.name()),
+            )),
+            BackendDecision::Presented(_) => Err(crate::backend::BackendError::Unsupported(
+                "backend did not report a confirmed flip".to_string(),
+            )),
+        }
+    }
+
+    /// Remove every trusted layer of one kind across outputs.
+    pub fn hide_trusted_kind(&mut self, kind: crate::trusted_ui::TrustedLayerKind) -> usize {
+        self.system.hide_trusted_kind(kind)
     }
 
     /// Re-probe an output into a newer generation; only a newer generation
@@ -1035,13 +1390,12 @@ impl Engine {
         }
         // An unactivated or bypassed connection closing must not disturb the
         // Seat's active compositor/domain.
-        if affected_active_producer {
+        if affected_active_producer && !self.effects_sealed() {
             self.system.compositor_disconnected();
         }
     }
 
-    /// Record a login grant from the login authority.
-    pub fn grant_login(&mut self, grant: LoginGrant) -> Result<(), ControlError> {
+    fn record_login(&mut self, grant: &LoginGrant) -> Result<(), ControlError> {
         if self.seat.seat_id != grant.seat {
             return Err(ControlError::Unavailable);
         }
@@ -1088,6 +1442,12 @@ impl Engine {
                 authorization_generation: 1,
             },
         );
+        Ok(())
+    }
+
+    /// Record a login grant from the login authority.
+    pub fn grant_login(&mut self, grant: LoginGrant) -> Result<(), ControlError> {
+        self.record_login(&grant)?;
         if self.system.state() == crate::lifecycle::SeatState::Checking {
             self.system.startup_checked(true, true);
         }
@@ -1097,6 +1457,96 @@ impl Engine {
                 .auth_succeeded(u64::from(grant.login_generation), grant.domain);
         }
         Ok(())
+    }
+
+    /// Declare that the display manager presented a proven trusted surface.
+    /// Without a usable operating screen the Seat stays `checking` and never
+    /// accepts credentials.
+    pub fn display_manager_ready(
+        &mut self,
+        outputs_proven: bool,
+        operating_screen_available: bool,
+    ) -> crate::lifecycle::LifecycleStep {
+        self.system
+            .startup_checked(outputs_proven, operating_screen_available)
+    }
+
+    /// Start an authentication attempt on the current Greeter challenge.
+    /// Returns the new Seat-bound challenge the attempt must use.
+    pub fn begin_authentication(&mut self) -> Option<(u64, u32)> {
+        let step = self.system.auth_started();
+        if step.state == crate::lifecycle::SeatState::Authenticating {
+            self.system.trusted_challenge()
+        } else {
+            None
+        }
+    }
+
+    /// Number of login records currently held by the control plane.
+    pub fn login_count(&self) -> usize {
+        self.logins.len()
+    }
+
+    /// Complete authentication with a login grant issued by the login
+    /// authority. The caller must have already opened the PAM session.
+    pub fn authentication_succeeded(&mut self, grant: LoginGrant) -> Result<(), ControlError> {
+        if self.system.state() != crate::lifecycle::SeatState::Authenticating {
+            return Err(ControlError::Invalid);
+        }
+        self.record_login(&grant)?;
+        self.system
+            .auth_succeeded(u64::from(grant.login_generation), grant.domain);
+        Ok(())
+    }
+
+    /// Abort a recorded login whose session launch did not commit. The
+    /// lifecycle authorization is cleared even while paused so a later
+    /// device generation cannot resume a login that never had a session.
+    pub fn abandon_login(&mut self, login_instance: u64, domain: u64) {
+        self.logins.remove(&login_instance);
+        let _ = self.revoke_domain(domain, seatloom_protocol::Reason::Unavailable);
+        self.domains.remove(&domain);
+        self.authorization_deadlines.remove(&domain);
+        self.system.abandon_authorization();
+    }
+
+    /// Reclaim only a login this job still owns. A late result for an old job
+    /// must not revoke the current route or withdraw a newer authorization;
+    /// an already-reclaimed login is a no-op.
+    pub fn reclaim_login(&mut self, login_instance: u64, domain: u64) {
+        let Some(login) = self.logins.get(&login_instance) else {
+            return;
+        };
+        if login.domain != domain {
+            return;
+        }
+        let login_generation = login.login_generation;
+        let owns = self.system.lifecycle().authorized_domain() == Some(domain)
+            && self.system.lifecycle().authorized_login() == Some(u64::from(login_generation));
+        if owns {
+            let _ = self.revoke_domain(domain, seatloom_protocol::Reason::Unavailable);
+            self.system.withdraw_authorization();
+        }
+        self.logins.remove(&login_instance);
+        self.domains.remove(&domain);
+        self.authorization_deadlines.remove(&domain);
+    }
+
+    /// A rejected credential returns to the Greeter with a fresh challenge.
+    pub fn authentication_failed(&mut self) -> crate::lifecycle::LifecycleStep {
+        self.system.auth_failed()
+    }
+
+    /// Authentication service failure is not a credential rejection. Enter
+    /// recovery and close the login-less recovery back to a fresh Greeter.
+    pub fn authentication_unavailable(&mut self) -> crate::lifecycle::LifecycleStep {
+        self.system.auth_indeterminate();
+        self.system.producer_lost(false)
+    }
+
+    /// A rejected or cancelled unlock stays locked with a fresh challenge.
+    pub fn unlock_failed(&mut self) -> crate::lifecycle::LifecycleStep {
+        self.system.unlock_failed()
     }
 
     /// Issue a one-time credential for a verified launch. The credential binds
@@ -1123,6 +1573,9 @@ impl Engine {
         }
         if request.role != ROLE_COMPOSITOR || request.purpose != PURPOSE_DESKTOP {
             return Err(ControlError::Invalid);
+        }
+        if self.authorization_deadline_expired(request.domain) {
+            return Err(ControlError::Unavailable);
         }
         if !self
             .verifier
@@ -1162,6 +1615,7 @@ impl Engine {
         domain: DomainId,
         reason: Reason,
     ) -> Result<Vec<DeliveredEvents>, ControlError> {
+        self.authorization_deadlines.remove(&domain);
         let Some(domain_state) = self.domains.get_mut(&domain) else {
             return Err(ControlError::Unavailable);
         };
@@ -1598,6 +2052,9 @@ impl Engine {
         request_id: u64,
         activate: ActivateProducer,
     ) -> HandleOutcome {
+        if self.system.lifecycle().effects_sealed() {
+            return self.conn_error(connection, Reason::Unavailable, "effects sealed");
+        }
         let phase = self.connection_phase(connection);
         if phase == Phase::Active {
             return self.request_error(
@@ -2190,6 +2647,28 @@ impl Engine {
         submit: SubmitBuffer,
         fds: Vec<OwnedFd>,
     ) -> HandleOutcome {
+        // A seal or an expired preparation budget refuses the frame before
+        // any path selection or backend write, including the rejection path.
+        if self.system.lifecycle().effects_sealed() {
+            return self.request_error(
+                connection,
+                request_id,
+                Reason::Unavailable,
+                "effects sealed",
+            );
+        }
+        if self.system().state() == crate::lifecycle::SeatState::Preparing {
+            if let Some(domain) = self.system().lifecycle().authorized_domain() {
+                if self.authorization_deadline_expired(domain) {
+                    return self.request_error(
+                        connection,
+                        request_id,
+                        Reason::Unavailable,
+                        "preparation deadline expired",
+                    );
+                }
+            }
+        }
         let validated: Result<(), (Reason, &'static str)> = {
             let Some(conn) = self.connections.get(&connection) else {
                 return HandleOutcome {
@@ -2374,7 +2853,10 @@ impl Engine {
                 };
                 let storage: Vec<BorrowedFd<'_>> =
                     storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
-                self.backend.submit(&backend_frame, &storage)
+                self.backend
+                    .lock()
+                    .expect("backend lock")
+                    .submit(&backend_frame, &storage)
             };
             match decision {
                 BackendDecision::Rejected(backend_reason) => {
@@ -2987,6 +3469,11 @@ impl Engine {
                         producer_active,
                     );
                     self.system.first_frame_presented(proof, facts);
+                    if self.system.state() == crate::lifecycle::SeatState::Desktop {
+                        if let Some(domain) = self.system().lifecycle().authorized_domain() {
+                            self.authorization_deadlines.remove(&domain);
+                        }
+                    }
                 }
                 let mut events = vec![self.emit_presented(
                     connection,
@@ -3382,6 +3869,7 @@ mod tests {
         EngineConfig, LoginGrant, ManualClock, OutputConfig, SeatConfig, StaticProcessVerifier,
     };
     use crate::system::RouteFacts;
+    use seatloom_protocol::VersionRange;
     use std::sync::Arc;
 
     fn engine() -> Engine {
@@ -3450,5 +3938,120 @@ mod tests {
             other => panic!("expected active domain route, got {other:?}"),
         }
         assert_eq!(engine.take_device_input_deliveries().len(), 1);
+    }
+
+    #[test]
+    fn credential_for_another_process_cannot_activate_the_peer() {
+        let verifier = Arc::new(StaticProcessVerifier::new());
+        verifier.add(100, 555, 1000);
+        verifier.add(200, 666, 1000);
+        let mut engine = Engine::new(
+            EngineConfig::new(SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            }),
+            Arc::new(ManualClock::new(1)),
+            verifier,
+            CredentialSigner::new([9u8; 32], 1),
+            Box::new(HeadlessBackend::new(Arc::new(ManualClock::new(1)))),
+        )
+        .expect("engine");
+        engine
+            .grant_login(LoginGrant {
+                login_instance: 1,
+                login_generation: 1,
+                domain: 1,
+                seat: 1,
+                uid: 1000,
+                authorized_outputs: None,
+            })
+            .expect("grant");
+        let peer = |pid| PeerIdentity {
+            pid,
+            uid: 1000,
+            gid: 1000,
+            start_time: Some(if pid == 100 { 555 } else { 666 }),
+        };
+        let hello = Message::Hello(Hello {
+            versions: vec![VersionRange {
+                major: 1,
+                minor_min: 0,
+                minor_max: 2,
+            }],
+            required: vec!["buffer.v1".to_string()],
+            optional: Vec::new(),
+        });
+        let first = engine.open_connection(peer(100));
+        let welcome = engine.handle(
+            first,
+            Inbound {
+                message: hello.clone(),
+                request_id: 1,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(matches!(welcome.out[0].message, Message::Welcome(_)));
+        let wrong = engine
+            .issue_credential(IssueRequest {
+                login_instance: 1,
+                login_generation: 1,
+                process_pid: 200,
+                process_start_time: 666,
+                role: 1,
+                purpose: 1,
+                domain: 1,
+                seat: 1,
+            })
+            .expect("credential for another process");
+        let rejected = engine.handle(
+            first,
+            Inbound {
+                message: Message::ActivateProducer(ActivateProducer { credential: wrong }),
+                request_id: 2,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(rejected.close, "another credential must be refused");
+        assert!(matches!(rejected.out[0].message, Message::Error(_)));
+
+        let second = engine.open_connection(peer(100));
+        let welcome = engine.handle(
+            second,
+            Inbound {
+                message: hello,
+                request_id: 1,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(matches!(welcome.out[0].message, Message::Welcome(_)));
+        let right = engine
+            .issue_credential(IssueRequest {
+                login_instance: 1,
+                login_generation: 1,
+                process_pid: 100,
+                process_start_time: 555,
+                role: 1,
+                purpose: 1,
+                domain: 1,
+                seat: 1,
+            })
+            .expect("credential for the peer");
+        let accepted = engine.handle(
+            second,
+            Inbound {
+                message: Message::ActivateProducer(ActivateProducer { credential: right }),
+                request_id: 2,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(!accepted.close);
+        assert!(matches!(
+            accepted.out[0].message,
+            Message::ProducerActive(_)
+        ));
     }
 }

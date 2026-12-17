@@ -97,6 +97,11 @@ impl SystemSeat {
         &self.lifecycle
     }
 
+    /// Retirement target requested by the current `retiring` transition.
+    pub fn retire_target(&self) -> Option<crate::lifecycle::RetireTarget> {
+        self.lifecycle.retire_target()
+    }
+
     pub fn outputs(&self) -> &[OutputHandle] {
         &self.outputs
     }
@@ -204,6 +209,19 @@ impl SystemSeat {
             .confirm_displayed(output_id, output_generation, layer_ids)
     }
 
+    /// Remove every trusted layer of one kind across outputs. Used when the
+    /// single Greeter or lock view closes.
+    pub fn hide_trusted_kind(&mut self, kind: crate::trusted_ui::TrustedLayerKind) -> usize {
+        let removed = self.trusted.hide_kind_globally(kind);
+        if removed > 0 {
+            let event = TraceEvent::new(self.now(), self.trace_id, TraceName::TrustedLayerHidden)
+                .with_transition("authorized")
+                .with_result(TraceResult::Ok);
+            let _ = self.emit(event);
+        }
+        removed
+    }
+
     pub fn trusted_coverage_proven(&self, output_id: u64, output_generation: u32) -> bool {
         self.trusted.proven_coverage(output_id, output_generation)
     }
@@ -219,6 +237,12 @@ impl SystemSeat {
     /// Current trusted challenge bound on this Seat, if any.
     pub fn trusted_challenge(&self) -> Option<(u64, u32)> {
         self.router.active_trusted_challenge(self.seat_id)
+    }
+
+    /// Re-decide the pending resume target from current authority facts
+    /// without waiting for another device event.
+    pub fn rebind_pending_resume(&mut self, target: crate::lifecycle::ResumeTarget) -> bool {
+        self.lifecycle.rebind_pending_resume(target)
     }
 
     pub fn quarantine_output(
@@ -290,6 +314,19 @@ impl SystemSeat {
             .seat_event(TraceName::InputSealed, TraceResult::Sealed)
             .with_transition("sealed");
         let _ = self.emit(event);
+    }
+
+    /// Withdraw every pending effect without publishing a new state: the pause
+    /// generation advances and ordinary input seals. The display manager calls
+    /// this at its stop entry, before it can prove stopped scanout; only a
+    /// published safe surface or a fresh startup clears the gate.
+    pub fn seal_effects(&mut self) -> u64 {
+        let generation = self.lifecycle.seal_effects();
+        // The trusted challenge is an entry, not a layer: withdraw it in the
+        // same seal so no queued trusted input survives the stop gate.
+        let _ = self.router.clear_trusted_challenge(self.seat_id);
+        self.seal_input();
+        generation
     }
 
     pub fn route_input(&mut self, event: &InputEvent) -> RouteDecision {
@@ -414,6 +451,16 @@ impl SystemSeat {
         self.apply(step, RouteFacts::none())
     }
 
+    pub fn abandon_authorization(&mut self) -> LifecycleStep {
+        let step = self.lifecycle.abort_authorization();
+        self.apply(step, RouteFacts::none())
+    }
+
+    /// Clear a withdrawn login's authorization without a state transition.
+    pub fn withdraw_authorization(&mut self) {
+        self.lifecycle.withdraw_authorization();
+    }
+
     pub fn auth_failed(&mut self) -> LifecycleStep {
         let step = self.lifecycle.auth_failed();
         self.apply(step, RouteFacts::none())
@@ -470,6 +517,11 @@ impl SystemSeat {
         self.apply(step, RouteFacts::none())
     }
 
+    pub fn unlock_failed(&mut self) -> LifecycleStep {
+        let step = self.lifecycle.unlock_failed();
+        self.apply(step, RouteFacts::none())
+    }
+
     pub fn preparation_timeout(&mut self, login_still_valid: bool) -> LifecycleStep {
         let step = self.lifecycle.preparation_timeout(login_still_valid);
         self.apply(step, RouteFacts::none())
@@ -517,6 +569,32 @@ impl SystemSeat {
 
     pub fn resume(&mut self, proof: DeviceResumeProof, target: ResumeTarget) -> LifecycleStep {
         let step = self.lifecycle.resume(proof, target);
+        let applied = self.apply(step, RouteFacts::none());
+        let event = self
+            .seat_event(TraceName::Resume, TraceResult::Ok)
+            .with_transition(applied.state.label());
+        let _ = self.emit(event);
+        applied
+    }
+
+    /// Adopt the device-resume generations without publishing the target
+    /// state; the caller must prove the safe surface before calling
+    /// `resume_finish`.
+    pub fn resume_prepare(
+        &mut self,
+        proof: DeviceResumeProof,
+        target: ResumeTarget,
+    ) -> LifecycleStep {
+        let step = self.lifecycle.vt_resume_prepare(proof, target);
+        self.apply(step, RouteFacts::none())
+    }
+
+    pub fn resume_is_pending(&self, target: ResumeTarget, device_generation: u32) -> bool {
+        self.lifecycle.resume_is_pending(target, device_generation)
+    }
+
+    pub fn resume_finish(&mut self, target: ResumeTarget, device_generation: u32) -> LifecycleStep {
+        let step = self.lifecycle.vt_resume_finish(target, device_generation);
         let applied = self.apply(step, RouteFacts::none());
         let event = self
             .seat_event(TraceName::Resume, TraceResult::Ok)

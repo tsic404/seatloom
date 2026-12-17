@@ -1,0 +1,9 @@
+# PAM service used by seatloomd --display-manager.
+#
+# Authentication, account permission and session accounting stay with the
+# system login authority. pam_systemd is optional; without it the session agent
+# still starts with the identity and environment returned by PAM.
+auth required pam_unix.so
+account required pam_unix.so
+session optional pam_unix.so
+session optional pam_systemd.so

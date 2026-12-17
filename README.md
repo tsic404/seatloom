@@ -127,10 +127,13 @@ without development headers still build:
   stop-scanout operation that proves the CRTC and every plane are inactive
   (`ScanoutStopEvidence`). A commit whose flip event does not arrive is
   reported as `Uncertain` and isolated, never presented or reused.
-- `--session auto|libseat|none` loads `libseat` at runtime. The session thread
-  handles logind/seatd VT enable/disable handoff, acknowledges disable only
-  after the daemon stops scanout, and opens DRM/input devices through
-  `libseat_open_device`. Disable suspends the Seat; enable reopens the DRM
+- `--session auto|libseat|none` optionally loads one host-wide `libseat`
+  device-access chain at runtime for the physical console (Logical Seats are
+  owned by Seatloom and are not logind/libseat Seat identities). The session
+  thread acknowledges disable only after the daemon stops scanout and opens
+  DRM/input devices through `libseat_open_device`; when no host session or the
+  session cannot open an assigned card, the deployment device permissions open
+  it directly. Disable suspends the console Seat; enable reopens the DRM
   device, advances device/output generations and resumes into recovery.
 - `--input auto|libinput|none` loads `libinput`/`libudev` at runtime, assigns
   the configured seat name, opens devices through the libseat session when
@@ -168,6 +171,48 @@ The in-process `HeadlessBackend` is a deterministic stand-in for protocol
 tests and the smoke script; it advertises no refresh timing range or VRR
 capability. Physical display evidence belongs to deployment acceptance, not
 this repository document.
+
+
+## Display manager and Greeter
+
+`seatloomd --display-manager` is the boot and VT login entry. It presents the
+built-in trusted Greeter from the system safe surface, authenticates through
+PAM, launches the session supervisor configured by the deployment and returns
+to the Greeter after logout. The desktop opens only after the session
+compositor becomes the active producer and its first frame is actually
+presented; authentication and process launch are not readiness.
+
+The session supervisor comes from deployment configuration
+(`--session-command`); seatloom has no built-in session path and no default.
+Starting the display manager without it fails with a startup diagnostic. A
+LUWE deployment configures its own `luwe-session` path; seatloom does not
+require or install LUWE:
+
+```sh
+export SEATLOOM_SESSION_COMMAND=/path/to/deployment/session-agent
+sudo seatloomd --display-manager --seat seat0 --backend drm --session libseat \
+    --input libinput --pam-service seatloom \
+    --session-command "$SEATLOOM_SESSION_COMMAND" \
+    --producer-socket /run/seatloom/producer.sock \
+    --control-socket /run/seatloom/control.sock \
+    --ready-file /run/seatloom/ready
+```
+
+The session supervisor starts the compositor child, writes that child's decimal
+PID and a newline to descriptor 3 (`SEATLOOM_CREDENTIAL_FD`), then reads the
+one-time producer credential from the same descriptor. The daemon verifies the
+PID is a live child in the login session with the login UID and binds the
+credential to that process instance; the supervisor passes it to the
+compositor for its producer handshake. The credential never appears in argv,
+the environment, logs, diagnostics or trace.
+`packaging/seatloomd.service`, `packaging/seatloomd.env.example` and
+`packaging/pam.d/seatloom` are included in the official artifact.
+`docs/operations.md` has the systemd install, expected Greeter outcomes,
+session contract and privileged `seatloom-support --status`, `--lock` and
+`--logout` recovery commands. All Seats are explicit logical Seats: `--seat`/`SEATLOOM_SEATS`
+gives the complete deployment list (there is no logind enumeration or implicit
+`seat0`), `--seat-name` only filters configured logical Seats, and every
+seat-scoped control request carries `seat_id` and `seat_generation`.
 
 ## Build and test
 

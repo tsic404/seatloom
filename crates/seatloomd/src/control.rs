@@ -68,6 +68,12 @@ pub enum ControlRequest {
         safe_state_proven: bool,
     },
     SeatControlPlaneRestored,
+    /// Privileged display-manager action: seal input, show the lock surface
+    /// and bind a fresh unlock challenge only after trusted coverage.
+    DisplayLock,
+    /// Privileged display-manager action: return to the Greeter and end the
+    /// current session through the display manager.
+    DisplayLogout,
     TrustedLayerShow {
         output_id: u64,
         kind: String,
@@ -104,6 +110,16 @@ pub enum ControlRequest {
     TrustedInputPoll,
 }
 
+/// One Seat in a batch status response. It carries only the opaque reference,
+/// its current generation and the C-87 state; retired history is deliberately
+/// absent until the architecture decision for removal lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatRecord {
+    pub seat_id: u64,
+    pub seat_generation: u32,
+    pub state: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ControlResponse {
@@ -111,10 +127,15 @@ pub enum ControlResponse {
         credential: Option<Vec<u8>>,
     },
     Seat {
+        seat_id: u64,
+        seat_generation: u32,
         state: String,
         input_sealed: bool,
         quarantined_outputs: Vec<u64>,
         trace_events: usize,
+    },
+    Seats {
+        seats: Vec<SeatRecord>,
     },
     Layer {
         layer_id: u64,
@@ -206,6 +227,31 @@ pub fn write_frame<W: Write>(writer: &mut W, body: &[u8]) -> io::Result<()> {
 /// Write one framed request.
 pub fn write_request<W: Write>(writer: &mut W, request: &ControlRequest) -> io::Result<()> {
     let body = serde_json::to_vec(request)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    write_frame(writer, &body)
+}
+
+/// Write one framed request carrying the target Seat id and generation. The
+/// supervisor envelope is flat (`seat_id`/`seat_generation`); requests that
+/// already carry a seat target keep their own fields and must agree with it.
+pub fn write_request_with_seat<W: Write>(
+    writer: &mut W,
+    seat_id: u64,
+    seat_generation: u32,
+    request: &ControlRequest,
+) -> io::Result<()> {
+    let mut value = serde_json::to_value(request)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        if !object.contains_key("seat") && !object.contains_key("seat_id") {
+            object.insert("seat_id".to_string(), serde_json::json!(seat_id));
+        }
+        object.insert(
+            "seat_generation".to_string(),
+            serde_json::json!(seat_generation),
+        );
+    }
+    let body = serde_json::to_vec(&value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     write_frame(writer, &body)
 }

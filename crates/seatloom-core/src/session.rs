@@ -7,11 +7,12 @@
 //! daemon sees the event, and enable/disable events drive the Seat lifecycle.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::backend::BackendError;
@@ -40,8 +41,15 @@ enum Command {
 }
 
 #[derive(Default)]
+struct PlatformState {
+    enabled: AtomicBool,
+    epoch: AtomicU32,
+}
+
+#[derive(Default)]
 struct CallbackData {
     events: Mutex<VecDeque<SessionEvent>>,
+    platform: Arc<PlatformState>,
 }
 
 #[repr(C)]
@@ -55,6 +63,7 @@ type FnSeat = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnDispatch = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnOpenDevice = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int) -> c_int;
 type FnCloseDevice = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type FnSeatName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
 struct LibSeat {
     _lib: DynLib,
@@ -64,6 +73,7 @@ struct LibSeat {
     dispatch: FnDispatch,
     open_device: FnOpenDevice,
     close_device: FnCloseDevice,
+    seat_name: FnSeatName,
 }
 
 impl LibSeat {
@@ -81,6 +91,7 @@ impl LibSeat {
                 dispatch: lib.sym("libseat_dispatch")?,
                 open_device: lib.sym("libseat_open_device")?,
                 close_device: lib.sym("libseat_close_device")?,
+                seat_name: lib.sym("libseat_seat_name")?,
                 _lib: lib,
             })
         }
@@ -166,27 +177,54 @@ pub struct SeatSession {
     events: Receiver<SessionEvent>,
     thread: Option<JoinHandle<()>>,
     opener: SeatDeviceOpener,
+    granted_seat: String,
+    platform: Arc<PlatformState>,
 }
 
 impl SeatSession {
+    /// Open the device-authority session with a requested Seat name and
+    /// require the authority to grant exactly that name.
     pub fn open(seat_name: &str) -> Result<Self, BackendError> {
+        Self::open_internal(Some(seat_name.to_string()))
+    }
+
+    /// Open the host device-authority session without binding it to a
+    /// Seatloom logical Seat name. Logical Seats are owned by seatloom; the
+    /// host session is only an optional physical device-access chain.
+    pub fn open_host() -> Result<Self, BackendError> {
+        Self::open_internal(None)
+    }
+
+    fn open_internal(requested: Option<String>) -> Result<Self, BackendError> {
         let api = LibSeat::load()?;
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let seat = seat_name.to_string();
+        let platform = Arc::new(PlatformState::default());
+        let thread_platform = platform.clone();
         let thread = thread::Builder::new()
             .name("seatloom-libseat".to_string())
-            .spawn(move || session_thread(api, seat, command_rx, event_tx, ready_tx))
+            .spawn(move || {
+                session_thread(
+                    api,
+                    requested,
+                    command_rx,
+                    event_tx,
+                    ready_tx,
+                    thread_platform,
+                )
+            })
             .map_err(|err| BackendError::Io(format!("spawn libseat thread: {err}")))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(SeatSession {
+            Ok(Ok(granted)) => Ok(SeatSession {
                 commands: command_tx.clone(),
                 events: event_rx,
                 thread: Some(thread),
                 opener: SeatDeviceOpener {
                     commands: command_tx,
                 },
+                granted_seat: granted,
+                platform,
             }),
             Ok(Err(err)) => {
                 let _ = thread.join();
@@ -205,22 +243,80 @@ impl SeatSession {
         &self.events
     }
 
+    /// Seat name the device authority actually granted; verified at open time
+    /// to equal the requested name.
+    pub fn granted_seat(&self) -> &str {
+        &self.granted_seat
+    }
+
+    /// Live platform grant evidence from libseat's `enable_seat` callback.
+    /// This is authorization from the real device session, not a Seat name or
+    /// backend configuration inference.
+    pub fn platform_enabled(&self) -> bool {
+        self.platform.enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn platform_grant_epoch(&self) -> u32 {
+        self.platform.epoch.load(Ordering::SeqCst)
+    }
+
     pub fn opener(&self) -> SeatDeviceOpener {
         self.opener.clone()
     }
 
     pub fn request(&self, request: SessionRequest) -> Result<(), BackendError> {
-        let (tx, rx) = mpsc::channel();
-        let command = match request {
-            SessionRequest::YieldSeat => Command::Yield(tx),
-            SessionRequest::ResumeSeat => Command::Resume(tx),
-            SessionRequest::AcknowledgeDisable => Command::AcknowledgeDisable(tx),
-        };
+        let (rx, command) = command_for(request);
         self.commands
             .send(command)
             .map_err(|_| BackendError::Unavailable("libseat session stopped".to_string()))?;
         rx.recv()
             .map_err(|_| BackendError::Unavailable("libseat session stopped".to_string()))?
+    }
+
+    /// Send a request whose reply must arrive within the caller's platform
+    /// budget. The session thread may be blocked in the backend, so the
+    /// acknowledgement cannot wait without a deadline.
+    pub fn request_deadline(
+        &self,
+        request: SessionRequest,
+        deadline: std::time::Instant,
+    ) -> Result<(), BackendError> {
+        let (rx, command) = command_for(request);
+        self.commands
+            .send(command)
+            .map_err(|_| BackendError::Unavailable("libseat session stopped".to_string()))?;
+        wait_reply(&rx, deadline)
+    }
+}
+
+fn command_for(request: SessionRequest) -> (Receiver<Result<(), BackendError>>, Command) {
+    let (tx, rx) = mpsc::channel();
+    let command = match request {
+        SessionRequest::YieldSeat => Command::Yield(tx),
+        SessionRequest::ResumeSeat => Command::Resume(tx),
+        SessionRequest::AcknowledgeDisable => Command::AcknowledgeDisable(tx),
+    };
+    (rx, command)
+}
+
+fn wait_reply(
+    rx: &Receiver<Result<(), BackendError>>,
+    deadline: std::time::Instant,
+) -> Result<(), BackendError> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(BackendError::Unavailable(
+            "session request deadline expired".to_string(),
+        ));
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(BackendError::Unavailable(
+            "session request deadline expired".to_string(),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Unavailable(
+            "libseat session stopped".to_string(),
+        )),
     }
 }
 
@@ -239,6 +335,9 @@ unsafe extern "C" fn enable_callback(_seat: *mut c_void, data: *mut c_void) {
     }
     // SAFETY: data points at the CallbackData owned by the session thread.
     let data = unsafe { &*(data as *const CallbackData) };
+    if !data.platform.enabled.swap(true, Ordering::SeqCst) {
+        data.platform.epoch.fetch_add(1, Ordering::SeqCst);
+    }
     data.events
         .lock()
         .expect("session events")
@@ -251,6 +350,9 @@ unsafe extern "C" fn disable_callback(_seat: *mut c_void, data: *mut c_void) {
     }
     // SAFETY: data points at the CallbackData owned by the session thread.
     let data = unsafe { &*(data as *const CallbackData) };
+    if data.platform.enabled.swap(false, Ordering::SeqCst) {
+        data.platform.epoch.fetch_add(1, Ordering::SeqCst);
+    }
     data.events
         .lock()
         .expect("session events")
@@ -259,16 +361,20 @@ unsafe extern "C" fn disable_callback(_seat: *mut c_void, data: *mut c_void) {
 
 fn session_thread(
     api: LibSeat,
-    seat_name: String,
+    requested: Option<String>,
     commands: Receiver<Command>,
     events: Sender<SessionEvent>,
-    ready: Sender<Result<(), BackendError>>,
+    ready: Sender<Result<String, BackendError>>,
+    platform: Arc<PlatformState>,
 ) {
     let listener = LibSeatListener {
         enable_seat: enable_callback,
         disable_seat: disable_callback,
     };
-    let data = Box::new(CallbackData::default());
+    let data = Box::new(CallbackData {
+        events: Mutex::new(VecDeque::new()),
+        platform,
+    });
     let data_ptr = Box::into_raw(data);
     // SAFETY: listener and data remain valid for the seat lifetime; the
     // session thread owns both.
@@ -276,12 +382,36 @@ fn session_thread(
     if seat.is_null() {
         unsafe { drop(Box::from_raw(data_ptr)) };
         let _ = ready.send(Err(BackendError::Unavailable(format!(
-            "libseat_open_seat failed for {seat_name}"
+            "libseat_open_seat failed for {}",
+            requested.as_deref().unwrap_or("<host>")
         ))));
         return;
     }
+    let granted_ptr = unsafe { (api.seat_name)(seat) };
+    let granted = if granted_ptr.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(granted_ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    if let Some(requested) = requested.as_deref() {
+        // Explicit Seat requests still fail closed on a mismatched grant.
+        if granted.as_deref() != Some(requested) {
+            unsafe { (api.close_seat)(seat) };
+            unsafe { drop(Box::from_raw(data_ptr)) };
+            let _ = ready.send(Err(BackendError::Unavailable(format!(
+                "libseat granted seat {} instead of {requested}",
+                granted.as_deref().unwrap_or("<none>")
+            ))));
+            return;
+        }
+    }
+    let granted_seat = granted.unwrap_or_default();
     let mut opened_devices: Vec<c_int> = Vec::new();
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(granted_seat));
     loop {
         let rc = unsafe { (api.dispatch)(seat, 50) };
         if rc < 0 {
@@ -310,7 +440,7 @@ fn session_thread(
                     let id = unsafe { (api.open_device)(seat, c_path.as_ptr(), &mut fd) };
                     if id < 0 || fd < 0 {
                         let _ = response.send(Err(BackendError::Unavailable(format!(
-                            "libseat_open_device {} on {seat_name} failed",
+                            "libseat_open_device {} failed on host session",
                             path.display()
                         ))));
                     } else {
@@ -401,6 +531,7 @@ mod tests {
             let data = DISPATCH_DATA.load(Ordering::SeqCst);
             if !data.is_null() {
                 let data = unsafe { &*(data as *const CallbackData) };
+                data.platform.enabled.store(false, Ordering::SeqCst);
                 data.events
                     .lock()
                     .expect("session events")
@@ -429,6 +560,9 @@ mod tests {
     unsafe extern "C" fn fake_seat(_seat: *mut c_void) -> c_int {
         0
     }
+    unsafe extern "C" fn fake_seat_name(_seat: *mut c_void) -> *const c_char {
+        c"seat0".as_ptr()
+    }
 
     fn fake_api() -> LibSeat {
         LibSeat {
@@ -439,6 +573,7 @@ mod tests {
             dispatch: fake_dispatch,
             open_device: fake_open_device,
             close_device: fake_close_device,
+            seat_name: fake_seat_name,
         }
     }
 
@@ -451,13 +586,14 @@ mod tests {
         let thread = std::thread::spawn(move || {
             session_thread(
                 fake_api(),
-                "seat0".to_string(),
+                Some("seat0".to_string()),
                 command_rx,
                 event_tx,
                 ready_tx,
+                Arc::new(PlatformState::default()),
             )
         });
-        assert!(ready_rx.recv().expect("ready").is_ok());
+        assert_eq!(ready_rx.recv().expect("ready").expect("granted"), "seat0");
 
         let opener = SeatDeviceOpener {
             commands: command_tx.clone(),
@@ -507,5 +643,68 @@ mod tests {
             return;
         }
         LibSeat::load().expect("libseat symbols including close_device load");
+    }
+
+    #[test]
+    fn platform_grant_evidence_tracks_enable_and_disable_callbacks() {
+        let state = Arc::new(PlatformState::default());
+        let data = Box::new(CallbackData {
+            events: Mutex::new(VecDeque::new()),
+            platform: state.clone(),
+        });
+        let data_ptr = Box::into_raw(data) as *mut c_void;
+        unsafe {
+            enable_callback(std::ptr::null_mut(), data_ptr);
+        }
+        assert!(state.enabled.load(Ordering::SeqCst));
+        assert_eq!(state.epoch.load(Ordering::SeqCst), 1);
+        unsafe {
+            disable_callback(std::ptr::null_mut(), data_ptr);
+        }
+        assert!(!state.enabled.load(Ordering::SeqCst));
+        assert_eq!(state.epoch.load(Ordering::SeqCst), 2);
+        drop(unsafe { Box::from_raw(data_ptr as *mut CallbackData) });
+    }
+
+    #[test]
+    fn session_thread_rejects_a_granted_seat_that_differs_from_the_request() {
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            session_thread(
+                fake_api(),
+                Some("seat1".to_string()),
+                command_rx,
+                event_tx,
+                ready_tx,
+                Arc::new(PlatformState::default()),
+            )
+        });
+        let result = ready_rx.recv().expect("ready");
+        assert!(result.is_err(), "mismatched seat must be rejected");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("granted seat seat0"));
+        let _ = command_tx;
+        thread.join().expect("thread");
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_stalled_session_reply_is_bounded_by_the_deadline() {
+        let (tx, rx) = mpsc::channel::<Result<(), BackendError>>();
+        let started = Instant::now();
+        let result = wait_reply(&rx, started + Duration::from_millis(40));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        tx.send(Ok(())).expect("reply");
+        assert!(wait_reply(&rx, Instant::now() + Duration::from_secs(2)).is_ok());
     }
 }

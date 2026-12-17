@@ -110,7 +110,9 @@ cp -a "$tmp/." "$target_dir/"
 chmod -R a+rX "$target_dir"
 chmod 0755 "$target_dir"
 ln -sfn "$VERSION-$TARGET" "$installed/current"
-install -d -m 0755 "$prefix/bin" "$prefix/share/seatloom"
+install -d -m 0755 "$prefix/bin" "$prefix/share/seatloom" "$prefix/share/doc/seatloom"
+cp -a "$tmp/share/seatloom/." "$prefix/share/seatloom/"
+cp -a "$tmp/share/doc/seatloom/." "$prefix/share/doc/seatloom/"
 for binary in seatloomd seatloom-example-producer seatloom-support; do
     ln -sfn "../lib/seatloom/current/bin/$binary" "$prefix/bin/$binary"
 done
@@ -129,7 +131,7 @@ fi
 
 if [[ "$check" -eq 1 ]]; then
     work="$(mktemp -d)"
-    "$prefix/bin/seatloomd" --backend headless --session none --input none \
+    "$prefix/bin/seatloomd" --seat seat0 --backend headless --session none --input none \
         --producer-socket "$work/producer.sock" --control-socket "$work/control.sock" \
         --output primary=640x480 --ready-file "$work/ready" \
         >"$work/daemon.log" 2>&1 &

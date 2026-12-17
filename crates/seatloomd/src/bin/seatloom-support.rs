@@ -12,7 +12,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use seatloom_core::{SupportTier, SUPPORT_SCHEMA_VERSION};
-use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
+use seatloomd::control::{
+    read_response, write_request, write_request_with_seat, ControlRequest, ControlResponse,
+};
 use seatloomd::support_info;
 
 #[derive(Debug, Parser)]
@@ -33,10 +35,51 @@ struct Args {
     /// Print machine-readable JSON.
     #[arg(long)]
     json: bool,
+
+    /// Ask the display manager's control plane to lock the current Seat.
+    /// The caller must be the configured control authority.
+    #[arg(long)]
+    lock: bool,
+
+    /// Ask the display manager's control plane to log out the current Seat.
+    #[arg(long)]
+    logout: bool,
+
+    /// Print the current Seat state from the control plane.
+    #[arg(long)]
+    status: bool,
+
+    /// Opaque Seat id for --status/--lock/--logout.
+    #[arg(long)]
+    seat: Option<u64>,
+
+    /// Seat generation for --status/--lock/--logout.
+    #[arg(long)]
+    seat_generation: Option<u32>,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.lock || args.logout || args.status {
+        let Some(path) = args.control_socket.as_deref() else {
+            eprintln!("seatloom-support: --lock/--logout/--status need --control-socket");
+            return ExitCode::from(2);
+        };
+        let (Some(seat), Some(seat_generation)) = (args.seat, args.seat_generation) else {
+            eprintln!(
+                "seatloom-support: --lock/--logout/--status need --seat and --seat-generation"
+            );
+            return ExitCode::from(2);
+        };
+        let request = if args.lock {
+            ControlRequest::DisplayLock
+        } else if args.logout {
+            ControlRequest::DisplayLogout
+        } else {
+            ControlRequest::SeatStatus
+        };
+        return remote_seat(path, seat, seat_generation, request, args.json);
+    }
     match (args.control_socket.as_deref(), args.tier.as_deref()) {
         (Some(path), Some(tier)) => remote_tier(path, tier, args.json),
         (Some(path), None) => remote_report(path, args.json),
@@ -299,4 +342,74 @@ fn remote_report(path: &Path, json: bool) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn remote_seat(
+    path: &Path,
+    seat_id: u64,
+    seat_generation: u32,
+    request: ControlRequest,
+    json: bool,
+) -> ExitCode {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("seatloom-support: {path:?}: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = write_request_with_seat(&mut stream, seat_id, seat_generation, &request) {
+        eprintln!("seatloom-support: {err}");
+        return ExitCode::from(2);
+    }
+    match read_response(&mut stream) {
+        Ok(Some(ControlResponse::Seat {
+            state,
+            input_sealed,
+            quarantined_outputs,
+            trace_events,
+            ..
+        })) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "state": state,
+                        "input_sealed": input_sealed,
+                        "quarantined_outputs": quarantined_outputs,
+                        "trace_events": trace_events,
+                    })
+                );
+            } else {
+                println!(
+                    "seat: {state} input_sealed={input_sealed} quarantined={quarantined_outputs:?} trace_events={trace_events}"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Some(ControlResponse::Ok { .. })) => {
+            if json {
+                println!("{{\"ok\":true}}");
+            } else {
+                println!("ok");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Some(ControlResponse::Err { error })) => {
+            eprintln!("seatloom-support: {error}");
+            ExitCode::from(2)
+        }
+        Ok(Some(other)) => {
+            eprintln!("seatloom-support: unexpected response {other:?}");
+            ExitCode::from(2)
+        }
+        Ok(None) => {
+            eprintln!("seatloom-support: daemon closed the control channel");
+            ExitCode::from(2)
+        }
+        Err(err) => {
+            eprintln!("seatloom-support: {err}");
+            ExitCode::from(2)
+        }
+    }
 }

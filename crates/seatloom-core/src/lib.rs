@@ -1,5 +1,6 @@
 //! Seatloom control plane and producer protocol state.
 
+pub mod auth;
 pub mod backend;
 pub mod capability;
 pub mod credential;
@@ -7,10 +8,12 @@ pub mod diagnostic;
 pub mod dl;
 pub mod drm;
 pub mod engine;
+pub mod greeter;
 pub mod input;
 pub mod input_device;
 pub mod ledger;
 pub mod lifecycle;
+pub mod login_session;
 pub mod measure;
 pub mod model;
 pub mod presentation;
@@ -21,19 +24,29 @@ pub mod system;
 pub mod trusted_ui;
 pub mod write_gate;
 
+pub use auth::{
+    AuthDecision, AuthPermit, AuthPurpose, AuthRequest, AuthStage, Authenticator, PamAuthenticator,
+    PamSession, PendingAuthentication, Secret, UserIdentity,
+};
 pub use backend::{
     BackendDecision, BackendError, BackendFrame, EvidenceBackend, FlipCompletion, FlipEvidence,
     HeadlessBackend, PlaneState, PlaneType, PresentationBackend, QueuedBackend, RejectingBackend,
-    ScanoutStopEvidence, TrustedLayerDescriptor, VblankStamp,
+    ScanoutStopEvidence, SystemLayer, TrustedLayerDescriptor, VblankStamp,
 };
 pub use capability::{Evidence, GateDecision, SpecStatus, Tier, TierSpec};
-pub use credential::{CredentialClaims, CredentialError, CredentialSigner};
+pub use credential::{
+    CredentialClaims, CredentialError, CredentialSigner, PURPOSE_DESKTOP, ROLE_COMPOSITOR,
+};
 pub use diagnostic::{
     DiagnosticTrace, EvidenceKind, TraceError, TraceEvent, TraceName, TraceResult, TraceStage,
     EVENT_SCHEMA_VERSION,
 };
 pub use drm::{DrmKmsBackend, DrmKmsDevice, FramebufferId, KmsOps, KmsOutput, PlaneRequest};
 pub use engine::{DeviceInputDelivery, Engine, HandleOutcome, Inbound};
+pub use greeter::{
+    GreeterAction, GreeterChallenge, GreeterFocus, GreeterLayout, GreeterPhase, GreeterPurpose,
+    GreeterSubmission, GreeterView, LayoutMode,
+};
 pub use input::{
     DropReason, InputEvent, InputKind, InputPayload, InputRouter, InputTrust, RouteDecision,
     RouteTarget, TouchPhase,
@@ -50,6 +63,10 @@ pub use ledger::{
 pub use lifecycle::{
     AuthorityRecoveryProof, DeviceResumeProof, FirstFrameProof, LifecycleReason, LifecycleStep,
     ResumeTarget, RetireTarget, SeatLifecycle, SeatState, TransitionProof,
+};
+pub use login_session::{
+    LoginSession, PendingSession, ProcessSessionLauncher, SessionError, SessionLaunch,
+    SessionLauncher,
 };
 pub use measure::{
     frames_from_events, report_from_frames, report_from_trace, EvidenceState, FrameMeasure,

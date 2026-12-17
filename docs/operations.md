@@ -120,6 +120,162 @@ announcement: it lists `buffer.v1` alone unless input routing is effective, in
 which case `input.v1` follows. The control-plane `SupportInfo` reports the same
 effective set, and `input.v1` is never announced by the static table alone.
 
+## Display manager and Greeter
+
+`seatloomd --display-manager` is the boot/VT login entry. It presents the
+built-in trusted Greeter on the first output that fits the operation card,
+authenticates through PAM, launches one session agent and returns to the
+Greeter on logout. The daemon never treats a successful authentication or a
+spawned process as a desktop: the Seat moves to `preparing` and reaches
+`desktop` only after the session compositor becomes the active producer and
+its first frame is actually presented.
+
+Prerequisites on the host:
+
+- A dedicated `seatloom` account in `video`, `render` and `input`, able to
+  open the deployment-assigned DRM and input devices (and optionally one host
+  device session through libseat for the console). Logical Seats are not
+  logind Seat identities.
+- `/etc/pam.d/seatloom` from `packaging/pam.d/seatloom` (or an equivalent
+  service that authenticates and accounts through the system login authority).
+- A session supervisor configured by the deployment through
+  `--session-command`. seatloom has no built-in session path and no default;
+  for a LUWE deployment this is the `luwe-session` installed and owned by
+  LUWE. Starting `--display-manager` without a configured session supervisor
+  exits with a diagnostic instead of falling back. The supervisor receives
+  `SEATLOOM_SEAT`, `SEATLOOM_SEAT_GENERATION`, `SEATLOOM_LOGIN_INSTANCE`,
+  `SEATLOOM_LOGIN_GENERATION`, `SEATLOOM_DOMAIN` and
+  `SEATLOOM_PAM_SERVICE`. It starts the user compositor, writes that child's
+  decimal PID and a newline to file descriptor 3 (`SEATLOOM_CREDENTIAL_FD`),
+  then reads the one-time producer credential from the same descriptor. The
+  daemon verifies a live child process in the login session with the login UID
+  and binds the credential to that process instance. The supervisor passes the
+  credential to the compositor, which obtains readiness through the normal
+  producer handshake; the daemon waits for that producer's first frame.
+
+Foreground run (use a free VT; `--backend drm` never falls back). Set the
+session supervisor path for your deployment; a LUWE deployment uses the
+`luwe-session` path installed by LUWE:
+
+```sh
+export SEATLOOM_SESSION_COMMAND=/path/to/deployment/session-agent
+sudo seatloomd \
+    --display-manager \
+    --backend drm --session libseat --input libinput --seat seat0 \
+    --pam-service seatloom \
+    --session-command "$SEATLOOM_SESSION_COMMAND" \
+    --producer-socket /run/seatloom/producer.sock \
+    --control-socket /run/seatloom/control.sock \
+    --ready-file /run/seatloom/ready
+```
+
+The ready file reports `input=…` and `greeter=ready` (or `greeter=unavailable`
+when input, PAM, the configured session supervisor or a fitting operating
+screen is missing). Without a trusted surface the Greeter does not accept
+credentials. A missing input backend, PAM service or session configuration
+leaves the Seat in `checking`; a missing operating screen shows
+`DISPLAY TOO SMALL` on the safe surface. Starting with `--display-manager`
+but without `--session-command` stops at startup with exit code 2 and a
+diagnostic naming the missing configuration; it never substitutes a path.
+
+### Multi-Seat operation
+
+Logical Seats are owned and configured by Seatloom (C-45/C-85), not enumerated
+from logind and not identified by Linux seat names. Pass the complete
+deployment list with repeatable `--seat NAME` or
+`SEATLOOM_SEATS=NAME,NAME`; there is no implicit `seat0` and no logind seat
+directory scan. `--seat-name NAME` is only an optional allowlist filter over
+the configured logical Seats and refuses names that do not intersect it.
+Each logical Seat gets its own Engine, Greeter View/challenge, backend and
+worker threads; IDs are opaque and assigned in configuration order.
+
+A logical Seat with physical output must map its DRM card with
+`--seat-device NAME=PATH` or `SEATLOOM_SEAT_DEVICES=NAME=PATH,...`; physical
+multi-Seat deployments require a complete mapping and a missing mapping is
+refused before any device is opened. `--session none` opens the assigned nodes
+through the deployment's `seatloom` account/device permissions. `--session
+auto|libseat` opens at most one host-wide libseat device-access chain for the
+console; it does not create or identify logical Seats. When the host session
+cannot open an assigned card the daemon uses the deployment device permissions
+for that card. Two logical Seats mapped to the same underlying DRM card are
+both isolated under C-89 instead of being presented as independent. Logical
+Seat removal and retirement-query semantics remain deferred to TSI-5334.
+
+With one Seat the producer socket is `--producer-socket`; with several, each
+Seat uses `<producer-socket>.seat-<id>`. The single public control socket
+requires every seat-scoped request to carry `seat_id` and `seat_generation`
+(the local tools expose `--seat` and `--seat-generation`); unknown, removed
+or stale-generation targets return `unavailable` with no state change. An
+empty envelope on `seat_status` (no `seat_id`) returns a per-Seat `seats`
+record list. Only a logical Seat whose physical DRM backend was granted by the
+host device session (with live platform enable evidence) may receive
+`SeatVtYield` / `SeatVtResume`; the proof is rechecked at the control commit
+point and invalidated immediately by loss of the platform grant or isolation.
+Additional logical Seats without that evidence are refused rather than given a
+fake kernel VT. Seat removal and retirement-query semantics are deferred to the
+architecture decision tracked by TSI-5334.
+Credentials move only from the trusted
+form into the bound PAM challenge; they are zeroized on failure, cancellation
+and timeout and never enter the environment, command line, diagnostics or
+trace.
+
+The visible outcomes are:
+
+- wrong credential → `LOGIN FAILED`, the credential field is cleared and the account is kept;
+- cancel or expiry → `CANCELLED`/`LOGIN UNAVAILABLE`, a fresh challenge;
+- accepted identity → `PREPARING DESKTOP`; failure or a 15 s preparation
+  timeout returns to the Greeter;
+- first producer frame → the Greeter is removed and the desktop may take input;
+- session exit → logout returns to the Greeter.
+
+Install the packaged unit and PAM file for systemd (adjust the prefix if the
+package was installed somewhere other than `/usr/local`):
+
+```sh
+sudo install -Dm644 /usr/local/share/seatloom/seatloomd.env.example \
+    /etc/seatloom/seatloomd.env
+# edit /etc/seatloom/seatloomd.env and set SEATLOOM_SESSION_COMMAND
+sudo install -Dm644 /usr/local/share/seatloom/seatloomd.service \
+    /etc/systemd/system/seatloomd.service
+sudo install -Dm644 /usr/local/share/seatloom/pam.d/seatloom /etc/pam.d/seatloom
+sudo systemctl daemon-reload
+sudo systemctl enable --now seatloomd
+```
+
+The packaged unit sources `/etc/seatloom/seatloomd.env` and passes its
+configured session supervisor to `seatloomd`; the unit does not embed a
+specific session product path.
+
+The unit runs as the dedicated `seatloom` account with the device-session,
+VT and session-entry capabilities; it starts on `graphical.target` and
+conflicts with the VT getty. The control socket is root-owned through
+`--authority-uid 0`, so privileged recovery and test actions can use:
+
+```sh
+sudo seatloom-support --control-socket /run/seatloom/control.sock --seat 1 --seat-generation 1 --status
+sudo seatloom-support --control-socket /run/seatloom/control.sock --seat 1 --seat-generation 1 --lock
+sudo seatloom-support --control-socket /run/seatloom/control.sock --seat 1 --seat-generation 1 --logout
+```
+
+`--lock` and `--logout` are display-manager commands: the manager seals input,
+presents the lock/greeter safe surface and proves coverage before it asks the
+lifecycle to complete the transition. Without a running display manager they
+are queued and have no effect; the lower-level `SeatLock`/`SeatLogout` control
+requests are refused while a display manager owns the Seat, because it is the
+only effect writer, and remain available to a session authority that supplies
+its own proofs only when no display manager runs.
+Lock and unlock use a separate Seat-bound challenge from login; unlocking never
+reuses the login attempt.
+PAM start and session spawn are the real start boundary: a stop that wins the
+start gate makes no call, and a call that already started may only finish and
+be reclaimed. A VT disable is acknowledged only after the Seat is sealed and
+the backend proves stopped scanout; an unprovable stop isolates the Seat
+instead of reporting it paused, and reports the stop evidence with the
+acknowledgement.
+VT resume re-probes the device generation in the same commit that presents the
+safe surface and publishes the Greeter or recovery, so one resume event is
+enough even when the old target is no longer valid.
+
 ## Capability gating
 
 Closed tiers are refused, never silently enabled. Three surfaces exist:
