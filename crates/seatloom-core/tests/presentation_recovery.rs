@@ -292,7 +292,7 @@ fn full_system_composition_presents_then_releases_after_all_readers() {
             output.plane_composition = false;
             output.full_system_composition = true;
         },
-        Box::new(DeferredGpuBackend),
+        Box::new(DeferredCopyBackend),
     );
     let (buffer_id, buffer_generation) = h.register_buffer();
     h.engine
@@ -305,14 +305,14 @@ fn full_system_composition_presents_then_releases_after_all_readers() {
     assert!(h.engine.system().trusted_coverage_proven(1, 1));
 
     let tickets = h.engine.tickets_for_frame(h.conn, 1);
-    let gpu = tickets
+    let copy = tickets
         .iter()
-        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Gpu)
+        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Copy)
         .map(|(id, _)| *id)
-        .expect("gpu reader ticket");
-    // The scanout reader settled on flip; the GPU reader is still open, so
+        .expect("copy reader ticket");
+    // The scanout reader settled on flip; the copy reader is still open, so
     // storage is not reusable yet.
-    let settled = h.engine.complete_ticket(gpu);
+    let settled = h.engine.complete_ticket(copy);
     assert_eq!(settled.len(), 1);
     assert!(matches!(settled[0].message, Message::BufferReusable(_)));
     assert!(h
@@ -507,7 +507,7 @@ fn trace_chain_links_frame_stages_and_reports_missing_reusable_stage() {
         |output| {
             output.full_system_composition = true;
         },
-        Box::new(DeferredGpuBackend),
+        Box::new(DeferredCopyBackend),
     );
     let (buffer_id, buffer_generation) = h.register_buffer();
     h.engine
@@ -542,17 +542,17 @@ fn trace_chain_links_frame_stages_and_reports_missing_reusable_stage() {
             seatloom_core::TraceStage::ReadersSettled,
             seatloom_core::TraceStage::Reusable
         ],
-        "one open GPU reader must leave both stages as missing evidence"
+        "one open copy reader must leave both stages as missing evidence"
     );
 
-    let gpu = h
+    let copy = h
         .engine
         .tickets_for_frame(h.conn, 1)
         .into_iter()
-        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Gpu)
+        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Copy)
         .map(|(id, _)| id)
-        .expect("gpu ticket");
-    let settled = h.engine.complete_ticket(gpu);
+        .expect("copy ticket");
+    let settled = h.engine.complete_ticket(copy);
     assert!(matches!(settled[0].message, Message::BufferReusable(_)));
     assert!(h
         .engine
@@ -600,17 +600,17 @@ fn close_busy_and_release_wait_for_all_reader_tickets() {
         buffer_generation,
     }));
     assert!(matches!(release.out[0].message, Message::BufferRetired(_)));
-    let gpu = tickets
+    let copy = tickets
         .iter()
-        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Gpu)
+        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Copy)
         .map(|(id, _)| *id)
-        .expect("gpu ticket");
+        .expect("copy ticket");
     let scanout = tickets
         .iter()
         .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Scanout)
         .map(|(id, _)| *id)
         .expect("scanout ticket");
-    let first = h.engine.complete_ticket(gpu);
+    let first = h.engine.complete_ticket(copy);
     assert!(first.is_empty(), "still waiting for scanout reader");
     let last = h.engine.complete_ticket(scanout);
     assert!(last
@@ -632,25 +632,27 @@ struct FullCompositionBackend;
 impl PresentationBackend for FullCompositionBackend {
     fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
             output_frame_id: frame.snapshot_id,
             monotonic_time_ns: frame.snapshot_id,
             scanout_complete: false,
-            gpu_complete: true,
+            copy_complete: true,
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
         })
     }
 }
 
-struct DeferredGpuBackend;
+struct DeferredCopyBackend;
 
-impl PresentationBackend for DeferredGpuBackend {
+impl PresentationBackend for DeferredCopyBackend {
     fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
             output_frame_id: frame.snapshot_id,
             monotonic_time_ns: frame.snapshot_id,
             scanout_complete: true,
-            gpu_complete: false,
+            copy_complete: false,
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
         })
@@ -666,10 +668,11 @@ struct StopEvidenceBackend {
 impl PresentationBackend for StopEvidenceBackend {
     fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
             output_frame_id: frame.snapshot_id,
             monotonic_time_ns: frame.snapshot_id,
             scanout_complete: false,
-            gpu_complete: false,
+            copy_complete: false,
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
         })
@@ -687,10 +690,11 @@ impl PresentationBackend for StopEvidenceBackend {
 impl PresentationBackend for DeferredScanoutBackend {
     fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
         BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
             output_frame_id: frame.snapshot_id,
             monotonic_time_ns: frame.snapshot_id,
             scanout_complete: false,
-            gpu_complete: false,
+            copy_complete: false,
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
         })
@@ -698,7 +702,7 @@ impl PresentationBackend for DeferredScanoutBackend {
 }
 
 #[test]
-fn full_composition_flip_settles_gpu_then_next_flip_settles_scanout() {
+fn full_composition_flip_settles_copy_then_next_flip_settles_scanout() {
     let mut h = Harness::new(
         |output| {
             output.direct_scanout = false;
@@ -1109,4 +1113,355 @@ fn frame_color_and_transform_come_from_frame_metadata() {
             "frame {frame_id} must be rejected from its own metadata"
         );
     }
+}
+
+struct DirectRejectingFallbackBackend {
+    calls: Arc<std::sync::Mutex<Vec<seatloom_core::PresentationPath>>>,
+}
+
+impl PresentationBackend for DirectRejectingFallbackBackend {
+    fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        self.calls.lock().expect("calls").push(frame.path);
+        match frame.path {
+            seatloom_core::PresentationPath::DirectScanout
+            | seatloom_core::PresentationPath::PlaneComposition => {
+                BackendDecision::Rejected(Reason::Unsupported)
+            }
+            seatloom_core::PresentationPath::FullSystemComposition => {
+                BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                    path: seatloom_core::PresentationPath::FullSystemComposition,
+                    output_frame_id: frame.snapshot_id,
+                    monotonic_time_ns: frame.snapshot_id,
+                    scanout_complete: false,
+                    copy_complete: true,
+                    layer_ids: frame.trusted_layer_ids.clone(),
+                    submission_sequence: frame.snapshot_id,
+                })
+            }
+        }
+    }
+}
+
+struct DirectPresentsBackend {
+    calls: Arc<std::sync::Mutex<Vec<seatloom_core::PresentationPath>>>,
+}
+
+impl PresentationBackend for DirectPresentsBackend {
+    fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        self.calls.lock().expect("calls").push(frame.path);
+        BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
+            output_frame_id: frame.snapshot_id,
+            monotonic_time_ns: frame.snapshot_id,
+            scanout_complete: false,
+            copy_complete: false,
+            layer_ids: frame.trusted_layer_ids.clone(),
+            submission_sequence: frame.snapshot_id,
+        })
+    }
+}
+
+struct UncertainBackend {
+    calls: Arc<std::sync::Mutex<usize>>,
+}
+
+impl PresentationBackend for UncertainBackend {
+    fn submit(&mut self, _frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        *self.calls.lock().expect("calls") += 1;
+        BackendDecision::Uncertain(Reason::Unavailable)
+    }
+}
+
+#[test]
+fn direct_rejection_redraws_same_snapshot_through_full_composition() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = true;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(DirectRejectingFallbackBackend {
+            calls: calls.clone(),
+        }),
+    );
+    let (first_buffer, first_generation) = h.register_buffer();
+    let first = h.submit(1, first_buffer, first_generation, 1, 1);
+    assert_eq!(kinds(&first), vec!["accepted", "presented"]);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        vec![
+            seatloom_core::PresentationPath::DirectScanout,
+            seatloom_core::PresentationPath::FullSystemComposition,
+        ]
+    );
+    let snapshot = first
+        .out
+        .iter()
+        .find_map(|wire| match &wire.message {
+            Message::Accepted(accepted) if accepted.frame_id == 1 => Some(accepted.snapshot_id),
+            _ => None,
+        })
+        .expect("accepted snapshot");
+    let tickets = h.engine.tickets_for_frame(h.conn, 1);
+    let ticket_kinds: Vec<_> = tickets.iter().map(|(_, kind)| *kind).collect();
+    assert_eq!(ticket_kinds.len(), 2);
+    assert!(ticket_kinds.contains(&seatloom_core::ConsumerKind::Copy));
+    assert!(ticket_kinds.contains(&seatloom_core::ConsumerKind::Scanout));
+
+    let trace = h.engine.trace().events();
+    assert!(trace.iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::FrameExecuting
+            && event.frame_id == Some(1)
+            && event.snapshot_id == Some(snapshot)
+            && event.transition.as_deref() == Some("full_system_composition")
+    }));
+    assert!(!trace.iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::FrameExecuting
+            && event.frame_id == Some(1)
+            && event.transition.as_deref() == Some("direct_scanout")
+    }));
+    assert!(trace.iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::FramePresented
+            && event.frame_id == Some(1)
+            && event.snapshot_id == Some(snapshot)
+    }));
+    let released: Vec<_> = trace
+        .iter()
+        .filter(|event| {
+            event.event_name == seatloom_core::TraceName::TicketReleased
+                && event.frame_id == Some(1)
+        })
+        .filter_map(|event| event.consumer_kind)
+        .collect();
+    assert_eq!(released, vec![seatloom_core::ConsumerKind::Copy]);
+    let copy_release = trace
+        .iter()
+        .find(|event| {
+            event.event_name == seatloom_core::TraceName::TicketReleased
+                && event.frame_id == Some(1)
+                && event.consumer_kind == Some(seatloom_core::ConsumerKind::Copy)
+        })
+        .expect("copy completion event");
+    assert_eq!(
+        copy_release.evidence_kind,
+        Some(seatloom_core::EvidenceKind::CopyComplete)
+    );
+    assert!(!trace.iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::TicketReleased
+            && event.frame_id == Some(1)
+            && event.evidence_kind == Some(seatloom_core::EvidenceKind::GpuFence)
+    }));
+    let measured = seatloom_core::frames_from_events(h.engine.trace().events());
+    let frame = measured
+        .iter()
+        .find(|frame| frame.frame_id == 1)
+        .expect("measured frame");
+    assert_eq!(
+        frame.path,
+        Some(seatloom_core::PresentationPath::FullSystemComposition)
+    );
+
+    let (second_buffer, second_generation) = h.register_buffer();
+    let second = h.submit(2, second_buffer, second_generation, 1, 1);
+    assert_eq!(kinds(&second), vec!["accepted", "presented", "reusable"]);
+    assert!(second.out.iter().any(
+        |wire| matches!(&wire.message, Message::BufferReusable(reusable) if reusable.frame_id == 1)
+    ));
+}
+
+#[test]
+fn plane_rejection_redraws_same_snapshot_with_copy_and_scanout_tickets() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = false;
+            output.plane_composition = true;
+            output.full_system_composition = true;
+        },
+        Box::new(DirectRejectingFallbackBackend {
+            calls: calls.clone(),
+        }),
+    );
+    h.engine
+        .show_trusted_layer(1, TrustedLayerKind::SafetyBase, 1, true, true)
+        .expect("safety base");
+    let (first_buffer, first_generation) = h.register_buffer();
+    let first = h.submit(1, first_buffer, first_generation, 1, 1);
+    assert_eq!(kinds(&first), vec!["accepted", "presented"]);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        vec![
+            seatloom_core::PresentationPath::PlaneComposition,
+            seatloom_core::PresentationPath::FullSystemComposition,
+        ]
+    );
+    let tickets = h.engine.tickets_for_frame(h.conn, 1);
+    let ticket_kinds: Vec<_> = tickets.iter().map(|(_, kind)| *kind).collect();
+    assert_eq!(ticket_kinds.len(), 2);
+    assert!(ticket_kinds.contains(&seatloom_core::ConsumerKind::Copy));
+    assert!(ticket_kinds.contains(&seatloom_core::ConsumerKind::Scanout));
+    assert!(h.engine.trace().events().iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::FrameExecuting
+            && event.frame_id == Some(1)
+            && event.transition.as_deref() == Some("full_system_composition")
+    }));
+    let trace = h.engine.trace().events();
+    let released: Vec<_> = trace
+        .iter()
+        .filter(|event| {
+            event.event_name == seatloom_core::TraceName::TicketReleased
+                && event.frame_id == Some(1)
+        })
+        .map(|event| (event.consumer_kind, event.evidence_kind))
+        .collect();
+    assert_eq!(
+        released,
+        vec![(
+            Some(seatloom_core::ConsumerKind::Copy),
+            Some(seatloom_core::EvidenceKind::CopyComplete)
+        )]
+    );
+    let (second_buffer, second_generation) = h.register_buffer();
+    let second = h.submit(2, second_buffer, second_generation, 1, 1);
+    assert_eq!(kinds(&second), vec!["accepted", "presented", "reusable"]);
+    assert!(second.out.iter().any(
+        |wire| matches!(&wire.message, Message::BufferReusable(reusable) if reusable.frame_id == 1)
+    ));
+}
+
+#[test]
+fn qualified_direct_scanout_keeps_direct_path_and_single_scanout_ticket() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = true;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(DirectPresentsBackend {
+            calls: calls.clone(),
+        }),
+    );
+    let (first_buffer, first_generation) = h.register_buffer();
+    let first = h.submit(1, first_buffer, first_generation, 1, 1);
+    assert_eq!(kinds(&first), vec!["accepted", "presented"]);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        vec![seatloom_core::PresentationPath::DirectScanout]
+    );
+    let tickets = h.engine.tickets_for_frame(h.conn, 1);
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].1, seatloom_core::ConsumerKind::Scanout);
+    assert!(h.engine.trace().events().iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::FrameExecuting
+            && event.frame_id == Some(1)
+            && event.transition.as_deref() == Some("direct_scanout")
+    }));
+    let measured = seatloom_core::frames_from_events(h.engine.trace().events());
+    let frame = measured
+        .iter()
+        .find(|frame| frame.frame_id == 1)
+        .expect("measured frame");
+    assert_eq!(
+        frame.path,
+        Some(seatloom_core::PresentationPath::DirectScanout)
+    );
+    let (second_buffer, second_generation) = h.register_buffer();
+    let second = h.submit(2, second_buffer, second_generation, 1, 1);
+    assert_eq!(kinds(&second), vec!["accepted", "presented", "reusable"]);
+}
+
+#[test]
+fn direct_rejection_without_verified_composition_does_not_fallback() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = true;
+            output.plane_composition = false;
+            output.full_system_composition = false;
+        },
+        Box::new(DirectRejectingFallbackBackend {
+            calls: calls.clone(),
+        }),
+    );
+    let (buffer_id, buffer_generation) = h.register_buffer();
+    let outcome = h.submit(1, buffer_id, buffer_generation, 1, 1);
+    assert_eq!(kinds(&outcome), vec!["accepted", "discarded", "reusable"]);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        vec![seatloom_core::PresentationPath::DirectScanout]
+    );
+}
+
+#[test]
+fn uncertain_commit_quarantines_output_and_blocks_same_generation_until_reprobe() {
+    let calls = Arc::new(std::sync::Mutex::new(0usize));
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = true;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(UncertainBackend {
+            calls: calls.clone(),
+        }),
+    );
+    let (first_buffer, first_generation) = h.register_buffer();
+    let outcome = h.submit(1, first_buffer, first_generation, 1, 1);
+    assert_eq!(kinds(&outcome), vec!["accepted", "discarded"]);
+    assert_eq!(*calls.lock().expect("calls"), 1, "no fallback retry");
+    let tickets = h.engine.tickets_for_frame(h.conn, 1);
+    assert_eq!(tickets.len(), 1, "no fallback source ticket was opened");
+    let first_ticket = tickets[0].0;
+    assert!(h.engine.complete_ticket(first_ticket).is_empty());
+
+    // A valid second buffer on the same output generation must not reach the
+    // backend, replace active framebuffers or release the quarantined ticket.
+    let (second_buffer, second_generation) = h.register_buffer();
+    let blocked = h.submit(2, second_buffer, second_generation, 1, 1);
+    assert_eq!(error_reason(&blocked), Some(Reason::Unavailable));
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        1,
+        "second frame must not submit"
+    );
+    assert!(h.engine.ticket_for_frame(h.conn, 2).is_none());
+    assert!(h.engine.complete_ticket(first_ticket).is_empty());
+    assert!(h.engine.is_output_quarantined(1));
+    assert!(h.engine.system().is_normal_input_sealed());
+    assert_eq!(
+        h.engine.system().quarantine_reason(1, 1),
+        Some(seatloom_core::QuarantineReason::UnknownCommitOutcome)
+    );
+    assert_eq!(h.engine.support_report().seat.quarantined_outputs, vec![1]);
+    assert!(h
+        .engine
+        .trace()
+        .events()
+        .iter()
+        .all(|event| event.event_name != seatloom_core::TraceName::BufferReusable));
+
+    let trace = h.engine.trace().events();
+    assert!(trace.iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::FrameDiscarded
+            && event.frame_id == Some(1)
+            && event.result == Some(seatloom_core::TraceResult::Quarantined)
+    }));
+    assert!(trace.iter().any(|event| {
+        event.event_name == seatloom_core::TraceName::OutputQuarantined
+            && event.output_id == Some(1)
+            && event.output_generation == Some(1)
+    }));
+    assert!(!trace
+        .iter()
+        .any(|event| event.event_name == seatloom_core::TraceName::FramePresented));
+
+    // Only a new output generation re-admits submissions.
+    assert!(h.engine.reprobe_output(1, 2));
+    assert!(!h.engine.is_output_quarantined(1));
+    let admitted = h.submit(3, second_buffer, second_generation, 2, 2);
+    assert_eq!(error_reason(&admitted), None);
+    assert_eq!(*calls.lock().expect("calls"), 2, "new generation admitted");
+    assert!(kinds(&admitted).contains(&"accepted"));
 }

@@ -117,16 +117,25 @@ without development headers still build:
   composition and full-system composition. `auto` tries DRM and only falls
   back to the explicit headless stand-in with a warning when no real device
   stack is available; `drm` fails instead of silently substituting headless.
-- `--composition-mode direct|plane|full` advertises the presentation paths
-  for every configured output. `plane` allows trusted overlays and falls back
-  to full-system composition when a layer cannot be represented by a plane;
-  `full` composes the producer frame and trusted surfaces into one CPU buffer
-  before scanout.
+- `--composition-mode direct|plane|full` requests the presentation paths for
+  every configured output. `direct` prefers direct scanout when the frame and
+  output satisfy its conditions, and redraws known-uncommitted failures
+  through full-system composition when the output probe verifies that path;
+  `plane` allows trusted overlays and falls back to full-system composition
+  when a layer cannot be represented by a plane; `full` composes the producer
+  frame and trusted surfaces into one CPU buffer before scanout. The DRM
+  probe clears composition capabilities the output cannot present (for
+  example a primary plane that cannot scan out the XRGB8888 target), while
+  qualified direct scanout stays available; session reopen re-probes the
+  device and applies the refreshed capabilities to the new output generation
+  without bypassing the configured mode's path restrictions.
 - The backend retains matching flip/vblank evidence (`FlipCompletion`,
   `VblankStamp`), post-commit kernel plane state (`PlaneState`), and a
   stop-scanout operation that proves the CRTC and every plane are inactive
   (`ScanoutStopEvidence`). A commit whose flip event does not arrive is
-  reported as `Uncertain` and isolated, never presented or reused.
+  reported as `Uncertain`; its output generation is quarantined so later
+  frames cannot reach the backend or replace retained resources until an
+  explicit re-probe, never presented or reused.
 - `--session auto|libseat|none` loads `libseat` at runtime. The session thread
   handles logind/seatd VT enable/disable handoff, acknowledges disable only
   after the daemon stops scanout, and opens DRM/input devices through
@@ -255,9 +264,10 @@ Use the same `WIDTHxHEIGHT` for the daemon output and the producer; the helper
 script passes one geometry to both. The card path, `full|plane` and
 `1920x1080` below are examples.
 
-The demo producer's anonymous temporary file is not a DMA-BUF, so `direct`
-scanout rejects it; use system composition (`--composition-mode full`, or
-`plane`) and submit two frames.
+The demo producer's anonymous temporary file is not a DMA-BUF, so direct
+scanout cannot import it; the default `direct` mode falls back to
+full-system composition for the same snapshot. Explicit `--composition-mode
+full` or `plane` also works; submit two frames.
 
 In the `--session none` default the daemon opens the DRM node itself. Startup
 and first-frame failures are different paths:
@@ -304,14 +314,15 @@ sudo bash scripts/kms-demo.sh /dev/dri/card0 full 1920x1080
 KMS_DEMO_SESSION=libseat bash scripts/kms-demo.sh /dev/dri/card0 full 1920x1080
 ```
 
-`--composition-mode plane` also works (it falls back to system composition).
-The script stops the daemon during teardown, so a two-frame run makes no claim
-about the final scanout state. `--frames 1` exits at the event timeout with
-`UnconfirmedReuse` because no completed `BufferReusable` receipt arrived; the
-read ticket may settle on a later flip while the session continues. Stopping
-scanout is a separate reader-control action and does not itself deliver a
-reusable receipt. Producers that submit a real DMA-BUF can use `direct`
-scanout instead.
+`--composition-mode plane` also works (it falls back to system composition),
+and the default `direct` mode presents the demo producer through the
+full-system composition fallback. The script stops the daemon during teardown,
+so a two-frame run makes no claim about the final scanout state. `--frames 1`
+exits at the event timeout with `UnconfirmedReuse` because no completed
+`BufferReusable` receipt arrived; the read ticket may settle on a later flip
+while the session continues. Stopping scanout is a separate reader-control
+action and does not itself deliver a reusable receipt. Producers that submit
+a real DMA-BUF use direct scanout when the output and frame conditions allow.
 
 ## Client compositor example
 

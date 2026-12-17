@@ -53,13 +53,15 @@ pub enum FlipEvidence {
     /// plane/layer set the flip actually committed and `submission_sequence`
     /// is the commit sequence the backend associated with it.
     FlipConfirmed {
+        /// The path the backend actually executed for this frame.
+        path: PresentationPath,
         output_frame_id: u64,
         monotonic_time_ns: u64,
         /// The backend reports that this frame's scanout reader also ended
         /// (the in-process stand-in has no asynchronous scanout).
         scanout_complete: bool,
         /// The backend completed the composition/GPU reader before the flip.
-        gpu_complete: bool,
+        copy_complete: bool,
         layer_ids: Vec<u64>,
         submission_sequence: u64,
     },
@@ -115,6 +117,10 @@ pub enum BackendError {
     Io(String),
     #[error("backend protocol failed: {0}")]
     Protocol(String),
+    /// The commit was accepted by the kernel, but evidence after the commit
+    /// could not be obtained. The outcome is unknown, never a rejection.
+    #[error("commit outcome unknown: {0}")]
+    CommitUnknown(String),
 }
 
 impl From<String> for BackendError {
@@ -181,6 +187,14 @@ pub struct ScanoutStopEvidence {
     pub observed_at_ns: u64,
 }
 
+/// Per-output path capabilities verified by the device probe. `None` from a
+/// backend means it has no probe data and the configured requests stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbedPaths {
+    pub plane_composition: bool,
+    pub full_system_composition: bool,
+}
+
 /// Output backend boundary. The DRM/KMS backend performs real atomic commits
 /// and returns evidence only from matching flip/vblank and kernel plane state;
 /// the in-process backends here remain deterministic stand-ins for protocol
@@ -192,6 +206,13 @@ pub trait PresentationBackend: Send {
     /// reports which backend answered, never a device path or identifier.
     fn label(&self) -> &'static str {
         "unspecified"
+    }
+
+    /// Path capabilities from the latest probe or reopen. The engine applies
+    /// these on top of the configured requests for each output generation.
+    fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
+        let _ = output_id;
+        None
     }
 
     /// Called when the device session is disabled/enabled (VT switch,
@@ -248,10 +269,11 @@ impl PresentationBackend for HeadlessBackend {
         let output_frame_id = self.next_output_frame_id;
         self.next_output_frame_id += 1;
         BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
             output_frame_id,
             monotonic_time_ns: self.clock.mono_ns(),
             scanout_complete: true,
-            gpu_complete: true,
+            copy_complete: true,
             layer_ids: frame.trusted_layer_ids.clone(),
             submission_sequence: frame.snapshot_id,
         })

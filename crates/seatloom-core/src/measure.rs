@@ -122,6 +122,11 @@ pub fn frames_from_events(events: &[TraceEvent]) -> Vec<FrameMeasure> {
             });
         match event.event_name {
             TraceName::FrameAccepted => entry.accepted_ns = Some(event.timestamp_ns),
+            TraceName::FrameExecuting => {
+                if entry.path.is_none() {
+                    entry.path = path_from_transition(event);
+                }
+            }
             TraceName::FramePresented => {
                 entry.presented_ns = Some(event.timestamp_ns);
                 entry.hardware_flip = event.evidence_kind == Some(EvidenceKind::HardwareFlip);

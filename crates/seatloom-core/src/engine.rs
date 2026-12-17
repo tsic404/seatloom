@@ -215,6 +215,13 @@ struct QuarantinedBuffer {
     ticket_ids: Vec<TicketId>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RequestedPaths {
+    direct_scanout: bool,
+    plane_composition: bool,
+    full_system_composition: bool,
+}
+
 /// The Seatloom control plane.
 pub struct Engine {
     cfg: EngineConfig,
@@ -223,6 +230,7 @@ pub struct Engine {
     signer: CredentialSigner,
     backend: Box<dyn PresentationBackend>,
     seat: SeatState,
+    requested_paths: HashMap<u64, RequestedPaths>,
     logins: HashMap<u64, LoginState>,
     domains: HashMap<DomainId, DomainState>,
     producers: HashMap<u64, ProducerState>,
@@ -252,6 +260,24 @@ fn reader_evidence_kind(kind: ConsumerKind) -> EvidenceKind {
         ConsumerKind::Scanout => EvidenceKind::ScanoutComplete,
         ConsumerKind::Capture => EvidenceKind::CaptureComplete,
     }
+}
+
+fn register_path_readers(
+    ledger: &mut TicketLedger,
+    snapshot_id: u64,
+    existing: &[ConsumerKind],
+    readers: &[ConsumerKind],
+    now_ns: u64,
+) -> Result<Vec<TicketId>, crate::ledger::LedgerError> {
+    let mut added = Vec::new();
+    for kind in readers {
+        if existing.contains(kind) {
+            continue;
+        }
+        let ticket = ledger.add_reader(snapshot_id, *kind, now_ns)?;
+        added.push(ticket.ticket_id);
+    }
+    Ok(added)
 }
 
 impl Engine {
@@ -286,8 +312,24 @@ impl Engine {
                 output_generation: 1,
             })
             .collect();
+        let requested_paths = cfg
+            .seat
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(index, config)| {
+                (
+                    index as u64 + 1,
+                    RequestedPaths {
+                        direct_scanout: config.direct_scanout,
+                        plane_composition: config.plane_composition,
+                        full_system_composition: config.full_system_composition,
+                    },
+                )
+            })
+            .collect();
         let system = crate::system::SystemSeat::with_clock(seat_id, system_outputs, clock.clone());
-        Ok(Engine {
+        let mut engine = Engine {
             cfg,
             clock,
             verifier,
@@ -299,6 +341,7 @@ impl Engine {
                 output_revision: 1,
                 layout_generation: 1,
             },
+            requested_paths,
             logins: HashMap::new(),
             domains: HashMap::new(),
             producers: HashMap::new(),
@@ -316,7 +359,42 @@ impl Engine {
             next_snapshot_id: 1,
             capability_refusals: std::collections::BTreeMap::new(),
             next_barrier_id: 1,
-        })
+        };
+        engine.refresh_probed_paths();
+        Ok(engine)
+    }
+
+    fn refresh_probed_path(&mut self, output_id: u64) {
+        let Some(requested) = self.requested_paths.get(&output_id).copied() else {
+            return;
+        };
+        let Some(probed) = self.backend.probed_paths(output_id) else {
+            return;
+        };
+        if let Some(output) = self
+            .seat
+            .outputs
+            .iter_mut()
+            .find(|output| output.output_id == output_id)
+        {
+            output.config.direct_scanout = requested.direct_scanout;
+            output.config.plane_composition =
+                requested.plane_composition && probed.plane_composition;
+            output.config.full_system_composition =
+                requested.full_system_composition && probed.full_system_composition;
+        }
+    }
+
+    fn refresh_probed_paths(&mut self) {
+        let output_ids: Vec<u64> = self
+            .seat
+            .outputs
+            .iter()
+            .map(|output| output.output_id)
+            .collect();
+        for output_id in output_ids {
+            self.refresh_probed_path(output_id);
+        }
     }
 
     pub fn seat_id(&self) -> u64 {
@@ -800,6 +878,7 @@ impl Engine {
             self.seat.outputs[index].capability_generation += 1;
             let output_id = self.seat.outputs[index].output_id;
             let generation = self.seat.outputs[index].generation;
+            self.refresh_probed_path(output_id);
             self.system.reprobe_output(output_id, generation);
         }
         self.seat.output_revision += 1;
@@ -902,6 +981,7 @@ impl Engine {
         output.generation = new_generation;
         output.capability_generation += 1;
         self.seat.output_revision += 1;
+        self.refresh_probed_path(output_id);
         self.system.reprobe_output(output_id, new_generation)
     }
 
@@ -2330,7 +2410,7 @@ impl Engine {
                 })
                 .collect();
             // Ticketing starts before the backend can observe the storage.
-            let (mut events, ticket_ids) = self.accept_frame(
+            let (mut events, mut ticket_ids) = self.accept_frame(
                 connection,
                 request_id,
                 FrameAccept {
@@ -2342,7 +2422,8 @@ impl Engine {
                     trusted_layer_ids: trusted_layer_ids.clone(),
                 },
             );
-            let backend_frame = BackendFrame {
+            let mut actual_path = path;
+            let mut backend_frame = BackendFrame {
                 frame_id,
                 snapshot_id,
                 output_id,
@@ -2354,28 +2435,47 @@ impl Engine {
                 width: descriptor_width,
                 height: descriptor_height,
                 content_revision,
-                path,
+                path: actual_path,
                 descriptor: buffer_descriptor,
                 trusted_layer_ids,
                 trusted_layers,
             };
-            let decision = {
-                let Some(storage_buffer) = self
-                    .connections
-                    .get(&connection)
-                    .and_then(|conn| conn.buffers.get(&buffer_id))
-                else {
+            let mut decision = match self.submit_to_backend(connection, buffer_id, &backend_frame) {
+                Some(decision) => decision,
+                None => {
                     return self.request_error(
                         connection,
                         request_id,
                         Reason::Unavailable,
                         "buffer storage unavailable",
-                    );
-                };
-                let storage: Vec<BorrowedFd<'_>> =
-                    storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
-                self.backend.submit(&backend_frame, &storage)
+                    )
+                }
             };
+            if actual_path != PresentationPath::FullSystemComposition
+                && matches!(decision, BackendDecision::Rejected(_))
+                && self.output_full_composition_verified(output_id)
+            {
+                if let Ok(added) = self.add_frame_readers(
+                    connection,
+                    frame_id,
+                    PresentationPath::FullSystemComposition.readers(),
+                ) {
+                    ticket_ids.extend(added);
+                    actual_path = PresentationPath::FullSystemComposition;
+                    backend_frame.path = actual_path;
+                    decision = match self.submit_to_backend(connection, buffer_id, &backend_frame) {
+                        Some(decision) => decision,
+                        None => {
+                            return self.request_error(
+                                connection,
+                                request_id,
+                                Reason::Unavailable,
+                                "buffer storage unavailable",
+                            )
+                        }
+                    };
+                }
+            }
             match decision {
                 BackendDecision::Rejected(backend_reason) => {
                     events.extend(self.discard_frame(
@@ -2386,17 +2486,18 @@ impl Engine {
                     ));
                 }
                 BackendDecision::Queued => {
-                    self.begin_execution(connection, frame_id, path);
+                    self.begin_execution(connection, frame_id, actual_path);
                 }
                 BackendDecision::Presented(crate::backend::FlipEvidence::FlipConfirmed {
+                    path: evidence_path,
                     output_frame_id,
                     monotonic_time_ns,
                     scanout_complete,
-                    gpu_complete,
+                    copy_complete,
                     layer_ids,
                     submission_sequence,
                 }) => {
-                    self.begin_execution(connection, frame_id, path);
+                    self.begin_execution(connection, frame_id, evidence_path);
                     events.extend(self.record_flip(
                         connection,
                         frame_id,
@@ -2411,18 +2512,36 @@ impl Engine {
                         };
                         let settle = match ticket.consumer_kind {
                             ConsumerKind::Scanout => scanout_complete,
-                            _ => gpu_complete,
+                            ConsumerKind::Copy => copy_complete,
+                            _ => false,
                         };
                         if settle {
                             events.extend(self.complete_ticket(ticket_id));
                         }
                     }
                 }
-                BackendDecision::Presented(_) | BackendDecision::Uncertain(_) => {
-                    self.begin_execution(connection, frame_id, path);
-                    // Non-flip or unknown commit evidence (TEST_ONLY, Worker
-                    // completion, protocol acknowledgement, flip timeout) must
-                    // never be reported as presented; isolate, never reuse.
+                BackendDecision::Presented(_) => {
+                    self.begin_execution(connection, frame_id, actual_path);
+                    // Non-flip evidence (TEST_ONLY, Worker completion, protocol
+                    // acknowledgement) must never be reported as presented;
+                    // isolate, never reuse.
+                    events.extend(self.quarantine_frame(
+                        connection,
+                        frame_id,
+                        DiscardReason::Rejected,
+                    ));
+                }
+                BackendDecision::Uncertain(_) => {
+                    self.begin_execution(connection, frame_id, actual_path);
+                    // Unknown commit outcome blocks new submissions on this
+                    // output generation until explicit reconciliation; its
+                    // framebuffers and tickets stay retained.
+                    self.system.quarantine_output(
+                        output_id,
+                        output_generation,
+                        QuarantineReason::UnknownCommitOutcome,
+                    );
+                    self.system.seal_input();
                     events.extend(self.quarantine_frame(
                         connection,
                         frame_id,
@@ -2436,6 +2555,52 @@ impl Engine {
             };
         };
         self.request_error(connection, request_id, reason, detail)
+    }
+
+    fn submit_to_backend(
+        &mut self,
+        connection: u64,
+        buffer_id: u64,
+        frame: &BackendFrame,
+    ) -> Option<BackendDecision> {
+        let storage_buffer = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.buffers.get(&buffer_id))?;
+        let storage: Vec<BorrowedFd<'_>> = storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
+        Some(self.backend.submit(frame, &storage))
+    }
+
+    /// Register readers for a path the frame is about to take. The ledger
+    /// ticket exists before the backend can read the source storage.
+    fn add_frame_readers(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        readers: &[ConsumerKind],
+    ) -> Result<Vec<TicketId>, crate::ledger::LedgerError> {
+        let Some(frame) = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.frames.get(&frame_id))
+            .cloned()
+        else {
+            return Err(crate::ledger::LedgerError::UnknownFrame);
+        };
+        let existing: Vec<ConsumerKind> = self
+            .ledger
+            .tickets_for_frame(frame.snapshot_id)
+            .map(|tickets| tickets.iter().map(|ticket| ticket.consumer_kind).collect())
+            .unwrap_or_default();
+        let now = self.clock.mono_ns();
+        register_path_readers(&mut self.ledger, frame.snapshot_id, &existing, readers, now)
+    }
+
+    fn output_full_composition_verified(&self, output_id: u64) -> bool {
+        self.seat
+            .outputs
+            .iter()
+            .any(|output| output.output_id == output_id && output.config.full_system_composition)
     }
 
     fn connection_buffer_width(&self, connection: u64, buffer_id: u64) -> Option<u32> {
@@ -2811,7 +2976,9 @@ impl Engine {
                             "trusted coverage unproven"
                         }
                     };
-                    return Err((Reason::Unavailable, detail, true));
+                    let isolate =
+                        !matches!(err, crate::write_gate::WriteGateError::OutputQuarantined);
+                    return Err((Reason::Unavailable, detail, isolate));
                 }
                 Ok((path, layer_ids))
             }
@@ -3450,5 +3617,55 @@ mod tests {
             other => panic!("expected active domain route, got {other:?}"),
         }
         assert_eq!(engine.take_device_input_deliveries().len(), 1);
+    }
+
+    #[test]
+    fn fallback_reader_registration_rejects_closed_frame_before_reading() {
+        let meta = FrameMeta {
+            frame_id: 1,
+            snapshot_id: 1,
+            output_id: 1,
+            output_generation: 1,
+            layout_generation: 1,
+            producer_generation: 1,
+            authorization_generation: 1,
+            device_generation: 1,
+            buffer_generation: 1,
+            trusted_layer_ids: Vec::new(),
+        };
+        let mut open = TicketLedger::new();
+        open.accept_frame(meta.clone(), &[ConsumerKind::Scanout], 10)
+            .expect("accept");
+        let added = register_path_readers(
+            &mut open,
+            1,
+            &[ConsumerKind::Scanout],
+            &[ConsumerKind::Copy, ConsumerKind::Scanout],
+            11,
+        )
+        .expect("register copy reader");
+        assert_eq!(added.len(), 1);
+        assert_eq!(
+            open.ticket(added[0]).expect("ticket").consumer_kind,
+            ConsumerKind::Copy
+        );
+
+        let mut closed = TicketLedger::new();
+        closed
+            .accept_frame(meta, &[ConsumerKind::Scanout], 10)
+            .expect("accept");
+        assert!(matches!(
+            closed.discard_unstarted(1, DiscardReason::Superseded),
+            DiscardOutcome::Discarded { .. }
+        ));
+        assert!(register_path_readers(
+            &mut closed,
+            1,
+            &[ConsumerKind::Scanout],
+            &[ConsumerKind::Copy, ConsumerKind::Scanout],
+            11,
+        )
+        .is_err());
+        assert_eq!(closed.tickets_for_frame(1).expect("tickets").len(), 1);
     }
 }

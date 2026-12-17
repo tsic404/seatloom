@@ -3,6 +3,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use nix::unistd::getuid;
 use seatloom_core::{OutputConfig, SeatConfig};
@@ -342,4 +343,66 @@ fn support_tool_queries_a_running_daemon() {
         .output()
         .expect("run seatloom-support");
     assert_eq!(output.status.code(), Some(1));
+}
+
+struct DaemonProcess(std::process::Child);
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn default_startup_without_composition_mode_flag_applies_direct_and_fallback() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ready = dir.path().join("ready");
+    let log_path = dir.path().join("daemon.log");
+    let log = std::fs::File::create(&log_path).expect("daemon log");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_seatloomd"));
+    command
+        .arg("--backend")
+        .arg("headless")
+        .arg("--session")
+        .arg("none")
+        .arg("--input")
+        .arg("none")
+        .arg("--producer-socket")
+        .arg(dir.path().join("producer.sock"))
+        .arg("--control-socket")
+        .arg(dir.path().join("control.sock"))
+        .arg("--output")
+        .arg("primary=640x480")
+        .arg("--ready-file")
+        .arg(&ready)
+        .stdout(log.try_clone().expect("stdout log"))
+        .stderr(log);
+    let child = command.spawn().expect("spawn seatloomd");
+    let mut daemon = DaemonProcess(child);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        if let Some(status) = daemon.0.try_wait().expect("wait for daemon") {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("seatloomd exited with {status}\n{log}");
+        }
+        if Instant::now() >= deadline {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("seatloomd did not become ready\n{log}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut stream = UnixStream::connect(dir.path().join("control.sock")).expect("control connect");
+    let response = control_call(&mut stream, ControlRequest::SupportInfo);
+    let body = match response {
+        ControlResponse::Support { json } => json,
+        other => panic!("expected support report, got {other:?}"),
+    };
+    let value: serde_json::Value = serde_json::from_str(&body).expect("support json");
+    assert_eq!(value["backend"], "headless");
+    assert_eq!(value["outputs"][0]["direct_scanout"], true);
+    assert_eq!(
+        value["outputs"][0]["full_system_composition"], true,
+        "default startup mode without --composition-mode must apply the direct fallback request"
+    );
 }

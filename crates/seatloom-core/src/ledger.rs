@@ -171,6 +171,8 @@ pub enum LedgerError {
     DuplicateFrame,
     #[error("unknown frame")]
     UnknownFrame,
+    #[error("frame no longer accepts readers")]
+    FrameClosed,
 }
 
 #[derive(Debug, Default)]
@@ -225,6 +227,52 @@ impl TicketLedger {
             },
         );
         Ok(tickets)
+    }
+
+    /// Open an additional reader on an already accepted frame. Used when the
+    /// system switches a frame to a path that reads the source storage before
+    /// the backend performs that read.
+    pub fn add_reader(
+        &mut self,
+        frame_id: u64,
+        kind: ConsumerKind,
+        now_ns: u64,
+    ) -> Result<ReaderTicket, LedgerError> {
+        let output_generation = {
+            let frame = self
+                .frames
+                .get(&frame_id)
+                .ok_or(LedgerError::UnknownFrame)?;
+            if frame.isolated
+                || frame.discard_reason.is_some()
+                || frame.presented.is_some()
+                || frame
+                    .tickets
+                    .iter()
+                    .any(|ticket| ticket.status == TicketStatus::Released)
+            {
+                return Err(LedgerError::FrameClosed);
+            }
+            frame.meta.output_generation
+        };
+        let ticket_id = self.next_ticket_id;
+        self.next_ticket_id += 1;
+        let ticket = ReaderTicket {
+            ticket_id,
+            frame_id,
+            consumer_kind: kind,
+            output_generation,
+            status: TicketStatus::Open,
+            accepted_at_ns: now_ns,
+            settled_at_ns: None,
+        };
+        self.frames
+            .get_mut(&frame_id)
+            .expect("frame checked above")
+            .tickets
+            .push(ticket.clone());
+        self.ticket_to_frame.insert(ticket_id, frame_id);
+        Ok(ticket)
     }
 
     pub fn frame(&self, frame_id: u64) -> Option<&FrameLedger> {
@@ -742,5 +790,39 @@ mod tests {
         assert!(ledger.ticket(tickets[0].ticket_id).is_none());
         assert!(ledger.tickets_for_frame(5).is_none());
         assert!(ledger.remove_frame(5).is_none());
+    }
+
+    #[test]
+    fn added_reader_joins_existing_frame_and_requires_evidence() {
+        let mut ledger = TicketLedger::new();
+        let tickets = ledger
+            .accept_frame(meta(1), &[ConsumerKind::Scanout], 10)
+            .expect("accept");
+        let gpu = ledger
+            .add_reader(1, ConsumerKind::Gpu, 11)
+            .expect("additional reader");
+        assert_eq!(ledger.tickets_for_frame(1).expect("tickets").len(), 2);
+        assert_eq!(
+            ledger.settle_reader(tickets[0].ticket_id, ReaderEvidence::ScanoutComplete, 7, 12),
+            SettleOutcome::Settled {
+                frame_id: 1,
+                consumer_kind: ConsumerKind::Scanout,
+                all_readers_released: false
+            }
+        );
+        assert_eq!(
+            ledger.settle_reader(gpu.ticket_id, ReaderEvidence::GpuComplete, 7, 13),
+            SettleOutcome::Settled {
+                frame_id: 1,
+                consumer_kind: ConsumerKind::Gpu,
+                all_readers_released: true
+            }
+        );
+        assert!(matches!(
+            ledger.discard_unstarted(1, DiscardReason::Superseded),
+            DiscardOutcome::Discarded { .. }
+        ));
+        assert!(ledger.add_reader(1, ConsumerKind::Capture, 14).is_err());
+        assert!(ledger.add_reader(99, ConsumerKind::Capture, 14).is_err());
     }
 }

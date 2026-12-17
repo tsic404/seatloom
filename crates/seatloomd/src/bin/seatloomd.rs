@@ -8,8 +8,8 @@ use seatloom_core::{
     SessionRequest, SystemClock,
 };
 use seatloomd::{
-    apply_input_startup, input_startup_for_devices, pump_input, start_with_backend, DaemonConfig,
-    InputStartup,
+    apply_composition_mode, apply_input_startup, input_startup_for_devices, pump_input,
+    start_with_backend, DaemonConfig, InputStartup, DEFAULT_COMPOSITION_MODE,
 };
 #[derive(Debug, Parser)]
 #[command(
@@ -43,7 +43,7 @@ struct Args {
     backend: String,
 
     /// Presentation path advertised to the engine: direct, plane or full.
-    #[arg(long, default_value = "direct")]
+    #[arg(long, default_value = DEFAULT_COMPOSITION_MODE)]
     composition_mode: String,
 
     /// DRM card node used by the real KMS backend.
@@ -124,37 +124,9 @@ fn apply_tier_requests(requests: &[String]) -> Result<Vec<String>, String> {
     Ok(accepted)
 }
 
-fn apply_composition_mode(outputs: &mut [OutputConfig], mode: &str) -> Result<(), &'static str> {
-    match mode {
-        "direct" => {
-            for output in outputs {
-                output.direct_scanout = true;
-                output.plane_composition = false;
-                output.full_system_composition = false;
-            }
-        }
-        "plane" => {
-            for output in outputs {
-                output.direct_scanout = false;
-                output.plane_composition = true;
-                output.full_system_composition = true;
-            }
-        }
-        "full" => {
-            for output in outputs {
-                output.direct_scanout = false;
-                output.plane_composition = false;
-                output.full_system_composition = true;
-            }
-        }
-        _ => return Err("composition mode must be direct, plane or full"),
-    }
-    Ok(())
-}
-
 fn drm_backend(
     device: &Path,
-    outputs: &mut [OutputConfig],
+    outputs: &[OutputConfig],
     opener: Option<SeatDeviceOpener>,
     clock: Arc<SystemClock>,
 ) -> Result<Box<dyn PresentationBackend>, BackendError> {
@@ -163,18 +135,7 @@ fn drm_backend(
             as Arc<dyn Fn(&Path) -> Result<SeatDevice, BackendError> + Send + Sync>
     });
     let device = DrmKmsDevice::open(device, outputs, clock.clone(), opener)?;
-    tighten_plane_capabilities(outputs, |output_id| {
-        device.supports_plane_composition(output_id)
-    });
     Ok(Box::new(DrmKmsBackend::new(Box::new(device), clock)))
-}
-
-/// Advertising plane composition is a probe fact: an output without a probed
-/// overlay plane keeps the full-system fallback only.
-fn tighten_plane_capabilities(outputs: &mut [OutputConfig], supports: impl Fn(u64) -> bool) {
-    for (index, output) in outputs.iter_mut().enumerate() {
-        output.plane_composition &= supports(index as u64 + 1);
-    }
 }
 
 fn apply_session_disabled(
@@ -263,13 +224,22 @@ struct SessionOutcome {
     device_generation: u32,
 }
 
+/// Resolve the startup output configuration shared by `main` and its unit
+/// test, so the default CLI policy is exercised without spawning a process.
+fn resolve_outputs(args: &Args) -> Result<Vec<OutputConfig>, &'static str> {
+    let mut outputs = parse_outputs(&args.output);
+    apply_composition_mode(&mut outputs, &args.composition_mode)?;
+    Ok(outputs)
+}
 fn main() {
     let args = Args::parse();
-    let mut outputs = parse_outputs(&args.output);
-    if let Err(err) = apply_composition_mode(&mut outputs, &args.composition_mode) {
-        eprintln!("seatloomd: {err}");
-        std::process::exit(1);
-    }
+    let outputs = match resolve_outputs(&args) {
+        Ok(outputs) => outputs,
+        Err(err) => {
+            eprintln!("seatloomd: {err}");
+            std::process::exit(1);
+        }
+    };
     if args.package_identity {
         println!("{}", seatloomd::package::identity_json());
         return;
@@ -347,44 +317,36 @@ fn main() {
         }
     };
 
-    let (backend, selected_backend): (Box<dyn PresentationBackend>, &'static str) =
-        match args.backend.as_str() {
-            "headless" => {
-                eprintln!("seatloomd: headless stand-in selected; no physical KMS evidence");
-                (Box::new(HeadlessBackend::new(clock.clone())), "headless")
-            }
-            "drm" => match drm_backend(
-                &args.drm_device,
-                &mut outputs,
-                opener.clone(),
-                clock.clone(),
-            ) {
-                Ok(backend) => (backend, "drm"),
-                Err(err) => {
-                    eprintln!("seatloomd: DRM backend unavailable: {err}");
-                    std::process::exit(1);
-                }
-            },
-            "auto" => match drm_backend(
-                &args.drm_device,
-                &mut outputs,
-                opener.clone(),
-                clock.clone(),
-            ) {
-                Ok(backend) => (backend, "drm"),
-                Err(err) => {
-                    eprintln!(
-                        "seatloomd: real DRM backend unavailable ({err}); \
-                         falling back to headless stand-in (no physical evidence)"
-                    );
-                    (Box::new(HeadlessBackend::new(clock.clone())), "headless")
-                }
-            },
-            other => {
-                eprintln!("seatloomd: unknown backend {other}");
+    let (backend, selected_backend): (Box<dyn PresentationBackend>, &'static str) = match args
+        .backend
+        .as_str()
+    {
+        "headless" => {
+            eprintln!("seatloomd: headless stand-in selected; no physical KMS evidence");
+            (Box::new(HeadlessBackend::new(clock.clone())), "headless")
+        }
+        "drm" => match drm_backend(&args.drm_device, &outputs, opener.clone(), clock.clone()) {
+            Ok(backend) => (backend, "drm"),
+            Err(err) => {
+                eprintln!("seatloomd: DRM backend unavailable: {err}");
                 std::process::exit(1);
             }
-        };
+        },
+        "auto" => match drm_backend(&args.drm_device, &outputs, opener.clone(), clock.clone()) {
+            Ok(backend) => (backend, "drm"),
+            Err(err) => {
+                eprintln!(
+                    "seatloomd: real DRM backend unavailable ({err}); \
+                         falling back to headless stand-in (no physical evidence)"
+                );
+                (Box::new(HeadlessBackend::new(clock.clone())), "headless")
+            }
+        },
+        other => {
+            eprintln!("seatloomd: unknown backend {other}");
+            std::process::exit(1);
+        }
+    };
 
     let config = DaemonConfig {
         producer_socket: args.producer_socket,
@@ -529,6 +491,413 @@ extern "C" fn stop_handler(_signal: nix::libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    use std::sync::Mutex;
+
+    use nix::unistd::{pipe, write};
+    use seatloom_core::{
+        BackendDecision, BackendError, BackendFrame, CredentialSigner, Engine, EngineConfig,
+        FlipEvidence, HandleOutcome, Inbound, IssueRequest, LoginGrant, ManualClock, OutputConfig,
+        PeerIdentity, PresentationBackend, PresentationPath, ProbedPaths, ScanoutStopEvidence,
+        SeatConfig, StaticProcessVerifier, FOURCC_XR24,
+    };
+    use seatloom_protocol::{
+        ActivateProducer, BufferDescriptor, BufferRegistered, Hello, Message, PlaneDesc, Reason,
+        Rect, SubmitBuffer, VersionRange,
+    };
+
+    const SEAT: u64 = 1;
+    const LOGIN: u64 = 42;
+    const DOMAIN: u64 = 7;
+    const PID: u32 = 100;
+    const START: u64 = 555;
+    const UID: u32 = 1000;
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 480;
+    const STRIDE: u32 = WIDTH * 4;
+
+    struct ProbeRecoveryBackend {
+        probed: Arc<Mutex<ProbedPaths>>,
+        next_probed: Arc<Mutex<ProbedPaths>>,
+        submits: Arc<Mutex<Vec<PresentationPath>>>,
+        next_frame: u64,
+    }
+
+    impl PresentationBackend for ProbeRecoveryBackend {
+        fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+            self.submits.lock().expect("submits").push(frame.path);
+            match frame.path {
+                PresentationPath::DirectScanout => BackendDecision::Rejected(Reason::Unsupported),
+                PresentationPath::FullSystemComposition => {
+                    let output_frame_id = self.next_frame;
+                    self.next_frame += 1;
+                    BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                        path: frame.path,
+                        output_frame_id,
+                        monotonic_time_ns: output_frame_id,
+                        scanout_complete: false,
+                        copy_complete: true,
+                        layer_ids: frame.trusted_layer_ids.clone(),
+                        submission_sequence: frame.snapshot_id,
+                    })
+                }
+                _ => BackendDecision::Rejected(Reason::Unsupported),
+            }
+        }
+
+        fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
+            (output_id == 1).then(|| *self.probed.lock().expect("probed"))
+        }
+
+        fn set_session_enabled(&mut self, enabled: bool) -> Result<(), BackendError> {
+            if enabled {
+                *self.probed.lock().expect("probed") =
+                    *self.next_probed.lock().expect("next probe");
+            }
+            Ok(())
+        }
+
+        fn stop_scanout(
+            &mut self,
+            output_id: u64,
+            output_generation: u32,
+        ) -> Result<ScanoutStopEvidence, BackendError> {
+            Ok(ScanoutStopEvidence {
+                output_id,
+                output_generation,
+                crtc_id: 1,
+                crtc_active: false,
+                planes: Vec::new(),
+                observed_at_ns: 0,
+            })
+        }
+    }
+
+    fn ready_fence() -> OwnedFd {
+        let (read, write_end) = pipe().expect("pipe");
+        write(write_end.as_fd(), b"x").expect("signal fence");
+        drop(write_end);
+        read
+    }
+
+    struct ProbeHarness {
+        engine: Engine,
+        conn: u64,
+        requests: HashMap<u64, u64>,
+        next_probed: Arc<Mutex<ProbedPaths>>,
+        submits: Arc<Mutex<Vec<PresentationPath>>>,
+    }
+
+    impl ProbeHarness {
+        fn new(initial: ProbedPaths) -> Self {
+            let probed = Arc::new(Mutex::new(initial));
+            let next_probed = Arc::new(Mutex::new(initial));
+            let submits = Arc::new(Mutex::new(Vec::new()));
+            let clock = Arc::new(ManualClock::new(1_000_000_000));
+            let verifier = Arc::new(StaticProcessVerifier::new());
+            verifier.add(PID, START, UID);
+            let mut outputs = vec![OutputConfig::standard("primary", WIDTH, HEIGHT)];
+            apply_composition_mode(&mut outputs, "direct").expect("direct mode");
+            let mut engine = Engine::new(
+                EngineConfig::new(SeatConfig {
+                    seat_id: SEAT,
+                    outputs,
+                }),
+                clock,
+                verifier,
+                CredentialSigner::new([7u8; 32], 3),
+                Box::new(ProbeRecoveryBackend {
+                    probed,
+                    next_probed: next_probed.clone(),
+                    submits: submits.clone(),
+                    next_frame: 1,
+                }),
+            )
+            .expect("engine");
+            engine
+                .grant_login(LoginGrant {
+                    login_instance: LOGIN,
+                    login_generation: 1,
+                    domain: DOMAIN,
+                    seat: SEAT,
+                    uid: UID,
+                    authorized_outputs: None,
+                })
+                .expect("grant");
+            let conn = engine.open_connection(PeerIdentity {
+                pid: PID,
+                uid: UID,
+                gid: UID,
+                start_time: Some(START),
+            });
+            let mut harness = ProbeHarness {
+                engine,
+                conn,
+                requests: HashMap::new(),
+                next_probed,
+                submits,
+            };
+            harness.hello();
+            let credential = harness
+                .engine
+                .issue_credential(IssueRequest {
+                    login_instance: LOGIN,
+                    login_generation: 1,
+                    process_pid: PID,
+                    process_start_time: START,
+                    role: 1,
+                    purpose: 1,
+                    domain: DOMAIN,
+                    seat: SEAT,
+                })
+                .expect("credential");
+            let outcome = harness.send(Message::ActivateProducer(ActivateProducer { credential }));
+            assert!(matches!(outcome.out[0].message, Message::ProducerActive(_)));
+            harness
+        }
+
+        fn next_request(&mut self) -> u64 {
+            let entry = self.requests.entry(self.conn).or_insert(0);
+            *entry += 1;
+            *entry
+        }
+
+        fn send_with(&mut self, message: Message, fds: Vec<OwnedFd>) -> HandleOutcome {
+            let request_id = self.next_request();
+            self.engine.handle(
+                self.conn,
+                Inbound {
+                    message,
+                    request_id,
+                    generation: 0,
+                    fds,
+                },
+            )
+        }
+
+        fn send(&mut self, message: Message) -> HandleOutcome {
+            self.send_with(message, Vec::new())
+        }
+
+        fn hello(&mut self) {
+            let outcome = self.send(Message::Hello(Hello {
+                versions: vec![VersionRange {
+                    major: 1,
+                    minor_min: 0,
+                    minor_max: 2,
+                }],
+                required: vec!["buffer.v1".to_string()],
+                optional: Vec::new(),
+            }));
+            assert!(matches!(outcome.out[0].message, Message::Welcome(_)));
+        }
+
+        fn register_buffer(&mut self) -> (u64, u32) {
+            let file = tempfile::tempfile().expect("temp file");
+            file.set_len((STRIDE as u64) * (HEIGHT as u64))
+                .expect("size");
+            let outcome = self.send_with(
+                Message::RegisterBuffer(BufferDescriptor {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    fourcc: FOURCC_XR24,
+                    modifier: 0,
+                    planes: vec![PlaneDesc {
+                        fd_slot: 0,
+                        offset: 0,
+                        stride: STRIDE,
+                    }],
+                    sync_type: 1,
+                }),
+                vec![file.into()],
+            );
+            match outcome.out[0].message.clone() {
+                Message::BufferRegistered(BufferRegistered {
+                    buffer_id,
+                    buffer_generation,
+                }) => (buffer_id, buffer_generation),
+                other => panic!("expected buffer registered, got {other:?}"),
+            }
+        }
+
+        fn submit(
+            &mut self,
+            frame_id: u64,
+            buffer_id: u64,
+            buffer_generation: u32,
+            output_generation: u32,
+            capability_generation: u32,
+        ) -> HandleOutcome {
+            self.send_with(
+                Message::SubmitBuffer(SubmitBuffer {
+                    frame_id,
+                    output_id: 1,
+                    output_generation,
+                    capability_generation,
+                    buffer_id,
+                    buffer_generation,
+                    content_revision: frame_id,
+                    damage: vec![Rect {
+                        x: 0,
+                        y: 0,
+                        width: WIDTH as i32,
+                        height: HEIGHT as i32,
+                    }],
+                    desired_present_time_ns: None,
+                    acquire_fence_slot: 0,
+                    color_space: Some("srgb".to_string()),
+                    transfer_function: Some("srgb".to_string()),
+                    transform: Some(0),
+                }),
+                vec![ready_fence()],
+            )
+        }
+
+        fn recover(&mut self, next: ProbedPaths) {
+            *self.next_probed.lock().expect("next probe") = next;
+            let disabled = apply_session_event(
+                &mut self.engine,
+                SessionEvent::Disabled,
+                |engine, output_id| engine.stop_output_scanout(output_id).map(|_| ()),
+                |engine, enabled| engine.set_session_enabled(enabled),
+            );
+            assert!(disabled.healthy, "session disable must pause cleanly");
+            let enabled = apply_session_event(
+                &mut self.engine,
+                SessionEvent::Enabled,
+                |engine, output_id| engine.stop_output_scanout(output_id).map(|_| ()),
+                |engine, enabled| engine.set_session_enabled(enabled),
+            );
+            assert!(enabled.healthy, "session enable must recover");
+            assert!(enabled.device_reprobed);
+        }
+    }
+
+    fn presents(outcome: &HandleOutcome) -> bool {
+        outcome
+            .out
+            .iter()
+            .any(|wire| matches!(wire.message, Message::Presented(_)))
+    }
+
+    #[test]
+    fn session_reprobe_updates_capabilities_and_fallback_admission() {
+        let mut h = ProbeHarness::new(ProbedPaths {
+            plane_composition: true,
+            full_system_composition: true,
+        });
+        let report = h.engine.support_report();
+        assert_eq!(report.outputs[0].generation, 1);
+        assert!(report.outputs[0].direct_scanout);
+        assert!(!report.outputs[0].plane_composition);
+        assert!(report.outputs[0].full_system_composition);
+        let layer = h
+            .engine
+            .show_trusted_layer(
+                1,
+                seatloom_core::TrustedLayerKind::LockScreen,
+                1,
+                true,
+                true,
+            )
+            .expect("trusted layer");
+        assert!(
+            h.engine
+                .system()
+                .trusted_requirement(1)
+                .composition_representable
+        );
+        let _ = h.engine.hide_trusted_layer(1, layer.layer_id);
+        let (buffer, buffer_generation) = h.register_buffer();
+        let first = h.submit(1, buffer, buffer_generation, 1, 1);
+        assert!(presents(&first));
+        assert_eq!(
+            *h.submits.lock().expect("submits"),
+            vec![
+                PresentationPath::DirectScanout,
+                PresentationPath::FullSystemComposition
+            ]
+        );
+        h.submits.lock().expect("submits").clear();
+
+        // true -> false withdrawals must reach the new generation's report,
+        // trusted composition basis and fallback admission.
+        h.recover(ProbedPaths {
+            plane_composition: true,
+            full_system_composition: false,
+        });
+        let report = h.engine.support_report();
+        assert_eq!(report.outputs[0].generation, 2);
+        assert!(report.outputs[0].direct_scanout);
+        assert!(!report.outputs[0].plane_composition);
+        assert!(!report.outputs[0].full_system_composition);
+        let layer = h
+            .engine
+            .show_trusted_layer(
+                1,
+                seatloom_core::TrustedLayerKind::LockScreen,
+                1,
+                true,
+                true,
+            )
+            .expect("trusted layer");
+        assert!(
+            !h.engine
+                .system()
+                .trusted_requirement(1)
+                .composition_representable
+        );
+        let _ = h.engine.hide_trusted_layer(1, layer.layer_id);
+        let (buffer2, buffer_generation2) = h.register_buffer();
+        let second = h.submit(2, buffer2, buffer_generation2, 2, 2);
+        assert!(!presents(&second));
+        assert_eq!(
+            *h.submits.lock().expect("submits"),
+            vec![PresentationPath::DirectScanout],
+            "withdrawn full composition must not admit the fallback"
+        );
+        h.submits.lock().expect("submits").clear();
+
+        // false -> true restoration must re-enable capability and fallback on
+        // the new generation while the explicit direct mode keeps plane off.
+        h.recover(ProbedPaths {
+            plane_composition: true,
+            full_system_composition: true,
+        });
+        let report = h.engine.support_report();
+        assert_eq!(report.outputs[0].generation, 3);
+        assert!(report.outputs[0].direct_scanout);
+        assert!(!report.outputs[0].plane_composition);
+        assert!(report.outputs[0].full_system_composition);
+        let layer = h
+            .engine
+            .show_trusted_layer(
+                1,
+                seatloom_core::TrustedLayerKind::LockScreen,
+                1,
+                true,
+                true,
+            )
+            .expect("trusted layer");
+        assert!(
+            h.engine
+                .system()
+                .trusted_requirement(1)
+                .composition_representable
+        );
+        let _ = h.engine.hide_trusted_layer(1, layer.layer_id);
+        let (buffer3, buffer_generation3) = h.register_buffer();
+        let third = h.submit(3, buffer3, buffer_generation3, 3, 3);
+        assert!(presents(&third));
+        assert_eq!(
+            *h.submits.lock().expect("submits"),
+            vec![
+                PresentationPath::DirectScanout,
+                PresentationPath::FullSystemComposition
+            ]
+        );
+    }
 
     #[test]
     fn output_specs_parse_to_the_expected_geometry() {
@@ -545,6 +914,10 @@ mod tests {
     #[test]
     fn composition_mode_sets_path_capabilities() {
         let mut outputs = vec![OutputConfig::standard("primary", 640, 480)];
+        apply_composition_mode(&mut outputs, "direct").expect("direct mode");
+        assert!(outputs[0].direct_scanout);
+        assert!(!outputs[0].plane_composition);
+        assert!(outputs[0].full_system_composition);
         apply_composition_mode(&mut outputs, "full").expect("full mode");
         assert!(!outputs[0].direct_scanout);
         assert!(outputs[0].full_system_composition);
@@ -554,12 +927,24 @@ mod tests {
     }
 
     #[test]
+    fn default_cli_configuration_applies_direct_and_fallback() {
+        let args = Args::try_parse_from(["seatloomd", "--output", "primary=640x480"])
+            .expect("parse default arguments");
+        assert_eq!(args.composition_mode, DEFAULT_COMPOSITION_MODE);
+        let outputs = resolve_outputs(&args).expect("resolve startup outputs");
+        assert_eq!(outputs.len(), 1);
+        assert!(outputs[0].direct_scanout);
+        assert!(!outputs[0].plane_composition);
+        assert!(outputs[0].full_system_composition);
+    }
+
+    #[test]
     fn missing_drm_device_is_reported_by_the_backend_constructor() {
         let clock = Arc::new(SystemClock);
-        let mut outputs = [OutputConfig::standard("primary", 640, 480)];
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
         let result = drm_backend(
             Path::new("/definitely/missing/seatloom-card"),
-            &mut outputs,
+            &outputs,
             None,
             clock,
         );
@@ -713,17 +1098,5 @@ mod tests {
         );
         assert_eq!(input_startup_for_devices("none", 0), InputStartup::Disabled);
         assert_eq!(input_startup_for_devices("auto", 2), InputStartup::Enabled);
-    }
-
-    #[test]
-    fn daemon_tightens_plane_composition_to_probed_capability() {
-        let mut outputs = vec![OutputConfig::standard("primary", 64, 48)];
-        apply_composition_mode(&mut outputs, "plane").expect("plane mode");
-        tighten_plane_capabilities(&mut outputs, |_| false);
-        assert!(!outputs[0].plane_composition);
-        assert!(outputs[0].full_system_composition);
-        apply_composition_mode(&mut outputs, "plane").expect("plane mode");
-        tighten_plane_capabilities(&mut outputs, |output_id| output_id == 1);
-        assert!(outputs[0].plane_composition);
     }
 }
