@@ -6,12 +6,14 @@
 //! the service manager to grant logins, issue one-time credentials and revoke
 //! domains.
 
+pub mod composition;
 pub mod control;
 pub mod package;
 pub mod proc;
 pub mod server;
 pub mod support_info;
 
+pub use composition::{apply_composition_mode, DEFAULT_COMPOSITION_MODE};
 pub use control::{ControlRequest, ControlResponse};
 pub use server::{
     apply_input_startup, input_startup_for_devices, input_startup_policy, pump_input, start,

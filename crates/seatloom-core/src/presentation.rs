@@ -77,7 +77,7 @@ impl PresentationPath {
         match self {
             PresentationPath::DirectScanout => &[ConsumerKind::Scanout],
             PresentationPath::PlaneComposition => &[ConsumerKind::Scanout],
-            PresentationPath::FullSystemComposition => &[ConsumerKind::Gpu, ConsumerKind::Scanout],
+            PresentationPath::FullSystemComposition => &[ConsumerKind::Copy, ConsumerKind::Scanout],
         }
     }
 }
@@ -683,7 +683,7 @@ mod tests {
         );
         assert_eq!(
             PresentationPath::FullSystemComposition.readers(),
-            &[ConsumerKind::Gpu, ConsumerKind::Scanout]
+            &[ConsumerKind::Copy, ConsumerKind::Scanout]
         );
 
         let mut unverified_plane = with_trusted.clone();

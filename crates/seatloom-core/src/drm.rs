@@ -21,7 +21,7 @@ use seatloom_protocol::{BufferDescriptor, Reason};
 
 use crate::backend::{
     BackendDecision, BackendError, BackendFrame, FlipCompletion, FlipEvidence, PlaneState,
-    PlaneType, PresentationBackend, ScanoutStopEvidence, VblankStamp,
+    PlaneType, PresentationBackend, ProbedPaths, ScanoutStopEvidence, VblankStamp,
 };
 use crate::dl::DynLib;
 use crate::model::{Clock, OutputConfig};
@@ -38,6 +38,7 @@ const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400;
+const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
 const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_MODE_CONNECTED: c_int = 1;
@@ -389,6 +390,11 @@ pub trait KmsOps: Send {
 
     fn destroy_framebuffer(&mut self, fb: FramebufferId);
 
+    fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
+        let _ = output_id;
+        None
+    }
+
     fn set_enabled(&mut self, enabled: bool) -> Result<(), BackendError> {
         let _ = enabled;
         Ok(())
@@ -446,6 +452,7 @@ impl DrmKmsBackend {
     fn present_plan(
         &mut self,
         frame: &BackendFrame,
+        path: PresentationPath,
         planes: &[PlaneRequest],
         new_fbs: Vec<FramebufferId>,
     ) -> BackendDecision {
@@ -462,13 +469,14 @@ impl DrmKmsBackend {
                 completion.output_generation = frame.output_generation;
                 self.last_flip = Some(completion.clone());
                 BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                    path,
                     output_frame_id,
                     monotonic_time_ns: completion.vblank.monotonic_time_ns,
                     // A page-flip completion starts scanout of this frame; the
                     // previous frame's scanout reader ends here. The frame's
                     // own scanout ticket settles on the next flip or stop.
                     scanout_complete: false,
-                    gpu_complete: frame.path == PresentationPath::FullSystemComposition,
+                    copy_complete: path == PresentationPath::FullSystemComposition,
                     layer_ids: frame
                         .trusted_layers
                         .iter()
@@ -477,9 +485,9 @@ impl DrmKmsBackend {
                     submission_sequence: frame.snapshot_id,
                 })
             }
-            Err(BackendError::Protocol(_reason)) => {
-                // The commit may have reached hardware but no matching flip
-                // event arrived; the outcome is unknown.
+            Err(BackendError::Protocol(_)) | Err(BackendError::CommitUnknown(_)) => {
+                // The commit may have reached hardware but matching evidence
+                // is unavailable; the outcome is unknown.
                 self.active_fbs
                     .entry(frame.output_id)
                     .or_default()
@@ -527,7 +535,7 @@ impl DrmKmsBackend {
             zpos: Some(0),
             alpha: None,
         }];
-        self.present_plan(frame, &planes, vec![fb])
+        self.present_plan(frame, PresentationPath::DirectScanout, &planes, vec![fb])
     }
 
     fn submit_plane_composition(
@@ -608,7 +616,7 @@ impl DrmKmsBackend {
                 alpha: (!layer.opaque).then_some(0xff),
             });
         }
-        Ok(self.present_plan(frame, &planes, fbs))
+        Ok(self.present_plan(frame, PresentationPath::PlaneComposition, &planes, fbs))
     }
 
     fn submit_full_composition(
@@ -685,13 +693,21 @@ impl DrmKmsBackend {
             zpos: Some(0),
             alpha: None,
         }];
-        self.present_plan(frame, &planes, vec![fb])
+        self.present_plan(
+            frame,
+            PresentationPath::FullSystemComposition,
+            &planes,
+            vec![fb],
+        )
     }
 }
 
 impl PresentationBackend for DrmKmsBackend {
     fn label(&self) -> &'static str {
         "drm"
+    }
+    fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
+        self.kms.probed_paths(output_id)
     }
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
         if !self.enabled {
@@ -701,10 +717,11 @@ impl PresentationBackend for DrmKmsBackend {
             PresentationPath::DirectScanout => self.submit_direct(frame, storage),
             PresentationPath::PlaneComposition => {
                 match self.submit_plane_composition(frame, storage) {
-                    Ok(BackendDecision::Rejected(Reason::Unsupported)) | Err(_) => {
-                        self.submit_full_composition(frame, storage)
-                    }
                     Ok(decision) => decision,
+                    Err(BackendError::Unsupported(_)) => {
+                        BackendDecision::Rejected(Reason::Unsupported)
+                    }
+                    Err(_) => BackendDecision::Rejected(Reason::Unavailable),
                 }
             }
             PresentationPath::FullSystemComposition => self.submit_full_composition(frame, storage),
@@ -923,6 +940,61 @@ fn run_present_commit(
     Ok(())
 }
 
+fn commit_evidence_error(err: BackendError) -> BackendError {
+    BackendError::CommitUnknown(format!("post-commit evidence failed: {err}"))
+}
+
+fn present_with_evidence<C, W, P>(
+    output_id: u64,
+    submission_sequence: u64,
+    commit: C,
+    wait_flip: W,
+    read_planes: P,
+) -> Result<FlipCompletion, BackendError>
+where
+    C: FnOnce() -> Result<(), BackendError>,
+    W: FnOnce() -> Result<VblankStamp, BackendError>,
+    P: FnOnce() -> Result<Vec<PlaneState>, BackendError>,
+{
+    commit()?;
+    let vblank = wait_flip().map_err(commit_evidence_error)?;
+    let planes = read_planes().map_err(commit_evidence_error)?;
+    Ok(FlipCompletion {
+        output_id,
+        output_generation: 0,
+        output_frame_id: submission_sequence,
+        submission_sequence,
+        vblank,
+        planes,
+    })
+}
+
+fn plane_state_from_values(
+    info: &DrmPlaneInfo,
+    values: &HashMap<&str, u64>,
+) -> Result<PlaneState, BackendError> {
+    let required = |name: &str| -> Result<u64, BackendError> {
+        values.get(name).copied().ok_or_else(|| {
+            BackendError::Protocol(format!("plane {} missing {name}", info.plane_id))
+        })
+    };
+    Ok(PlaneState {
+        plane_id: info.plane_id,
+        plane_type: info.plane_type,
+        crtc_id: required("CRTC_ID")? as u32,
+        fb_id: required("FB_ID")? as u32,
+        src_x: required("SRC_X")? as u32,
+        src_y: required("SRC_Y")? as u32,
+        src_w: required("SRC_W")? as u32,
+        src_h: required("SRC_H")? as u32,
+        crtc_x: required("CRTC_X")? as i32,
+        crtc_y: required("CRTC_Y")? as i32,
+        crtc_w: required("CRTC_W")? as u32,
+        crtc_h: required("CRTC_H")? as u32,
+        zpos: values.get("ZPOS").map(|value| *value as i32),
+    })
+}
+
 fn run_stop_commit(atomic: &mut dyn AtomicCommit, output: &DrmOutput) -> Result<(), BackendError> {
     apply_stop_ops(atomic, output)?;
     let rc = atomic.commit(DRM_MODE_ATOMIC_ALLOW_MODESET, None);
@@ -1006,6 +1078,72 @@ fn plane_composition_capability(output: Option<&DrmOutput>) -> bool {
     output.is_some_and(|output| !output.overlays.is_empty())
 }
 
+/// Full-system composition needs an actual dumb target that the primary
+/// plane can scan out with the current mode, not only a format entry in the
+/// plane's format list.
+trait CompositionTargetHost {
+    fn primary_accepts_xrgb(&self, output_id: u64) -> bool;
+    fn allocate_composition_target(
+        &mut self,
+        output_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<FramebufferId, BackendError>;
+    fn test_composition_target(
+        &mut self,
+        output_id: u64,
+        target: FramebufferId,
+        width: u32,
+        height: u32,
+    ) -> Result<(), BackendError>;
+    fn destroy_composition_target(&mut self, target: FramebufferId);
+}
+
+fn verify_composition_target(
+    host: &mut impl CompositionTargetHost,
+    output_id: u64,
+    width: u32,
+    height: u32,
+) -> bool {
+    if width == 0 || height == 0 || !host.primary_accepts_xrgb(output_id) {
+        return false;
+    }
+    let Ok(target) = host.allocate_composition_target(output_id, width, height) else {
+        return false;
+    };
+    let verified = host
+        .test_composition_target(output_id, target, width, height)
+        .is_ok();
+    host.destroy_composition_target(target);
+    verified
+}
+
+fn run_composition_target_test(
+    atomic: &mut dyn AtomicCommit,
+    output: &DrmOutput,
+    target: FramebufferId,
+    width: u32,
+    height: u32,
+) -> Result<(), BackendError> {
+    let plane = PlaneRequest {
+        plane_type: PlaneType::Primary,
+        fb: target,
+        width,
+        height,
+        zpos: Some(0),
+        alpha: None,
+    };
+    apply_present_ops(atomic, output, std::slice::from_ref(&plane))?;
+    let flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY;
+    let rc = atomic.commit(flags, None);
+    if rc != 0 {
+        return Err(BackendError::Unavailable(format!(
+            "composition target test commit failed ({rc})"
+        )));
+    }
+    Ok(())
+}
+
 struct DumbMapping {
     fb_id: u32,
     handle: u32,
@@ -1037,6 +1175,7 @@ pub struct DrmKmsDevice {
     dumb: HashMap<u32, DumbMapping>,
     imported: HashMap<u32, ImportedFb>,
     opener: Option<DeviceOpener>,
+    full_composition: HashMap<u64, bool>,
 }
 
 impl DrmKmsDevice {
@@ -1079,6 +1218,7 @@ impl DrmKmsDevice {
             dumb: HashMap::new(),
             imported: HashMap::new(),
             opener,
+            full_composition: HashMap::new(),
         };
         device.probe(expected_outputs)?;
         Ok(device)
@@ -1090,6 +1230,12 @@ impl DrmKmsDevice {
         plane_composition_capability(self.output(output_id))
     }
 
+    pub fn supports_full_composition(&self, output_id: u64) -> bool {
+        self.full_composition
+            .get(&output_id)
+            .copied()
+            .unwrap_or(false)
+    }
     fn probe(&mut self, expected_outputs: &[OutputConfig]) -> Result<(), BackendError> {
         let fd = self.fd.as_raw_fd();
         // SAFETY: libdrm calls use the opened DRM fd and returned heap
@@ -1292,6 +1438,17 @@ impl DrmKmsDevice {
         }
         self.kms_outputs = outputs.iter().map(|output| output.info.clone()).collect();
         self.outputs = outputs;
+        let geometries: Vec<(u64, u32, u32)> = self
+            .outputs
+            .iter()
+            .map(|output| (output.info.output_id, output.info.width, output.info.height))
+            .collect();
+        let mut full_composition = HashMap::new();
+        for (output_id, width, height) in geometries {
+            let verified = verify_composition_target(self, output_id, width, height);
+            full_composition.insert(output_id, verified);
+        }
+        self.full_composition = full_composition;
         Ok(())
     }
 
@@ -1419,20 +1576,16 @@ impl DrmKmsDevice {
             .cloned()
             .ok_or_else(|| BackendError::Unavailable("unknown DRM output".to_string()))?;
         let fd = self.fd.as_raw_fd();
-        {
-            let mut atomic = LibDrmAtomic::new(&self.lib, fd)?;
-            run_present_commit(&mut atomic, &output, planes, submission_sequence)?;
-        }
-        let vblank = self.wait_flip(fd, submission_sequence, timeout)?;
-        let planes = self.plane_states_for(output_id)?;
-        Ok(FlipCompletion {
+        present_with_evidence(
             output_id,
-            output_generation: 0,
-            output_frame_id: submission_sequence,
             submission_sequence,
-            vblank,
-            planes,
-        })
+            || {
+                let mut atomic = LibDrmAtomic::new(&self.lib, fd)?;
+                run_present_commit(&mut atomic, &output, planes, submission_sequence)
+            },
+            || self.wait_flip(fd, submission_sequence, timeout),
+            || self.plane_states_for(output_id),
+        )
     }
 
     fn wait_flip(
@@ -1470,45 +1623,35 @@ impl DrmKmsDevice {
         }
     }
 
-    fn read_plane_state(&self, info: &DrmPlaneInfo) -> PlaneState {
+    fn read_plane_state(&self, info: &DrmPlaneInfo) -> Result<PlaneState, BackendError> {
         let fd = self.fd.as_raw_fd();
         let props = unsafe { (self.lib.obj_get_props)(fd, info.plane_id, DRM_MODE_OBJECT_PLANE) };
+        if props.is_null() {
+            return Err(BackendError::Protocol(format!(
+                "plane {} properties unavailable",
+                info.plane_id
+            )));
+        }
         let mut values: HashMap<&str, u64> = HashMap::new();
-        if !props.is_null() {
-            let props_ref = unsafe { &*props };
-            for index in 0..props_ref.count_props as usize {
-                let prop_id = unsafe { *props_ref.props.add(index) };
-                let value = unsafe { *props_ref.prop_values.add(index) };
-                if let Some((name, _)) = info.props.iter().find(|(_, id)| **id == prop_id) {
-                    values.insert(name.as_str(), value);
-                }
+        let props_ref = unsafe { &*props };
+        for index in 0..props_ref.count_props as usize {
+            let prop_id = unsafe { *props_ref.props.add(index) };
+            let value = unsafe { *props_ref.prop_values.add(index) };
+            if let Some((name, _)) = info.props.iter().find(|(_, id)| **id == prop_id) {
+                values.insert(name.as_str(), value);
             }
-            unsafe { (self.lib.free_obj_props)(props) };
         }
-        PlaneState {
-            plane_id: info.plane_id,
-            plane_type: info.plane_type,
-            crtc_id: values.get("CRTC_ID").copied().unwrap_or(0) as u32,
-            fb_id: values.get("FB_ID").copied().unwrap_or(0) as u32,
-            src_x: values.get("SRC_X").copied().unwrap_or(0) as u32,
-            src_y: values.get("SRC_Y").copied().unwrap_or(0) as u32,
-            src_w: values.get("SRC_W").copied().unwrap_or(0) as u32,
-            src_h: values.get("SRC_H").copied().unwrap_or(0) as u32,
-            crtc_x: values.get("CRTC_X").copied().unwrap_or(0) as i32,
-            crtc_y: values.get("CRTC_Y").copied().unwrap_or(0) as i32,
-            crtc_w: values.get("CRTC_W").copied().unwrap_or(0) as u32,
-            crtc_h: values.get("CRTC_H").copied().unwrap_or(0) as u32,
-            zpos: values.get("ZPOS").map(|value| *value as i32),
-        }
+        unsafe { (self.lib.free_obj_props)(props) };
+        plane_state_from_values(info, &values)
     }
 
     fn plane_states_for(&self, output_id: u64) -> Result<Vec<PlaneState>, BackendError> {
         let output = self
             .output(output_id)
             .ok_or_else(|| BackendError::Unavailable("unknown DRM output".to_string()))?;
-        let mut states = vec![self.read_plane_state(&output.primary)];
+        let mut states = vec![self.read_plane_state(&output.primary)?];
         for overlay in &output.overlays {
-            states.push(self.read_plane_state(overlay));
+            states.push(self.read_plane_state(overlay)?);
         }
         Ok(states)
     }
@@ -1556,9 +1699,58 @@ impl DrmKmsDevice {
     }
 }
 
+impl CompositionTargetHost for DrmKmsDevice {
+    fn primary_accepts_xrgb(&self, output_id: u64) -> bool {
+        self.output(output_id)
+            .is_some_and(|output| output.primary.formats.contains(&FORMAT_XRGB8888))
+    }
+
+    fn allocate_composition_target(
+        &mut self,
+        output_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<FramebufferId, BackendError> {
+        self.alloc_dumb(output_id, width, height, FORMAT_XRGB8888)
+    }
+
+    fn test_composition_target(
+        &mut self,
+        output_id: u64,
+        target: FramebufferId,
+        width: u32,
+        height: u32,
+    ) -> Result<(), BackendError> {
+        let output = self
+            .output(output_id)
+            .cloned()
+            .ok_or_else(|| BackendError::Unavailable("unknown DRM output".to_string()))?;
+        let fd = self.fd.as_raw_fd();
+        let mut atomic = LibDrmAtomic::new(&self.lib, fd)?;
+        run_composition_target_test(&mut atomic, &output, target, width, height)
+    }
+
+    fn destroy_composition_target(&mut self, target: FramebufferId) {
+        self.destroy_framebuffer(target);
+    }
+}
+
 impl KmsOps for DrmKmsDevice {
     fn outputs(&self) -> &[KmsOutput] {
         &self.kms_outputs
+    }
+    fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
+        if !self
+            .outputs
+            .iter()
+            .any(|output| output.info.output_id == output_id)
+        {
+            return None;
+        }
+        Some(ProbedPaths {
+            plane_composition: self.supports_plane_composition(output_id),
+            full_system_composition: self.supports_full_composition(output_id),
+        })
     }
 
     fn import_framebuffer(
@@ -1918,6 +2110,8 @@ mod tests {
         recorded: Vec<String>,
         plane_count: usize,
         fail_present: Option<BackendError>,
+        fail_after_commit: Option<BackendError>,
+        fail_plane_query: Option<BackendError>,
         fail_plane_present: bool,
         fail_import: bool,
         fail_dumb: bool,
@@ -1925,6 +2119,8 @@ mod tests {
         fail_write: bool,
         fail_stop: bool,
         fail_reopen: bool,
+        probed: Option<ProbedPaths>,
+        probed_after_reopen: Option<ProbedPaths>,
         last_planes: Vec<PlaneState>,
         overlay_formats: Vec<Vec<u32>>,
         overlay_allocations: usize,
@@ -1948,6 +2144,8 @@ mod tests {
                 recorded: Vec::new(),
                 plane_count: 0,
                 fail_present: None,
+                fail_after_commit: None,
+                fail_plane_query: None,
                 fail_plane_present: false,
                 fail_import: false,
                 fail_dumb: false,
@@ -1955,6 +2153,8 @@ mod tests {
                 fail_write: false,
                 fail_stop: false,
                 fail_reopen: false,
+                probed: None,
+                probed_after_reopen: None,
                 last_planes: Vec::new(),
                 overlay_formats: vec![vec![FORMAT_ARGB8888, FORMAT_XRGB8888]; 4],
                 next_fb: 200,
@@ -2055,6 +2255,31 @@ mod tests {
             if let Some(err) = &self.fail_present {
                 return Err(err.clone());
             }
+            if let Some(err) = self.fail_after_commit.clone() {
+                return present_with_evidence(
+                    output_id,
+                    submission_sequence,
+                    || Ok(()),
+                    || Err(err),
+                    || Ok(self.last_planes.clone()),
+                );
+            }
+            if let Some(err) = self.fail_plane_query.clone() {
+                return present_with_evidence(
+                    output_id,
+                    submission_sequence,
+                    || Ok(()),
+                    || {
+                        Ok(VblankStamp {
+                            sequence: 7,
+                            tv_sec: 1,
+                            tv_usec: 2,
+                            monotonic_time_ns: 1_000_002_000,
+                        })
+                    },
+                    || Err(err),
+                );
+            }
             if self.fail_plane_present
                 && planes
                     .iter()
@@ -2122,9 +2347,20 @@ mod tests {
             self.audit.lock().expect("audit").destroyed.push(fb);
         }
 
+        fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
+            if output_id == 1 {
+                self.probed
+            } else {
+                None
+            }
+        }
+
         fn reopen(&mut self) -> Result<(), BackendError> {
             if self.fail_reopen {
                 return Err(BackendError::Unavailable("reopen failed".to_string()));
+            }
+            if let Some(probed) = self.probed_after_reopen {
+                self.probed = Some(probed);
             }
             Ok(())
         }
@@ -2224,9 +2460,10 @@ mod tests {
         assert_eq!(completion.planes.len(), 3);
     }
     #[test]
-    fn absent_overlay_falls_back_to_full_system_composition() {
+    fn absent_overlay_is_rejected_for_engine_fallback() {
         let mut mock = MockKms::new();
         mock.overlay_formats.clear();
+        let audit = mock.audit.clone();
         let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
         let file = tempfile::tempfile().expect("temp file");
         file.set_len(64 * 4 * 48).expect("size");
@@ -2237,13 +2474,16 @@ mod tests {
             ),
             &[file.as_fd()],
         );
-        assert!(matches!(decision, BackendDecision::Presented(_)));
-        let completion = backend.last_flip().expect("flip evidence");
-        assert_eq!(completion.planes.len(), 1);
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
+        assert_eq!(audit.lock().expect("audit").present_calls, 0);
+        assert!(backend.last_flip().is_none());
     }
 
     #[test]
-    fn transparent_layer_on_xrgb_only_overlay_falls_back_without_committing() {
+    fn transparent_layer_on_xrgb_only_overlay_is_rejected_without_committing() {
         let mut mock = MockKms::new();
         mock.overlay_formats = vec![vec![FORMAT_XRGB8888]];
         let audit = mock.audit.clone();
@@ -2257,9 +2497,12 @@ mod tests {
             ),
             &[file.as_fd()],
         );
-        assert!(matches!(decision, BackendDecision::Presented(_)));
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
         let audit = audit.lock().expect("audit");
-        assert_eq!(audit.present_calls, 1, "only the fallback may commit");
+        assert_eq!(audit.present_calls, 0, "no plane commit may be attempted");
         assert!(
             !audit.allocations.iter().any(|(_, format, plane)| {
                 *plane == Some(PlaneType::Overlay) && *format == FORMAT_XRGB8888
@@ -2267,7 +2510,7 @@ mod tests {
             "transparent layer must not use an opaque XRGB overlay"
         );
         assert!(audit.destroyed.contains(&FramebufferId(100)));
-        assert_eq!(backend.last_flip().expect("flip").planes.len(), 1);
+        assert!(backend.last_flip().is_none());
     }
 
     #[test]
@@ -2316,7 +2559,10 @@ mod tests {
             &frame(PresentationPath::PlaneComposition, layers),
             &[file.as_fd()],
         );
-        assert!(matches!(decision, BackendDecision::Presented(_)));
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
         let audit = audit.lock().expect("audit");
         let overlays: Vec<FramebufferId> = audit
             .allocations
@@ -2327,12 +2573,12 @@ mod tests {
         assert_eq!(overlays.len(), 1, "second overlay never allocated");
         assert!(audit.destroyed.contains(&FramebufferId(100)));
         assert!(audit.destroyed.contains(&overlays[0]));
-        assert_eq!(audit.present_calls, 1);
-        assert_eq!(backend.last_flip().expect("flip").planes.len(), 1);
+        assert_eq!(audit.present_calls, 0);
+        assert!(backend.last_flip().is_none());
     }
 
     #[test]
-    fn fewer_overlays_than_trusted_layers_falls_back_and_cleans_up() {
+    fn fewer_overlays_than_trusted_layers_cleans_up_before_engine_fallback() {
         let mut mock = MockKms::new();
         mock.overlay_formats = vec![vec![FORMAT_ARGB8888]];
         let audit = mock.audit.clone();
@@ -2347,7 +2593,10 @@ mod tests {
             &frame(PresentationPath::PlaneComposition, layers),
             &[file.as_fd()],
         );
-        assert!(matches!(decision, BackendDecision::Presented(_)));
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
         let audit = audit.lock().expect("audit");
         let overlay = audit
             .allocations
@@ -2357,12 +2606,12 @@ mod tests {
             .expect("first overlay was allocated");
         assert!(audit.destroyed.contains(&FramebufferId(100)));
         assert!(audit.destroyed.contains(&overlay));
-        assert_eq!(audit.present_calls, 1);
-        assert_eq!(backend.last_flip().expect("flip").planes.len(), 1);
+        assert_eq!(audit.present_calls, 0);
+        assert!(backend.last_flip().is_none());
     }
 
     #[test]
-    fn present_rejected_plane_falls_back_to_full_system_composition() {
+    fn present_rejected_plane_is_rejected_for_engine_fallback() {
         let mut mock = MockKms::new();
         mock.fail_plane_present = true;
         let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
@@ -2375,8 +2624,11 @@ mod tests {
             ),
             &[file.as_fd()],
         );
-        assert!(matches!(decision, BackendDecision::Presented(_)));
-        assert_eq!(backend.last_flip().expect("flip").planes.len(), 1);
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
+        assert!(backend.last_flip().is_none());
     }
 
     #[test]
@@ -2421,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn plane_import_failure_falls_back_to_full_system_composition() {
+    fn plane_import_failure_is_rejected_for_engine_fallback() {
         let mut mock = MockKms::new();
         mock.fail_import = true;
         let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
@@ -2432,19 +2684,137 @@ mod tests {
             &frame(PresentationPath::PlaneComposition, layers),
             &[file.as_fd()],
         );
-        assert!(matches!(decision, BackendDecision::Presented(_)));
-    }
-
-    #[test]
-    fn direct_import_failure_is_rejected_not_presented() {
-        let mut mock = MockKms::new();
-        mock.fail_import = true;
-        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
-        let decision = backend.submit(&frame(PresentationPath::DirectScanout, Vec::new()), &[]);
         assert!(matches!(
             decision,
             BackendDecision::Rejected(Reason::Unsupported)
         ));
+    }
+
+    #[test]
+    fn direct_import_failure_is_rejected_for_engine_fallback() {
+        let mut mock = MockKms::new();
+        mock.fail_import = true;
+        let audit = mock.audit.clone();
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        let file = tempfile::tempfile().expect("temp file");
+        file.set_len(64 * 4 * 48).expect("size");
+        let decision = backend.submit(
+            &frame(PresentationPath::DirectScanout, Vec::new()),
+            &[file.as_fd()],
+        );
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
+        let audit = audit.lock().expect("audit");
+        assert_eq!(audit.present_calls, 0, "no implicit second commit");
+        assert!(audit.destroyed.is_empty());
+    }
+
+    #[test]
+    fn accepted_commit_with_flip_read_error_is_uncertain_and_keeps_framebuffer() {
+        let mut mock = MockKms::new();
+        mock.fail_after_commit = Some(BackendError::Io("DRM event read failed".to_string()));
+        let audit = mock.audit.clone();
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        let decision = backend.submit(&frame(PresentationPath::DirectScanout, Vec::new()), &[]);
+        assert!(matches!(decision, BackendDecision::Uncertain(_)));
+        let audit = audit.lock().expect("audit");
+        assert_eq!(
+            audit.present_calls, 1,
+            "only the accepted commit is attempted"
+        );
+        assert!(
+            audit.destroyed.is_empty(),
+            "a possibly scanning framebuffer must be retained"
+        );
+        assert!(backend.last_flip().is_none());
+    }
+
+    #[test]
+    fn accepted_commit_with_plane_query_error_is_uncertain_and_keeps_framebuffer() {
+        let mut mock = MockKms::new();
+        mock.fail_plane_query = Some(BackendError::Protocol(
+            "plane 35 properties unavailable".to_string(),
+        ));
+        let audit = mock.audit.clone();
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        let decision = backend.submit(&frame(PresentationPath::DirectScanout, Vec::new()), &[]);
+        assert!(matches!(decision, BackendDecision::Uncertain(_)));
+        let audit = audit.lock().expect("audit");
+        assert_eq!(
+            audit.present_calls, 1,
+            "only the accepted commit is attempted"
+        );
+        assert!(
+            audit.destroyed.is_empty(),
+            "a possibly scanning framebuffer must be retained"
+        );
+        assert!(backend.last_flip().is_none());
+    }
+
+    #[test]
+    fn production_present_stage_classifies_post_commit_flip_and_plane_failures() {
+        let flip = present_with_evidence(
+            1,
+            9,
+            || Ok(()),
+            || Err(BackendError::Io("DRM event read failed".to_string())),
+            || Ok(Vec::new()),
+        );
+        assert!(matches!(flip, Err(BackendError::CommitUnknown(_))));
+
+        let plane = present_with_evidence(
+            1,
+            9,
+            || Ok(()),
+            || {
+                Ok(VblankStamp {
+                    sequence: 7,
+                    tv_sec: 1,
+                    tv_usec: 2,
+                    monotonic_time_ns: 1_000_002_000,
+                })
+            },
+            || {
+                Err(BackendError::Protocol(
+                    "plane 35 properties unavailable".to_string(),
+                ))
+            },
+        );
+        assert!(matches!(plane, Err(BackendError::CommitUnknown(_))));
+    }
+
+    #[test]
+    fn missing_plane_properties_are_not_reported_as_plane_state() {
+        let info = DrmPlaneInfo {
+            plane_id: 35,
+            plane_type: PlaneType::Primary,
+            props: HashMap::new(),
+            formats: vec![FORMAT_XRGB8888],
+        };
+        assert!(plane_state_from_values(&info, &HashMap::new()).is_err());
+
+        let mut values: HashMap<&str, u64> = HashMap::new();
+        for name in [
+            "CRTC_ID", "FB_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W",
+            "CRTC_H",
+        ] {
+            values.insert(name, 1);
+        }
+        let state = plane_state_from_values(&info, &values).expect("complete state");
+        assert_eq!(state.plane_id, 35);
+        assert_eq!(state.fb_id, 1);
+        assert_eq!(state.crtc_id, 1);
+        assert!(plane_state_from_values(
+            &info,
+            &values
+                .iter()
+                .filter(|(name, _)| **name != "FB_ID")
+                .map(|(name, value)| (*name, *value))
+                .collect()
+        )
+        .is_err());
     }
 
     #[test]
@@ -2606,7 +2976,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_plane_composition_is_rejected_and_plane_write_failure_falls_back() {
+    fn multi_plane_composition_is_rejected_and_plane_write_failure_is_rejected() {
         let mut backend = DrmKmsBackend::new(
             Box::new(MockKms::new()),
             Arc::new(crate::model::SystemClock),
@@ -2726,6 +3096,7 @@ mod tests {
         ops: Vec<(u32, u32, u64)>,
         commits: usize,
         sequence: Option<Option<u64>>,
+        flags: Vec<u32>,
     }
 
     impl AtomicCommit for MockAtomic {
@@ -2734,9 +3105,10 @@ mod tests {
             0
         }
 
-        fn commit(&mut self, _flags: u32, submission_sequence: Option<u64>) -> c_int {
+        fn commit(&mut self, flags: u32, submission_sequence: Option<u64>) -> c_int {
             self.commits += 1;
             self.sequence = Some(submission_sequence);
+            self.flags.push(flags);
             0
         }
     }
@@ -2851,5 +3223,121 @@ mod tests {
         assert!(!plane_composition_capability(Some(&no_overlay)));
         let with_overlay = atomic_test_output(2, None);
         assert!(plane_composition_capability(Some(&with_overlay)));
+    }
+
+    struct FakeTargetHost {
+        xrgb: bool,
+        allocate: bool,
+        scanout: bool,
+        destroyed: Vec<FramebufferId>,
+    }
+
+    impl FakeTargetHost {
+        fn new(xrgb: bool, allocate: bool, scanout: bool) -> Self {
+            FakeTargetHost {
+                xrgb,
+                allocate,
+                scanout,
+                destroyed: Vec::new(),
+            }
+        }
+    }
+
+    impl CompositionTargetHost for FakeTargetHost {
+        fn primary_accepts_xrgb(&self, _output_id: u64) -> bool {
+            self.xrgb
+        }
+
+        fn allocate_composition_target(
+            &mut self,
+            _output_id: u64,
+            _width: u32,
+            _height: u32,
+        ) -> Result<FramebufferId, BackendError> {
+            if self.allocate {
+                Ok(FramebufferId(77))
+            } else {
+                Err(BackendError::Unsupported(
+                    "dumb target unavailable".to_string(),
+                ))
+            }
+        }
+
+        fn test_composition_target(
+            &mut self,
+            _output_id: u64,
+            _target: FramebufferId,
+            _width: u32,
+            _height: u32,
+        ) -> Result<(), BackendError> {
+            if self.scanout {
+                Ok(())
+            } else {
+                Err(BackendError::Unavailable(
+                    "target cannot scan out".to_string(),
+                ))
+            }
+        }
+
+        fn destroy_composition_target(&mut self, target: FramebufferId) {
+            self.destroyed.push(target);
+        }
+    }
+
+    #[test]
+    fn composition_target_verification_requires_usable_dumb_scanout_target() {
+        let mut no_target = FakeTargetHost::new(true, false, true);
+        assert!(!verify_composition_target(&mut no_target, 1, 64, 48));
+        assert!(no_target.destroyed.is_empty());
+
+        let mut no_scanout = FakeTargetHost::new(true, true, false);
+        assert!(!verify_composition_target(&mut no_scanout, 1, 64, 48));
+        assert_eq!(no_scanout.destroyed, vec![FramebufferId(77)]);
+
+        let mut usable = FakeTargetHost::new(true, true, true);
+        assert!(verify_composition_target(&mut usable, 1, 64, 48));
+        assert_eq!(usable.destroyed, vec![FramebufferId(77)]);
+
+        let mut no_xrgb = FakeTargetHost::new(false, true, true);
+        assert!(!verify_composition_target(&mut no_xrgb, 1, 64, 48));
+        assert!(no_xrgb.destroyed.is_empty());
+    }
+
+    #[test]
+    fn composition_target_test_uses_test_only_primary_scan_plan() {
+        let output = atomic_test_output(0, None);
+        let mut atomic = MockAtomic::default();
+        run_composition_target_test(&mut atomic, &output, FramebufferId(100), 64, 48)
+            .expect("target test commit");
+        assert_eq!(atomic.commits, 1);
+        assert_eq!(atomic.sequence, Some(None));
+        assert!(atomic
+            .flags
+            .iter()
+            .all(|flags| flags & DRM_MODE_ATOMIC_TEST_ONLY != 0));
+        assert!(atomic
+            .ops
+            .iter()
+            .any(|(object, _, value)| *object == 35 && *value == 100));
+    }
+
+    #[test]
+    fn drm_backend_exposes_reopened_probe_paths() {
+        let mut mock = MockKms::new();
+        let initial = ProbedPaths {
+            plane_composition: true,
+            full_system_composition: true,
+        };
+        let reopened = ProbedPaths {
+            plane_composition: true,
+            full_system_composition: false,
+        };
+        mock.probed = Some(initial);
+        mock.probed_after_reopen = Some(reopened);
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        assert_eq!(backend.probed_paths(1), Some(initial));
+        backend.set_session_enabled(false).expect("disable");
+        backend.set_session_enabled(true).expect("enable");
+        assert_eq!(backend.probed_paths(1), Some(reopened));
     }
 }

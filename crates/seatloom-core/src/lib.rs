@@ -23,8 +23,8 @@ pub mod write_gate;
 
 pub use backend::{
     BackendDecision, BackendError, BackendFrame, EvidenceBackend, FlipCompletion, FlipEvidence,
-    HeadlessBackend, PlaneState, PlaneType, PresentationBackend, QueuedBackend, RejectingBackend,
-    ScanoutStopEvidence, TrustedLayerDescriptor, VblankStamp,
+    HeadlessBackend, PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend,
+    RejectingBackend, ScanoutStopEvidence, TrustedLayerDescriptor, VblankStamp,
 };
 pub use capability::{Evidence, GateDecision, SpecStatus, Tier, TierSpec};
 pub use credential::{CredentialClaims, CredentialError, CredentialSigner};
