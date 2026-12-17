@@ -180,6 +180,133 @@ and the ready file follow the real routing state.
 - Redaction: no pixels, shader source, fd paths, credentials, window titles or
   other-Domain identifiers. Missing identifiers are `null`, never zero.
 
+## VT yield and return
+
+Switching the VT away from the Seat (for example `chvt 2`) sends libseat a
+session-disable event. If the scanout stop or session disable fails,
+`seatloomd` quarantines the Seat and every output instead of reporting
+`paused`:
+
+```text
+seatloomd: session disable: backend protocol failed: scanout stop commit failed (-13)
+seatloomd: session transition incomplete; keeping the Seat isolated (device_generation=1)
+```
+
+Returning to the VT (`chvt 1`) does not clear this state. `seat_status` shows
+`state: "quarantined"`, `input_sealed: true` and `quarantined_outputs: [1]`;
+the `SupportInfo` report (`seatloom-support --control-socket ... --json`)
+shows the same under `seat`, together with `seat.device_generation` and each
+output's `output_id`, `generation` and `capability_generation`. A producer
+submitting in this state gets:
+
+```text
+Error { reason: Unavailable, detail: Some("output generation is quarantined"), request_complete: true }
+```
+
+Recovery is explicit and happens on the control socket. A request is one
+frame: a 4-byte little-endian length followed by UTF-8 JSON, accepted only
+from the daemon's authority UID. `seatloom-support` reads the support report
+but has no subcommand for the recovery requests; send them with the session
+manager's control client.
+
+1. Before sending `device_reprobed: true` or releasing an output, have the
+   authorized session/device management path confirm that the seat session
+   and its VT are active for this Seat again and that the device was
+   returned and re-verified. With libseat the VT return arrives as a
+   session-enable event: `seatloomd` reopens the DRM device and re-probes
+   its KMS resources, modes and planes for every configured output; a
+   reopen or probe failure logs `seatloomd: session enable: ...` in the
+   daemon log and leaves the Seat isolated. The two control requests do not
+   prove hardware recovery: `seat_vt_resume` passes `device_reprobed` to the
+   lifecycle as the caller's assertion, and `reprobe_output` only advances
+   the named output's generation and releases its write gate. If session
+   enable failed or device/output recovery cannot be confirmed, keep the
+   Seat and outputs quarantined: do not send `device_reprobed: true` and do
+   not call `reprobe_output`. Stay isolated and use the deployment's
+   trusted recovery path (C-87/C-89): the system recovery page or Seat
+   system console when a safe surface can be proven, otherwise the
+   independently verified local Linux console or management entry; leave
+   `quarantined` only after device authority, login authority and
+   presentation are re-verified.
+
+2. Read `seat.device_generation`, `outputs[].output_id`,
+   `outputs[].generation` and `seat.quarantined_outputs`:
+
+   ```sh
+   seatloom-support --control-socket /run/seatloom/control.sock --json
+   ```
+
+3. Send `seat_vt_resume` with `device_reprobed: true` and a strictly newer
+   device generation, then send `reprobe_output` for each output still listed
+   in `quarantined_outputs`, using that output's own strictly newer
+   generation:
+
+   ```text
+   {"op":"seat_vt_resume","device_reprobed":true,"new_device_generation":2,"target":"recovering"}
+   {"op":"reprobe_output","output_id":1,"generation":2}
+   {"op":"reprobe_output","output_id":2,"generation":2}
+   ```
+
+`target` must be `greeter`, `locked` or `recovering`; another value returns
+`{"status":"err","error":"invalid"}`. When the Seat is `paused`,
+`device_reprobed: false` or a `new_device_generation` that is not newer moves
+it to `quarantined` and quarantines the outputs. A `reprobe_output`
+generation that is not newer than the output's current generation returns
+`{"status":"err","error":"invalid"}`.
+
+The lifecycle accepts `seat_vt_resume` only from `paused`. On the failed
+session-disable path above the Seat is already `quarantined`, so the call
+returns its current state without clearing any output: the trace records
+`seat_state` with `transition: "quarantined"`, `result: "rejected"`, and the
+same outputs remain in `quarantined_outputs`. If the Seat was `paused` and
+`seat_vt_resume` succeeds, the engine advances every output generation
+itself; read `outputs[].generation` again before deciding which outputs still
+need `reprobe_output`. A single `reprobe_output` releases only the named
+output (`{"status":"ok","credential":null}`); with multiple quarantined
+outputs, repeat it for each one using that output's current generation. The
+response to `seat_vt_resume` is a lifecycle step summary, not a status
+snapshot: its `quarantined_outputs` and `trace_events` fields are not live
+values, so confirm with `seat_status` or `SupportInfo`.
+
+Presentation recovery is an acceptance check per output, not the success of a
+control request:
+
+- After each `reprobe_output`, read `seat_status` and the `SupportInfo`
+  report. Confirm the requested output is gone from `quarantined_outputs` and
+  its `outputs[].generation` is the requested new generation. For example,
+  `primary` (`output_id: 1`) moving from generation 1 to 2 leaves `secondary`
+  (`output_id: 2`) listed at generation 1 until its own request succeeds.
+- A successful `reprobe_output` does not guarantee presentation. Submissions
+  carrying the old output or capability generation are refused as
+  `Unavailable` (`generation stale`), and an in-flight old-generation flip is
+  discarded. Have the producer or client compositor re-query the current
+  outputs and capabilities (or reconnect) and submit a new first frame for
+  each recovered output.
+- In `TraceDump`, require `frame_presented` for the same `output_id` and the
+  new `output_generation` (`result: "presented"`, `transition:
+  "flip_confirmed"`; the DRM backend records `evidence_kind: "hardware_flip"`).
+  A headless run is a control-plane check, not physical display evidence.
+- Record recovery as incomplete if any output remains in
+  `quarantined_outputs` or an output has no new-generation `frame_presented`
+  event. The Seat `state` can remain `quarantined` in this build;
+  presentation recovery is judged by these per-output checks, not by `state`.
+
+Diagnostic fields to read:
+
+- `seat_status`: `state`, `input_sealed`, `quarantined_outputs`,
+  `trace_events`.
+- `SupportInfo`: `seat.state`, `seat.device_generation`, `seat.input_sealed`,
+  `seat.quarantined_outputs`, `outputs[].output_id`, `outputs[].generation`.
+- `TraceDump`: `output_quarantined` (`output_id`, `output_generation`,
+  `transition: "quarantined"`, `result: "quarantined"`), the refused
+  `seat_state` (`transition: "quarantined"`, `result: "rejected"`),
+  `output_reprobed` (`output_id`, `output_generation`,
+  `transition: "authorized"`, `result: "ok"`), and `frame_presented`
+  (`output_id`, `output_generation`, `result: "presented"`,
+  `evidence_kind: "hardware_flip"` on DRM). These lifecycle events leave
+  `reason_code` `null`; use `event_name`, `transition`, `result` and the
+  output generation.
+
 ## Measurement report
 
 `seatloom-core` computes a deterministic presentation report over the
