@@ -961,11 +961,13 @@ fn a_generation_change_requires_a_fresh_snapshot_before_presenting() {
         .settlement(request)
         .is_some_and(|value| value.presented()));
 
-    let response = harness.control(ControlRequest::SeatControlPlaneLost {
-        safe_state_proven: false,
+    let output_id = session.outputs()[0].view.output_id;
+    let response = harness.control(ControlRequest::QuarantineOutput {
+        output_id,
+        reason: "stop_scan_unproven".to_string(),
     });
     assert!(
-        matches!(response, ControlResponse::Seat { .. }),
+        matches!(response, ControlResponse::Ok { .. }),
         "{response:?}"
     );
 
@@ -983,7 +985,6 @@ fn a_generation_change_requires_a_fresh_snapshot_before_presenting() {
         "a quarantined output must not present"
     );
 
-    let output_id = session.outputs()[0].view.output_id;
     let response = harness.control(ControlRequest::ReprobeOutput {
         output_id,
         generation: 2,

@@ -294,6 +294,19 @@ impl TicketLedger {
             .map(|frame| frame.tickets.as_slice())
     }
 
+    /// Copy readers are settled only when every copy ticket across every
+    /// frame is explicitly released. An open, in-flight or quarantined copy
+    /// ticket keeps the old generation's copies unsettled.
+    pub fn copies_settled(&self) -> bool {
+        self.frames.values().all(|frame| {
+            frame
+                .tickets
+                .iter()
+                .filter(|ticket| ticket.consumer_kind == ConsumerKind::Copy)
+                .all(|ticket| ticket.status == TicketStatus::Released)
+        })
+    }
+
     pub fn first_ticket_for_frame(&self, frame_id: u64) -> Option<u64> {
         self.frames
             .get(&frame_id)
@@ -623,6 +636,31 @@ mod tests {
             ledger.settle_reader(9_999, ReaderEvidence::ScanoutComplete, 7, 26),
             SettleOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn copies_settled_requires_every_copy_reader_to_be_released() {
+        let mut ledger = TicketLedger::new();
+        let tickets = ledger
+            .accept_frame(meta(1), &[ConsumerKind::Copy, ConsumerKind::Scanout], 10)
+            .expect("accept");
+        assert!(
+            !ledger.copies_settled(),
+            "an open copy reader leaves the old generation's copies unsettled"
+        );
+        let copy = tickets[0].ticket_id;
+        let scanout = tickets[1].ticket_id;
+        // Releasing a different reader does not settle the copy obligation.
+        assert!(matches!(
+            ledger.settle_reader(scanout, ReaderEvidence::ScanoutComplete, 7, 11),
+            SettleOutcome::Settled { .. }
+        ));
+        assert!(!ledger.copies_settled());
+        assert!(matches!(
+            ledger.settle_reader(copy, ReaderEvidence::CopyComplete, 7, 12),
+            SettleOutcome::Settled { .. }
+        ));
+        assert!(ledger.copies_settled());
     }
 
     #[test]

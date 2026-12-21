@@ -400,7 +400,19 @@ fn main() {
                                 |engine, output_id| {
                                     engine.stop_output_scanout(output_id).map(|_| ())
                                 },
-                                |engine, enabled| engine.set_session_enabled(enabled),
+                                |engine, enabled| {
+                                    let backend = engine.backend_handle();
+                                    if enabled {
+                                        engine.begin_session_enable().run(&backend)
+                                    } else {
+                                        let epoch = engine.session_enable_epoch();
+                                        engine
+                                            .claim_session_disable(epoch)
+                                            .map_or(Ok(()), |transition| {
+                                                transition.run(&backend)
+                                            })
+                                    }
+                                },
                             );
                             if !outcome.healthy {
                                 eprintln!(
@@ -756,18 +768,28 @@ mod tests {
 
         fn recover(&mut self, next: ProbedPaths) {
             *self.next_probed.lock().expect("next probe") = next;
+            let backend_disable = self.engine.backend_handle();
             let disabled = apply_session_event(
                 &mut self.engine,
                 SessionEvent::Disabled,
                 |engine, output_id| engine.stop_output_scanout(output_id).map(|_| ()),
-                |engine, enabled| engine.set_session_enabled(enabled),
+                move |engine, _| {
+                    let epoch = engine.session_enable_epoch();
+                    engine
+                        .claim_session_disable(epoch)
+                        .map_or(Ok(()), |transition| transition.run(&backend_disable))
+                },
             );
             assert!(disabled.healthy, "session disable must pause cleanly");
+            let backend_enable = self.engine.backend_handle();
             let enabled = apply_session_event(
                 &mut self.engine,
                 SessionEvent::Enabled,
                 |engine, output_id| engine.stop_output_scanout(output_id).map(|_| ()),
-                |engine, enabled| engine.set_session_enabled(enabled),
+                move |engine, _| {
+                    let transition = engine.begin_session_enable();
+                    transition.run(&backend_enable)
+                },
             );
             assert!(enabled.healthy, "session enable must recover");
             assert!(enabled.device_reprobed);

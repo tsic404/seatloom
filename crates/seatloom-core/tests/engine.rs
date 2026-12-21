@@ -847,6 +847,36 @@ fn submit_presents_and_releases_buffer_after_ticket_settlement() {
 }
 
 #[test]
+fn sealed_effects_refuse_new_frames_and_activations() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let mut h = Harness::new(Box::new(HeadlessBackend::new(clock)));
+    h.hello();
+    let conn = h.activate_current();
+    let (buffer_id, buffer_generation) = h.register_buffer_on(conn);
+
+    let pause_generation = h.engine.seal_effects();
+    assert!(pause_generation > 0);
+    assert!(h.engine.effects_sealed());
+
+    let outcome = h.submit_on(conn, 1, buffer_id, buffer_generation);
+    assert_eq!(error_reason(&outcome), Some(Reason::Unavailable));
+    assert_eq!(outcome.out.len(), 1, "a sealed frame is refused once");
+    assert!(matches!(outcome.out[0].message, Message::Error(_)));
+
+    // A freshly negotiated connection with a valid credential also cannot
+    // activate while effects remain sealed.
+    let clock_two = Arc::new(ManualClock::new(NOW));
+    let mut h_two = Harness::new(Box::new(HeadlessBackend::new(clock_two)));
+    h_two.hello();
+    let credential = h_two.credential_for(PID, START, DOMAIN);
+    h_two.engine.seal_effects();
+    let activated = h_two.activate_on(h_two.conn, credential);
+    assert_eq!(error_reason(&activated), Some(Reason::Unavailable));
+    assert!(activated.close, "sealed activation closes the connection");
+    assert!(matches!(activated.out[0].message, Message::Error(_)));
+}
+
+#[test]
 fn submit_validates_generations_damage_fence_and_queue() {
     let clock = Arc::new(ManualClock::new(NOW));
     let mut h = Harness::new(Box::new(HeadlessBackend::new(clock)));
