@@ -478,6 +478,37 @@ impl SeatLifecycle {
         step
     }
 
+    /// Rotate only the Greeter's form input challenge.
+    ///
+    /// This is the recovery step after a pre-authentication termination: it
+    /// stays in `Greeter`, does not touch the authentication attempt
+    /// generation, does not seal or open ordinary input, and requires the
+    /// expected Seat generation as well as a still-current old input
+    /// challenge. Any other state or binding returns an invalid step without
+    /// mutating the Seat.
+    pub fn rotate_greeter_challenge(
+        &mut self,
+        expected_seat_generation: u32,
+        challenge_current: bool,
+    ) -> LifecycleStep {
+        if self.state != SeatState::Greeter {
+            return self.invalid(LifecycleReason::InvalidState);
+        }
+        if self.effects_sealed
+            || self.seat_generation != expected_seat_generation
+            || !challenge_current
+        {
+            return self.invalid(LifecycleReason::StaleGeneration);
+        }
+        let previous = self.state;
+        let mut step = self.step(previous);
+        self.challenge_generation += 1;
+        step.requires_trusted_ui = true;
+        step.create_challenge = true;
+        step.challenge_generation = Some(self.challenge_generation);
+        step
+    }
+
     /// Authentication service lost or outcome indeterminate: clean the
     /// attempt and enter recovery rather than accepting late results.
     pub fn auth_indeterminate(&mut self) -> LifecycleStep {

@@ -1,8 +1,11 @@
+use std::io::BufRead;
 use std::os::unix::net::UnixStream;
-use std::process;
+use std::process::{self, Command, Stdio};
 
-use nix::unistd::getuid;
-use seatloom_core::{OutputConfig, SeatConfig};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::{getgid, getuid, Pid};
+use seatloom_core::{Inbound, IssueRequest, OutputConfig, PeerIdentity, SeatConfig};
+use seatloom_protocol::{ActivateProducer, Hello, Message, VersionRange};
 use seatloom_sdk::{Client, ConnectOptions, EventKind, SdkError};
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 use seatloomd::proc::{process_start_time, process_uid, verify_process_instance};
@@ -246,8 +249,8 @@ fn control_drives_trusted_ui_lifecycle_quarantine_and_trace() {
         other => panic!("expected route, got {other:?}"),
     }
 
-    // VT yield with full proof pauses; resume requires a newer device
-    // generation and never opens ordinary input directly.
+    // VT handoff is not part of this narrowed production entry and must
+    // report unavailable without changing the Seat state.
     let response = control_call(
         &mut stream,
         ControlRequest::SeatVtYield {
@@ -255,10 +258,7 @@ fn control_drives_trusted_ui_lifecycle_quarantine_and_trace() {
             stop_scan_proven: true,
         },
     );
-    match response {
-        ControlResponse::Seat { state, .. } => assert_eq!(state, "paused"),
-        other => panic!("expected seat, got {other:?}"),
-    }
+    assert!(matches!(response, ControlResponse::Err { error } if error == "unavailable"));
     let response = control_call(
         &mut stream,
         ControlRequest::SeatVtResume {
@@ -267,10 +267,7 @@ fn control_drives_trusted_ui_lifecycle_quarantine_and_trace() {
             target: "greeter".to_string(),
         },
     );
-    match response {
-        ControlResponse::Seat { state, .. } => assert_eq!(state, "greeter"),
-        other => panic!("expected seat, got {other:?}"),
-    }
+    assert!(matches!(response, ControlResponse::Err { error } if error == "unavailable"));
 
     let response = control_call(&mut stream, ControlRequest::TraceDump);
     match response {
@@ -281,4 +278,142 @@ fn control_drives_trusted_ui_lifecycle_quarantine_and_trace() {
         }
         other => panic!("expected trace, got {other:?}"),
     }
+}
+
+#[test]
+fn credential_bound_to_a_real_child_process_activates_that_peer() {
+    let fixture = fixture(getuid().as_raw());
+    let mut control = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    assert!(matches!(
+        control_call(
+            &mut control,
+            ControlRequest::GrantLogin {
+                login_instance: 1,
+                login_generation: 1,
+                domain: 1,
+                seat: 1,
+                uid: getuid().as_raw(),
+                authorized_outputs: None,
+            },
+        ),
+        ControlResponse::Ok { .. }
+    ));
+
+    let mut shell = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("sleep 30 & echo $!; wait")
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn session agent");
+    let mut output = std::io::BufReader::new(shell.stdout.take().expect("shell stdout"));
+    let mut line = String::new();
+    output.read_line(&mut line).expect("read child pid");
+    let child_pid: u32 = line.trim().parse().expect("child pid");
+    let child_start = process_start_time(child_pid).expect("child start time");
+    let uid = getuid().as_raw();
+    let gid = getgid().as_raw();
+    assert_eq!(process_uid(child_pid), Some(uid));
+
+    let engine = fixture.handle.engine();
+    let peer = PeerIdentity {
+        pid: child_pid,
+        uid,
+        gid,
+        start_time: Some(child_start),
+    };
+    let first = engine.lock().expect("engine").open_connection(peer);
+    let hello = Message::Hello(Hello {
+        versions: vec![VersionRange {
+            major: 1,
+            minor_min: 0,
+            minor_max: 2,
+        }],
+        required: vec!["buffer.v1".to_string()],
+        optional: Vec::new(),
+    });
+    {
+        let mut engine = engine.lock().expect("engine");
+        let welcome = engine.handle(
+            first,
+            Inbound {
+                message: hello.clone(),
+                request_id: 1,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(matches!(welcome.out[0].message, Message::Welcome(_)));
+    }
+    let wrong = engine
+        .lock()
+        .expect("engine")
+        .issue_credential(IssueRequest {
+            login_instance: 1,
+            login_generation: 1,
+            process_pid: process::id(),
+            process_start_time: process_start_time(process::id()).expect("test start"),
+            role: 1,
+            purpose: 1,
+            domain: 1,
+            seat: 1,
+        })
+        .expect("credential for the wrong process");
+    let rejected = engine.lock().expect("engine").handle(
+        first,
+        Inbound {
+            message: Message::ActivateProducer(ActivateProducer { credential: wrong }),
+            request_id: 2,
+            generation: 0,
+            fds: Vec::new(),
+        },
+    );
+    assert!(rejected.close, "a mismatched peer must be refused");
+    assert!(matches!(rejected.out[0].message, Message::Error(_)));
+
+    let second = engine.lock().expect("engine").open_connection(peer);
+    {
+        let mut engine = engine.lock().expect("engine");
+        let welcome = engine.handle(
+            second,
+            Inbound {
+                message: hello,
+                request_id: 1,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(matches!(welcome.out[0].message, Message::Welcome(_)));
+    }
+    let credential = engine
+        .lock()
+        .expect("engine")
+        .issue_credential(IssueRequest {
+            login_instance: 1,
+            login_generation: 1,
+            process_pid: child_pid,
+            process_start_time: child_start,
+            role: 1,
+            purpose: 1,
+            domain: 1,
+            seat: 1,
+        })
+        .expect("credential for the child");
+    let accepted = engine.lock().expect("engine").handle(
+        second,
+        Inbound {
+            message: Message::ActivateProducer(ActivateProducer { credential }),
+            request_id: 2,
+            generation: 0,
+            fds: Vec::new(),
+        },
+    );
+    assert!(!accepted.close, "the child peer must activate");
+    assert!(matches!(
+        accepted.out[0].message,
+        Message::ProducerActive(_)
+    ));
+
+    let _ = kill(Pid::from_raw(child_pid as i32), Signal::SIGKILL);
+    let _ = shell.kill();
+    let _ = shell.wait();
 }

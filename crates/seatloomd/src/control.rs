@@ -68,6 +68,18 @@ pub enum ControlRequest {
         safe_state_proven: bool,
     },
     SeatControlPlaneRestored,
+    /// Privileged display-manager action: seal input, show the lock surface
+    /// and bind a fresh unlock challenge only after trusted coverage.
+    DisplayLock,
+    /// Privileged display-manager action: return to the Greeter and end the
+    /// current session through the display manager.
+    DisplayLogout,
+    /// Privileged managed-platform VT entry. Low-level `SeatVtYield` stays
+    /// refused as `managed`; this request enters the live managed barrier.
+    DisplayVtYield {
+        trusted_coverage_proven: bool,
+        stop_scan_proven: bool,
+    },
     TrustedLayerShow {
         output_id: u64,
         kind: String,
@@ -104,6 +116,16 @@ pub enum ControlRequest {
     TrustedInputPoll,
 }
 
+/// One Seat in a batch status response. It carries only the opaque reference,
+/// its current generation and the C-87 state; retired history is deliberately
+/// absent until the architecture decision for removal lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatRecord {
+    pub seat_id: u64,
+    pub seat_generation: u32,
+    pub state: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ControlResponse {
@@ -111,10 +133,15 @@ pub enum ControlResponse {
         credential: Option<Vec<u8>>,
     },
     Seat {
+        seat_id: u64,
+        seat_generation: u32,
         state: String,
         input_sealed: bool,
         quarantined_outputs: Vec<u64>,
         trace_events: usize,
+    },
+    Seats {
+        seats: Vec<SeatRecord>,
     },
     Layer {
         layer_id: u64,
@@ -210,6 +237,31 @@ pub fn write_request<W: Write>(writer: &mut W, request: &ControlRequest) -> io::
     write_frame(writer, &body)
 }
 
+/// Write one framed request carrying the target Seat id and generation. The
+/// supervisor envelope is flat (`seat_id`/`seat_generation`); requests that
+/// already carry a seat target keep their own fields and must agree with it.
+pub fn write_request_with_seat<W: Write>(
+    writer: &mut W,
+    seat_id: u64,
+    seat_generation: u32,
+    request: &ControlRequest,
+) -> io::Result<()> {
+    let mut value = serde_json::to_value(request)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        if !object.contains_key("seat") && !object.contains_key("seat_id") {
+            object.insert("seat_id".to_string(), serde_json::json!(seat_id));
+        }
+        object.insert(
+            "seat_generation".to_string(),
+            serde_json::json!(seat_generation),
+        );
+    }
+    let body = serde_json::to_vec(&value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    write_frame(writer, &body)
+}
+
 /// Read one framed response. `Ok(None)` means the peer closed the stream.
 pub fn read_response<R: Read>(reader: &mut R) -> io::Result<Option<ControlResponse>> {
     let Some(body) = read_frame(reader)? else {
@@ -228,6 +280,42 @@ pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<ControlRequest
     serde_json::from_slice(&body)
         .map(Some)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+}
+
+/// Target Seat carried in the supervisor envelope alongside a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeatTarget {
+    pub seat_id: u64,
+    pub seat_generation: u32,
+}
+
+/// Read one framed request together with its optional supervisor seat target.
+/// The envelope fields are read separately from the request so the handler can
+/// verify the target Seat and generation before acting on a request.
+pub fn read_request_with_seat<R: Read>(
+    reader: &mut R,
+) -> io::Result<Option<(ControlRequest, Option<SeatTarget>)>> {
+    let Some(body) = read_frame(reader)? else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let seat = match (
+        value.get("seat_id").and_then(|v| v.as_u64()),
+        value
+            .get("seat_generation")
+            .and_then(|v| v.as_u64())
+            .and_then(|generation| u32::try_from(generation).ok()),
+    ) {
+        (Some(seat_id), Some(seat_generation)) => Some(SeatTarget {
+            seat_id,
+            seat_generation,
+        }),
+        _ => None,
+    };
+    let request: ControlRequest = serde_json::from_value(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    Ok(Some((request, seat)))
 }
 
 /// Write one framed response.

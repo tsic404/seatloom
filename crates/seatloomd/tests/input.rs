@@ -535,16 +535,9 @@ fn revoked_or_replaced_challenges_never_release_queued_trusted_input() {
     #[derive(Clone, Copy)]
     enum Revocation {
         Unlock,
-        VtYield,
-        VtResumeReplaced,
         Quarantine,
     }
-    for revocation in [
-        Revocation::Unlock,
-        Revocation::VtYield,
-        Revocation::VtResumeReplaced,
-        Revocation::Quarantine,
-    ] {
+    for revocation in [Revocation::Unlock, Revocation::Quarantine] {
         let fixture = fixture();
         let client = connect_client(&fixture, false);
         present_first_frame(&client);
@@ -578,30 +571,6 @@ fn revoked_or_replaced_challenges_never_release_queued_trusted_input() {
                     challenge_current: true,
                 },
             ),
-            Revocation::VtYield => control_call(
-                &mut stream,
-                ControlRequest::SeatVtYield {
-                    trusted_coverage_proven: true,
-                    stop_scan_proven: true,
-                },
-            ),
-            Revocation::VtResumeReplaced => {
-                let _ = control_call(
-                    &mut stream,
-                    ControlRequest::SeatVtYield {
-                        trusted_coverage_proven: true,
-                        stop_scan_proven: true,
-                    },
-                );
-                control_call(
-                    &mut stream,
-                    ControlRequest::SeatVtResume {
-                        device_reprobed: true,
-                        new_device_generation: 2,
-                        target: "locked".to_string(),
-                    },
-                )
-            }
             Revocation::Quarantine => {
                 let _ = control_call(&mut stream, ControlRequest::SeatGpuReset);
                 control_call(&mut stream, ControlRequest::SeatStatus)

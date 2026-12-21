@@ -376,6 +376,10 @@ impl GreeterView {
         self.rescue_available = available;
     }
 
+    pub fn rescue_available(&self) -> bool {
+        self.rescue_available
+    }
+
     /// Reset the transient form to the empty account step without touching the
     /// persistent challenge. Called when a dependency or authentication result
     /// retires the current attempt.
@@ -743,6 +747,138 @@ impl GreeterView {
         None
     }
 
+    pub fn frame(&self) -> GreeterFrame {
+        GreeterFrame::from_view(self)
+    }
+
+    pub fn layout(&self, width: u32, height: u32) -> GreeterLayout {
+        self.frame().layout(width, height)
+    }
+
+    pub fn render(&self, width: u32, height: u32) -> OwnedSurface {
+        self.frame().render(width, height)
+    }
+}
+
+/// Read-only drawing input for one Greeter frame.
+///
+/// The frame carries only bounded presentation facts: it never holds the
+/// secret text and exposes no way to edit or submit the form. A caller may
+/// render it after releasing the authority lock that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GreeterFrame {
+    phase: GreeterPhase,
+    notice: GreeterNotice,
+    purpose: GreeterPurpose,
+    step: GreeterStep,
+    focus: GreeterFocus,
+    account: String,
+    secret_len: usize,
+    can_submit: bool,
+    account_candidates: Vec<AccountCandidate>,
+    selector_visible: bool,
+    selected_display_name: Option<String>,
+    network: NetworkState,
+    rescue_available: bool,
+    osk_available: bool,
+}
+
+impl GreeterFrame {
+    fn from_view(view: &GreeterView) -> Self {
+        GreeterFrame {
+            phase: view.phase,
+            notice: view.notice,
+            purpose: view.purpose,
+            step: view.step,
+            focus: view.focus,
+            account: view.account.clone(),
+            secret_len: view.secret.len(),
+            can_submit: view.can_submit(),
+            account_candidates: view.account_candidates.clone(),
+            selector_visible: view.selector_visible(),
+            selected_display_name: view
+                .selected_account()
+                .map(|candidate| candidate.display_name.clone()),
+            network: view.network,
+            rescue_available: view.rescue_available,
+            osk_available: view.osk_available,
+        }
+    }
+
+    pub fn phase(&self) -> GreeterPhase {
+        self.phase
+    }
+
+    pub fn notice(&self) -> GreeterNotice {
+        self.notice
+    }
+
+    pub fn purpose(&self) -> GreeterPurpose {
+        self.purpose
+    }
+
+    pub fn step(&self) -> GreeterStep {
+        self.step
+    }
+
+    pub fn focus(&self) -> GreeterFocus {
+        self.focus
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn secret_len(&self) -> usize {
+        self.secret_len
+    }
+
+    pub fn can_submit(&self) -> bool {
+        self.can_submit
+    }
+
+    pub fn account_candidates(&self) -> &[AccountCandidate] {
+        &self.account_candidates
+    }
+
+    pub fn selector_visible(&self) -> bool {
+        self.selector_visible
+    }
+
+    pub fn selected_display_name(&self) -> Option<&str> {
+        self.selected_display_name.as_deref()
+    }
+
+    pub fn network_state(&self) -> NetworkState {
+        self.network
+    }
+
+    pub fn rescue_available(&self) -> bool {
+        self.rescue_available
+    }
+
+    pub fn osk_available(&self) -> bool {
+        self.osk_available
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.notice == GreeterNotice::LoginUnavailable {
+            return "LOGIN UNAVAILABLE";
+        }
+        match self.phase {
+            GreeterPhase::Ready if self.purpose == GreeterPurpose::Unlock => {
+                "LOCKED - SIGN IN TO UNLOCK"
+            }
+            GreeterPhase::Ready => "",
+            GreeterPhase::Authenticating => "VERIFYING IDENTITY",
+            GreeterPhase::Preparing => "PREPARING DESKTOP",
+            GreeterPhase::Failed => "LOGIN FAILED",
+            GreeterPhase::Cancelled => "CANCELLED",
+            GreeterPhase::Unavailable => "LOGIN UNAVAILABLE",
+            GreeterPhase::InsufficientViewport => "DISPLAY TOO SMALL",
+        }
+    }
+
     pub fn layout(&self, width: u32, height: u32) -> GreeterLayout {
         if width < MIN_WIDTH || height < MIN_STATUS_HEIGHT {
             return GreeterLayout {
@@ -825,7 +961,7 @@ impl GreeterView {
         let inner_width = card_width.saturating_sub(48);
         let status_y = card_y + 12;
         let network_y = status_y + 28;
-        let selector = self.selector_visible().then_some(Rect {
+        let selector = self.selector_visible.then_some(Rect {
             x: inner_x,
             y: network_y + 24,
             width: inner_width,
@@ -989,9 +1125,7 @@ impl GreeterView {
                     &mut surface,
                     selector,
                     "ACCOUNT",
-                    self.selected_account()
-                        .map(|candidate| candidate.display_name.as_str())
-                        .unwrap_or(""),
+                    self.selected_display_name.as_deref().unwrap_or(""),
                     self.focus == GreeterFocus::Selector,
                     None,
                 );
@@ -1019,7 +1153,7 @@ impl GreeterView {
                     "PASSWORD",
                     "",
                     self.focus == GreeterFocus::Secret,
-                    Some(self.secret.len()),
+                    Some(self.secret_len),
                 );
                 draw_button(
                     &mut surface,
