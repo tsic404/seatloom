@@ -484,12 +484,18 @@ than the demo binary, because they need the daemon lifecycle.
   redacted trace), `system` (Seat coordinator), `render` (CPU system
   composition), `drm` (libdrm/KMS atomic backend and evidence), `session`
   (libseat VT/logind handoff) and `input_device` (libinput source).
+- `crates/seatloom-domain-host` — managed LUWE domain host boundary: host
+  generation and supervision state, per-login Wayland/X11 endpoint
+  publication and real protocol listener wire handling, X07 bridge admission
+  and task gate, and the C-R8/Q protected endpoint/launch association plane.
 - `crates/seatloom-sdk` — producer client: request IDs, event delivery in
   queue or callback mode, FD handling and the 64 outstanding request limit.
 - `crates/seatloomd` — the daemon: `SOCK_SEQPACKET` producer endpoint,
-  protected `SOCK_STREAM` control endpoint, process-identity proof checks, the
-  `seatloomd` and `seatloom-support` binaries, and the support entry
-  (`support_info`, `package`).
+  protected `SOCK_STREAM` control channels (supervisor, host and session),
+  process-identity proof checks, the
+  `seatloomd`, `seatloom-domain-host` and `seatloom-support` binaries, and the
+  support entry (`support_info`, `package`), plus the managed-domain control
+  surface (`domain`).
 - `crates/seatloom-example-producer` — minimal third-party Buffer-only
   producer (supervisor + child).
 - `crates/seatloom-example-compositor` — reference client compositor on the

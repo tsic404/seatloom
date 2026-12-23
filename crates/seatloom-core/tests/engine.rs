@@ -262,6 +262,11 @@ impl Harness {
             color_space: Some("srgb".to_string()),
             transfer_function: Some("srgb".to_string()),
             transform: Some(0),
+            host_generation: None,
+            launch_id: None,
+            window: None,
+            view: None,
+            host_hit_revision: None,
         })
     }
 
@@ -567,6 +572,7 @@ fn activation_rejects_expiry_bad_binding_and_bad_signature() {
             issued_at_ns: NOW,
             expires_at_ns: NOW + 30_000_000_000,
             nonce: [9u8; 16],
+            renderer_generation: 1,
         };
         overrides(&mut claims);
         h.engine

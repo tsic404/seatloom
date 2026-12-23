@@ -309,6 +309,12 @@ impl TlvWriter {
         }
     }
 
+    pub fn optional_bytes(&mut self, tag: u16, value: Option<&[u8]>) {
+        if let Some(value) = value {
+            self.push(tag, false, Value::Bytes(value.to_vec()));
+        }
+    }
+
     pub fn nested(&mut self, tag: u16, fields: Vec<Tlv>) {
         self.push(tag, true, Value::Nested(fields));
     }
@@ -490,6 +496,14 @@ impl TlvReader {
     pub fn optional_u64(&self, tag: u16) -> Result<Option<u64>, WireError> {
         match self.find_optional(tag) {
             Some(Value::U64(value)) => Ok(Some(*value)),
+            Some(_) => Err(WireError::WrongType(tag)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn optional_bytes(&self, tag: u16) -> Result<Option<&[u8]>, WireError> {
+        match self.find_optional(tag) {
+            Some(Value::Bytes(value)) => Ok(Some(value)),
             Some(_) => Err(WireError::WrongType(tag)),
             None => Ok(None),
         }

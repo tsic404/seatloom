@@ -228,6 +228,11 @@ fn samples() -> Vec<Message> {
             color_space: Some("srgb".to_string()),
             transfer_function: Some("srgb".to_string()),
             transform: Some(0),
+            host_generation: Some([7u8; 16]),
+            launch_id: Some([9u8; 16]),
+            window: Some(77),
+            view: Some(88),
+            host_hit_revision: Some(5),
         }),
         Message::Accepted(Accepted {
             event_id: 5,

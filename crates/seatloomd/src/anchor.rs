@@ -4483,16 +4483,10 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
 }
 
 pub fn pidfd_is_alive(pidfd: RawFd) -> bool {
-    let result = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_pidfd_send_signal,
-            pidfd,
-            0 as nix::libc::c_int,
-            std::ptr::null::<nix::libc::siginfo_t>(),
-            0u32,
-        )
-    };
-    result == 0
+    matches!(
+        crate::proc::pidfd_observe(pidfd),
+        crate::proc::PidfdObservation::Alive
+    )
 }
 
 pub fn pidfd_process(pidfd: RawFd) -> io::Result<u32> {
@@ -5502,6 +5496,11 @@ mod tests {
             "anchor_executable": "/usr/local/bin/seatloomd",
             "anchor_entry": "session-bootstrap",
             "user_session_entry": "/usr/libexec/luwe-session",
+            "domain_host_executable": "/usr/libexec/seatloom-domain-host",
+            "domain_host_display_min": 100,
+            "domain_host_display_max": 999,
+            "domain_host_attach_timeout_ms": 5000,
+            "domain_host_stop_timeout_ms": 2000,
             "seat_unit_template": "seatloom-session-anchor@%i.service",
             "service_account": "seatloom",
             "service_uid": service_uid,

@@ -12,6 +12,8 @@ pub mod composition;
 pub mod control;
 pub mod deployment;
 pub mod display_manager;
+pub mod domain;
+pub mod domain_supervision;
 pub mod effect;
 pub mod logind;
 pub mod managed;

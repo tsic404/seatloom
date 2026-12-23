@@ -20,6 +20,7 @@ fn daemon(dir: &TempDir) -> seatloomd::DaemonHandle {
             outputs: vec![OutputConfig::standard("primary", 640, 480)],
         },
         authority_uid: getuid().as_raw(),
+        trusted_supervisor: None,
     })
     .expect("daemon starts")
 }
@@ -130,6 +131,7 @@ fn default_startup_composition_presents_non_dmabuf_producer_frame() {
                 outputs,
             },
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         },
         Box::new(backend),
     )

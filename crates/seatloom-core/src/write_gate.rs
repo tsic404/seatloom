@@ -25,6 +25,8 @@ pub enum QuarantineReason {
 pub enum WriteGateError {
     #[error("output generation is quarantined")]
     OutputQuarantined,
+    #[error("ordinary candidates are withdrawn while no current renderer is approved")]
+    CandidateRevoked,
     #[error("ordinary frame cannot use direct scanout while trusted UI is visible")]
     TrustedDirectScanout,
     #[error("trusted UI cannot be proven on hardware plane composition")]

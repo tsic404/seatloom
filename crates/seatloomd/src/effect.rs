@@ -525,6 +525,7 @@ pub struct SeatEffectCommitter {
     jobs: Arc<Mutex<JobRegistry>>,
     gate: Arc<StartGate>,
     authority: Arc<RevocationAuthority>,
+    domain_hosts: Option<crate::domain::SharedDomainHosts>,
     owner_token: Option<u64>,
     /// Serializes a PAM segment's freshness check and side effect with
     /// cancel/seal, without holding the Engine lock across PAM calls.
@@ -547,6 +548,8 @@ pub struct SeatEffectCommitter {
     before_frame_rasterize: Option<RasterizeHook>,
     #[cfg(test)]
     before_backend_submit: Option<RasterizeHook>,
+    #[cfg(test)]
+    before_domain_revoke: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     test_clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
@@ -590,6 +593,7 @@ impl SeatEffectCommitter {
             gate,
             segments,
             authority,
+            domain_hosts: None,
             owner_token: None,
             active: None,
             operating_output: None,
@@ -610,6 +614,8 @@ impl SeatEffectCommitter {
             #[cfg(test)]
             before_backend_submit: None,
             #[cfg(test)]
+            before_domain_revoke: None,
+            #[cfg(test)]
             test_clock: None,
         }
     }
@@ -624,6 +630,12 @@ impl SeatEffectCommitter {
     /// the current owner.
     pub fn set_owner_token(&mut self, owner_token: u64) {
         self.owner_token = Some(owner_token);
+    }
+
+    /// Attach the seat's managed-domain host ledger so a real login registers
+    /// its Host scope and a logout retires the same scope.
+    pub fn set_domain_hosts(&mut self, hosts: crate::domain::SharedDomainHosts) {
+        self.domain_hosts = Some(hosts);
     }
 
     /// Single monotonic read of "now" so tests can move a deadline across its
@@ -641,6 +653,11 @@ impl SeatEffectCommitter {
         let clock: Arc<dyn Fn() -> Instant + Send + Sync> = Arc::new(clock);
         self.test_clock = Some(clock.clone());
         self.authority.set_clock(clock);
+    }
+
+    #[cfg(test)]
+    pub fn set_before_domain_revoke(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.before_domain_revoke = Some(Arc::new(hook));
     }
 
     #[cfg(test)]
@@ -1183,7 +1200,11 @@ impl SeatEffectCommitter {
             );
             return self.finish_retire(outcome);
         }
-        revoke_domain_locked(&mut engine, &mut self.active);
+        #[cfg(test)]
+        if let Some(hook) = &self.before_domain_revoke {
+            hook();
+        }
+        revoke_domain_locked(&mut engine, &mut self.active, self.domain_hosts.as_ref());
         engine.system_mut().force_seal();
         view.set_purpose(GreeterPurpose::Login);
         // The logout transition always passes through closed presentation
@@ -2296,6 +2317,32 @@ impl SeatEffectCommitter {
                         cleanup,
                     });
                 }
+                if let Some(hosts) = &self.domain_hosts {
+                    let scope = seatloom_domain_host::HostScope {
+                        login_instance,
+                        login_generation,
+                        domain,
+                        seat: grant.seat,
+                        uid: identity.uid,
+                    };
+                    if let Err(error) = crate::domain::register_login(hosts, scope) {
+                        let _ =
+                            engine.revoke_domain(domain, seatloom_protocol::Reason::Unavailable);
+                        jobs.finish(binding.job_id);
+                        if allow_form && cleanup.is_none() && view.reopen(Some(binding.handle)) {
+                            view.complete_unavailable(attempt_id);
+                        } else {
+                            view.set_unavailable();
+                            view.set_challenge(None);
+                        }
+                        eprintln!("seatloomd: domain host registration failed: {error}");
+                        return CommitOutcome::Committed(AuthOutcome::Failed {
+                            unavailable: true,
+                            cleanup,
+                        });
+                    }
+                    hosts.start_supervised_host(scope);
+                }
                 self.next_login += 1;
                 self.next_domain += 1;
                 let now = self.now();
@@ -2565,7 +2612,7 @@ impl SeatEffectCommitter {
         if engine.system().state() != SeatState::Preparing {
             return CommitOutcome::Deferred;
         }
-        revoke_domain_locked(&mut engine, &mut self.active);
+        revoke_domain_locked(&mut engine, &mut self.active, self.domain_hosts.as_ref());
         let step = engine.system_mut().preparation_timeout(false);
         if step.state != SeatState::Greeter {
             return CommitOutcome::Deferred;
@@ -2620,7 +2667,7 @@ impl SeatEffectCommitter {
         if self.now() < deadline {
             return CommitOutcome::Deferred;
         }
-        revoke_domain_locked(&mut engine, &mut self.active);
+        revoke_domain_locked(&mut engine, &mut self.active, self.domain_hosts.as_ref());
         let step = engine.system_mut().preparation_timeout(false);
         if step.state != SeatState::Greeter {
             return CommitOutcome::Deferred;
@@ -2905,7 +2952,11 @@ pub(crate) fn gens_locked(engine: &Engine) -> EffectGens {
     }
 }
 
-fn revoke_domain_locked(engine: &mut Engine, active: &mut Option<ActiveLogin>) {
+fn revoke_domain_locked(
+    engine: &mut Engine,
+    active: &mut Option<ActiveLogin>,
+    domain_hosts: Option<&crate::domain::SharedDomainHosts>,
+) {
     let Some(login) = active.as_mut() else {
         return;
     };
@@ -2913,6 +2964,19 @@ fn revoke_domain_locked(engine: &mut Engine, active: &mut Option<ActiveLogin>) {
         return;
     }
     let _ = engine.revoke_domain(login.domain, seatloom_protocol::Reason::Unavailable);
+    if let Some(hosts) = domain_hosts {
+        let loss = hosts
+            .lock()
+            .expect("domain host lock")
+            .retire_domain_by_authority(login.domain, "revoked");
+        if let Ok(Some(loss)) = loss {
+            // Close the settled generation's private lane first: a constrained
+            // service cannot signal a foreign-UID host, so the lane EOF is what
+            // makes it close its protocol peers and unlink its paths.
+            hosts.close_settled_lane(login.domain, loss.lost_generation);
+        }
+        hosts.notify_retired(login.domain);
+    }
     login.domain_revoked = true;
 }
 

@@ -31,6 +31,7 @@ fn fixture() -> Fixture {
         control_socket: dir.path().join("control.sock"),
         seat,
         authority_uid: getuid().as_raw(),
+        trusted_supervisor: None,
     })
     .expect("daemon starts");
     Fixture { _dir: dir, handle }
@@ -421,6 +422,7 @@ fn managed_support_tool_verifies_seat_and_generation_for_display_actions() {
             control_socket: dir.path().join("control.sock"),
             seat,
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         },
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
         true,
@@ -646,6 +648,7 @@ fn managed_control_socket_refuses_trusted_input_poll_without_draining_the_queue(
             control_socket: dir.path().join("control.sock"),
             seat,
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         },
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
         true,
@@ -702,6 +705,7 @@ fn managed_control_socket_refuses_low_level_vt_and_authority_loss_without_effect
             control_socket: dir.path().join("control.sock"),
             seat,
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         },
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
         true,

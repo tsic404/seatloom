@@ -260,7 +260,7 @@ pub fn select_path(
     Err(SelectionFailure::PathUnavailable)
 }
 
-fn damage_covers_full_frame(width: u32, height: u32, damage: &[Rect]) -> bool {
+pub(crate) fn damage_covers_full_frame(width: u32, height: u32, damage: &[Rect]) -> bool {
     if damage.is_empty() {
         return false;
     }

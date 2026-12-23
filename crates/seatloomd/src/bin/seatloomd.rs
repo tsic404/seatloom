@@ -861,6 +861,8 @@ impl SeatLauncher {
             quarantined,
             None,
             device_card,
+            Some(seatloomd::domain::self_binding()),
+            None,
         ) {
             Ok(runtime) => runtime,
             Err(err) => {
@@ -1349,6 +1351,11 @@ mod tests {
                     color_space: Some("srgb".to_string()),
                     transfer_function: Some("srgb".to_string()),
                     transform: Some(0),
+                    host_generation: None,
+                    launch_id: None,
+                    window: None,
+                    view: None,
+                    host_hit_revision: None,
                 }),
                 vec![ready_fence()],
             )

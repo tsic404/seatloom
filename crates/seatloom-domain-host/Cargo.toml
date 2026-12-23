@@ -1,0 +1,17 @@
+[package]
+name = "seatloom-domain-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom LUWE domain host: supervision, protocol endpoints and launch association"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+xserver.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

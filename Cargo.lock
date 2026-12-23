@@ -603,6 +603,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "seatloom-domain-host"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "rand",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "xserver-abi",
+]
+
+[[package]]
 name = "seatloom-example-compositor"
 version = "0.1.0"
 dependencies = [
@@ -661,6 +673,7 @@ dependencies = [
  "futures-util",
  "nix",
  "seatloom-core",
+ "seatloom-domain-host",
  "seatloom-protocol",
  "seatloom-sdk",
  "serde",
@@ -1041,6 +1054,28 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "xserver-abi"
+version = "0.2.0"
+source = "git+https://github.com/tsic404/libxserver.git?rev=4f6edceed71e54156571717825d86834c9c60d79#4f6edceed71e54156571717825d86834c9c60d79"
+dependencies = [
+ "xserver-core",
+ "xserver-wire",
+]
+
+[[package]]
+name = "xserver-core"
+version = "0.1.0"
+source = "git+https://github.com/tsic404/libxserver.git?rev=4f6edceed71e54156571717825d86834c9c60d79#4f6edceed71e54156571717825d86834c9c60d79"
+dependencies = [
+ "xserver-wire",
+]
+
+[[package]]
+name = "xserver-wire"
+version = "0.1.0"
+source = "git+https://github.com/tsic404/libxserver.git?rev=4f6edceed71e54156571717825d86834c9c60d79#4f6edceed71e54156571717825d86834c9c60d79"
 
 [[package]]
 name = "zbus"

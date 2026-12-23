@@ -56,6 +56,13 @@ pub struct DeploymentConfig {
     /// deployment value, not an application ABI, and is re-read at
     /// submission/PAM handoff instead of trusting the startup CLI.
     pub user_session_entry: PathBuf,
+    /// Release-owned executable path for the managed LUWE domain host.
+    pub domain_host_executable: PathBuf,
+    /// Inclusive X11 display-number range allocated to managed domain hosts.
+    pub domain_host_display_min: u32,
+    pub domain_host_display_max: u32,
+    pub domain_host_attach_timeout_ms: u64,
+    pub domain_host_stop_timeout_ms: u64,
     pub seat_unit_template: String,
     pub service_account: String,
     pub service_uid: u32,
@@ -237,6 +244,26 @@ impl DeploymentConfig {
                 "user_session_entry must be a single fixed entry".to_string(),
             ));
         }
+        let domain_host_executable = path(
+            "domain_host_executable",
+            "managed LUWE domain host executable path",
+        )?;
+        let domain_host_display_min =
+            positive_u32("domain_host_display_min", "domain host X11 display minimum")?;
+        let domain_host_display_max =
+            positive_u32("domain_host_display_max", "domain host X11 display maximum")?;
+        if domain_host_display_max < domain_host_display_min || domain_host_display_max > 65_535 {
+            return Err(DeploymentError::Invalid(
+                "domain_host_display_max must be between domain_host_display_min and 65535"
+                    .to_string(),
+            ));
+        }
+        let domain_host_attach_timeout_ms = positive_u64(
+            "domain_host_attach_timeout_ms",
+            "domain host attach timeout",
+        )?;
+        let domain_host_stop_timeout_ms =
+            positive_u64("domain_host_stop_timeout_ms", "domain host stop timeout")?;
         let seat_unit_template = string("seat_unit_template", "per-seat unit naming")?;
         let _ = parse_unit_template(&seat_unit_template)?;
         let service_account = string("service_account", "service account name")?;
@@ -373,6 +400,11 @@ impl DeploymentConfig {
             anchor_executable,
             anchor_entry,
             user_session_entry,
+            domain_host_executable,
+            domain_host_display_min,
+            domain_host_display_max,
+            domain_host_attach_timeout_ms,
+            domain_host_stop_timeout_ms,
             seat_unit_template,
             service_account,
             service_uid,
@@ -595,6 +627,11 @@ mod tests {
             "anchor_executable": "/usr/libexec/seatloom-session-anchor",
             "anchor_entry": "session-anchor",
             "user_session_entry": "/usr/libexec/luwe-session",
+            "domain_host_executable": "/usr/libexec/seatloom-domain-host",
+            "domain_host_display_min": 100,
+            "domain_host_display_max": 999,
+            "domain_host_attach_timeout_ms": 5000,
+            "domain_host_stop_timeout_ms": 2000,
             "seat_unit_template": "seatloom-session-anchor@%i.service",
             "service_account": "seatloom",
             "service_uid": 984,
@@ -706,6 +743,11 @@ mod tests {
             "anchor_executable",
             "anchor_entry",
             "user_session_entry",
+            "domain_host_executable",
+            "domain_host_display_min",
+            "domain_host_display_max",
+            "domain_host_attach_timeout_ms",
+            "domain_host_stop_timeout_ms",
             "seat_unit_template",
             "service_account",
             "service_uid",
@@ -768,6 +810,15 @@ mod tests {
                 "user_session_entry",
                 serde_json::json!("/usr/bin/two words"),
             ),
+            (
+                "domain_host_executable",
+                serde_json::json!("relative/seatloom-domain-host"),
+            ),
+            ("domain_host_display_min", serde_json::json!(0)),
+            ("domain_host_display_max", serde_json::json!(99)),
+            ("domain_host_display_max", serde_json::json!(65536)),
+            ("domain_host_attach_timeout_ms", serde_json::json!(0)),
+            ("domain_host_stop_timeout_ms", serde_json::json!(0)),
             ("login_accept_timeout_ms", serde_json::json!(-1)),
             ("greeter_pam_stack_verified", serde_json::json!(false)),
             ("greeter_pam_service", serde_json::json!("seatloom")),

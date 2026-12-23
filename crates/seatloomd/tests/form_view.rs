@@ -98,6 +98,7 @@ fn retained_external_form_view_reads_empty_after_deadline_without_poll() {
             control_socket: dir.path().join("control.sock"),
             seat,
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         },
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
         true,

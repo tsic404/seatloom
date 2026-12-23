@@ -22,6 +22,7 @@ use seatloom_core::{
     Authenticator, Engine, EngineConfig, PresentationBackend, SeatConfig, SessionLauncher,
     SystemClock,
 };
+use seatloom_domain_host::{ControlChannel, ControlPeer, SupervisorBinding};
 
 use crate::control::{self, ControlResponse, SeatRecord, SeatStatusItem, SeatTarget};
 use crate::display_manager::{
@@ -159,6 +160,8 @@ impl SeatRuntime {
         quarantined: bool,
         vt_proof: Option<Arc<VtProof>>,
         device_card: Option<String>,
+        trusted_supervisor: Option<SupervisorBinding>,
+        domain_host_launch: Option<crate::domain_supervision::DomainHostLaunch>,
     ) -> io::Result<Self> {
         let engine = Engine::new(
             EngineConfig::new(seat.clone()),
@@ -185,10 +188,12 @@ impl SeatRuntime {
                 control_socket,
                 seat,
                 authority_uid,
+                trusted_supervisor,
             },
             engine,
             managed_display,
             vt_proof.clone(),
+            domain_host_launch,
         )?;
         let engine = handle.engine();
         let authority = handle.revocation_authority();
@@ -199,7 +204,7 @@ impl SeatRuntime {
         let mut display_thread = None;
         let shutdown = Arc::new(AtomicBool::new(false));
         if let Some((config, auth, launcher, auto_poll)) = display {
-            let manager = DisplayManager::with_authority(
+            let mut manager = DisplayManager::with_authority(
                 engine.clone(),
                 display_outputs,
                 config,
@@ -209,9 +214,9 @@ impl SeatRuntime {
                 Some(commands.clone()),
                 authority,
             );
+            manager.set_domain_hosts(handle.domain_hosts());
             gate = Some(manager.gate());
             if !quarantined {
-                let mut manager = manager;
                 manager
                     .start()
                     .map_err(|err| io::Error::other(err.to_string()))?;
@@ -330,6 +335,7 @@ impl SeatRuntime {
             &self.flags,
             target,
             request,
+            crate::domain::self_peer(),
         )
     }
 
@@ -500,7 +506,7 @@ impl SeatSupervisor {
     /// Route one control frame in-process. The public listener authenticates
     /// the original peer once; no second internal socket exists to bypass it.
     pub fn route_control(&self, value: serde_json::Value) -> ControlResponse {
-        route_value(&self.routes, value)
+        route_value(&self.routes, value, crate::domain::self_peer())
     }
 
     pub fn stop(&mut self) {
@@ -527,11 +533,13 @@ fn unavailable() -> ControlResponse {
     }
 }
 
-fn route_value(seats: &SeatRoutes, value: serde_json::Value) -> ControlResponse {
+fn route_value(seats: &SeatRoutes, value: serde_json::Value, peer: ControlPeer) -> ControlResponse {
     match control::parse_supervisor_request(value) {
         Err(()) => unavailable(),
         Ok(control::SupervisorRequest::SeatStatusBatch(items)) => batch_status(seats, &items),
-        Ok(control::SupervisorRequest::Untargeted(request)) => dispatch_untargeted(seats, request),
+        Ok(control::SupervisorRequest::Untargeted(request)) => {
+            dispatch_untargeted(seats, request, peer)
+        }
         Ok(control::SupervisorRequest::Targeted { target, request }) => {
             let target_runtime = seats
                 .lock()
@@ -541,7 +549,7 @@ fn route_value(seats: &SeatRoutes, value: serde_json::Value) -> ControlResponse 
             let Some((engine, handle, flags)) = target_runtime else {
                 return unavailable();
             };
-            dispatch_targeted(&handle, &engine, &flags, target, request)
+            dispatch_targeted(&handle, &engine, &flags, target, request, peer)
         }
     }
 }
@@ -549,6 +557,7 @@ fn route_value(seats: &SeatRoutes, value: serde_json::Value) -> ControlResponse 
 fn dispatch_untargeted(
     seats: &SeatRoutes,
     request: crate::control::ControlRequest,
+    peer: ControlPeer,
 ) -> ControlResponse {
     match request {
         crate::control::ControlRequest::SeatStatus => legacy_seat_status(seats),
@@ -557,7 +566,24 @@ fn dispatch_untargeted(
         | crate::control::ControlRequest::TraceDump => {
             let target = seats.lock().expect("seat routes").values().next().cloned();
             match target {
-                Some((_, handle, _)) => handle.control_request(request),
+                Some((_, handle, _)) => handle.control_request_with_peer(request, peer),
+                None => unavailable(),
+            }
+        }
+        request if crate::domain::is_domain_request(&request) => {
+            // An untargeted domain-host request can only be resolved when a
+            // single Seat owns the ledger; multi-Seat callers target the Seat
+            // through the supervisor envelope.
+            let target = {
+                let routes = seats.lock().expect("seat routes");
+                if routes.len() == 1 {
+                    routes.values().next().map(|(_, handle, _)| handle.clone())
+                } else {
+                    None
+                }
+            };
+            match target {
+                Some(handle) => handle.control_request_with_peer(request, peer),
                 None => unavailable(),
             }
         }
@@ -653,6 +679,7 @@ fn dispatch_targeted(
     flags: &SeatFlags,
     target: SeatTarget,
     request: crate::control::ControlRequest,
+    peer: ControlPeer,
 ) -> ControlResponse {
     {
         let engine = engine.lock().expect("engine lock");
@@ -666,15 +693,15 @@ fn dispatch_targeted(
         return unavailable();
     }
     if matches!(request, crate::control::ControlRequest::SeatStatus) {
-        return handle.control_request_targeted(target, request);
+        return handle.control_request_targeted_with_peer(target, request, peer);
     }
     if handle.is_managed() && server::manages_low_level(&request) {
-        return handle.control_request_targeted(target, request);
+        return handle.control_request_targeted_with_peer(target, request, peer);
     }
     if flags.quarantined.load(Ordering::SeqCst) {
         return unavailable();
     }
-    handle.control_request_targeted(target, request)
+    handle.control_request_targeted_with_peer(target, request, peer)
 }
 
 fn serve_control_client(
@@ -682,18 +709,29 @@ fn serve_control_client(
     seats: &SeatRoutes,
     authority_uid: u32,
 ) -> io::Result<()> {
-    let authorized =
-        nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
-            .map(|credentials| credentials.uid() == authority_uid)
-            .unwrap_or(false);
-    if !authorized {
+    let peer = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
+        .ok()
+        .and_then(|credentials| {
+            let uid = credentials.uid();
+            let pid = credentials.pid() as u32;
+            if uid != authority_uid || pid == 0 {
+                return None;
+            }
+            Some(ControlPeer {
+                channel: ControlChannel::Supervisor,
+                pid,
+                start_time: crate::proc::process_start_time(pid)?,
+                uid,
+            })
+        });
+    let Some(peer) = peer else {
         let body = serde_json::to_vec(&ControlResponse::Err {
             error: "unauthorized".to_string(),
         })
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         control::write_frame(&mut stream, &body)?;
         return Ok(());
-    }
+    };
     loop {
         let Some(body) = control::read_frame(&mut stream)? else {
             return Ok(());
@@ -710,7 +748,7 @@ fn serve_control_client(
                 continue;
             }
         };
-        let response = route_value(seats, value);
+        let response = route_value(seats, value, peer);
         control::write_frame(
             &mut stream,
             &serde_json::to_vec(&response)
@@ -964,6 +1002,8 @@ pub(crate) mod tests {
             } else {
                 None
             },
+            None,
+            None,
             None,
         )
         .expect("seat runtime")
@@ -1294,6 +1334,8 @@ pub(crate) mod tests {
             quarantined,
             vt_proof,
             None,
+            None,
+            None,
         )
         .expect("seat runtime")
     }
@@ -1324,6 +1366,8 @@ pub(crate) mod tests {
             None,
             false,
             vt_proof,
+            None,
+            None,
             None,
         )
         .expect("seat runtime")
