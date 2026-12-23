@@ -423,6 +423,15 @@ pub struct SubmitBuffer {
     pub color_space: Option<String>,
     pub transfer_function: Option<String>,
     pub transform: Option<u16>,
+    /// Optional host-verified window identity from the managed Host-to-
+    /// Renderer handoff. A frame carrying it lets the Engine receipt bind the
+    /// actual flip to the same Host generation, launch, window, view and
+    /// Host-observed window revision. Legacy producers omit these fields.
+    pub host_generation: Option<[u8; 16]>,
+    pub launch_id: Option<[u8; 16]>,
+    pub window: Option<u64>,
+    pub view: Option<u64>,
+    pub host_hit_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -838,6 +847,17 @@ impl Message {
                     w.utf8(12, transfer_function);
                 }
                 w.optional_u16(13, submit.transform);
+                w.optional_bytes(
+                    14,
+                    submit
+                        .host_generation
+                        .as_ref()
+                        .map(|bytes| bytes.as_slice()),
+                );
+                w.optional_bytes(15, submit.launch_id.as_ref().map(|bytes| bytes.as_slice()));
+                w.optional_u64(16, submit.window);
+                w.optional_u64(17, submit.view);
+                w.optional_u64(18, submit.host_hit_revision);
                 Ok(w.finish())
             }
             Message::Accepted(accepted) => {
@@ -1109,8 +1129,12 @@ impl Message {
                 })
             }
             Kind::SubmitBuffer => {
-                let r =
-                    TlvReader::parse_known(payload, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])?;
+                let r = TlvReader::parse_known(
+                    payload,
+                    &[
+                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+                    ],
+                )?;
                 let damage = r
                     .list_known(8, &[1, 2, 3, 4])?
                     .iter()
@@ -1137,6 +1161,11 @@ impl Message {
                     color_space: r.optional_utf8(11)?.map(str::to_string),
                     transfer_function: r.optional_utf8(12)?.map(str::to_string),
                     transform: r.optional_u16(13)?,
+                    host_generation: decode_optional_identifier(&r, 14)?,
+                    launch_id: decode_optional_identifier(&r, 15)?,
+                    window: r.optional_u64(16)?,
+                    view: r.optional_u64(17)?,
+                    host_hit_revision: r.optional_u64(18)?,
                 })
             }
             Kind::Accepted => {
@@ -1241,6 +1270,16 @@ impl Message {
             }
         };
         Ok(message)
+    }
+}
+
+fn decode_optional_identifier(reader: &TlvReader, tag: u16) -> Result<Option<[u8; 16]>, WireError> {
+    match reader.optional_bytes(tag)? {
+        None => Ok(None),
+        Some(bytes) => bytes
+            .try_into()
+            .map(Some)
+            .map_err(|_| WireError::WrongType(tag)),
     }
 }
 

@@ -10,6 +10,7 @@ description = "Wire format for the Seatloom producer protocol"
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+nix.workspace = true
 
 [[bin]]
 name = "seatloom-conformance"

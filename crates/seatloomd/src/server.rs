@@ -3,7 +3,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -19,6 +19,9 @@ use seatloom_core::{
     HeadlessBackend, Inbound, InputKind, InputPayload, InputSource, IssueRequest, LoginGrant,
     PeerIdentity, RouteDecision, SeatConfig, SystemClock, WireMessage,
 };
+use seatloom_domain_host::{
+    ControlChannel, ControlPeer, HostGeneration, HostScope, LaunchError, SupervisorBinding,
+};
 use seatloom_protocol::{
     encode_record, parse_record, Message, ProtocolError, Reason, WireError, HEADER_LEN, MAX_FDS,
     MAX_PAYLOAD,
@@ -26,6 +29,8 @@ use seatloom_protocol::{
 
 use crate::control::{self, ControlRequest, ControlResponse, SeatTarget, TrustedInputEvent};
 use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
+use crate::domain::{self, HostLaneBinding, HostLanes, SharedDomainHosts};
+use crate::domain_supervision::DomainHostLaunch;
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::revocation::RevocationAuthority;
 use crate::vt::VtProof;
@@ -38,6 +43,9 @@ pub struct DaemonConfig {
     pub control_socket: PathBuf,
     pub seat: SeatConfig,
     pub authority_uid: u32,
+    /// Supervisor identity configured by the protected launcher. Without
+    /// it, the supervisor role stays closed even for the authority UID.
+    pub trusted_supervisor: Option<SupervisorBinding>,
 }
 
 enum WriterCommand {
@@ -48,6 +56,8 @@ enum WriterCommand {
 type Writers = Arc<Mutex<HashMap<u64, Sender<WriterCommand>>>>;
 pub type TrustedInputQueue = Arc<Mutex<Vec<TrustedInputEvent>>>;
 const MAX_TRUSTED_INPUT: usize = 64;
+
+type HostConnections = HostLanes;
 
 /// Route device input through the engine and deliver it to the recipient the
 /// route chose: the active producer connection or the trusted-challenge queue.
@@ -284,6 +294,8 @@ pub struct DaemonHandle {
     config: DaemonConfig,
     engine: Arc<Mutex<Engine>>,
     revocation: Arc<RevocationAuthority>,
+    domain_hosts: SharedDomainHosts,
+    host_connections: HostConnections,
     writers: Writers,
     shutdown: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -307,12 +319,27 @@ impl DaemonHandle {
         self.revocation.clone()
     }
 
+    /// Shared managed-domain host state for tests and the control plane.
+    pub fn domain_hosts(&self) -> SharedDomainHosts {
+        self.domain_hosts.clone()
+    }
+
     pub fn producer_path(&self) -> &Path {
         &self.config.producer_socket
     }
 
     pub fn control_path(&self) -> &Path {
         &self.config.control_socket
+    }
+
+    /// Protected host control channel. Only the live host process may use it.
+    pub fn host_control_path(&self) -> PathBuf {
+        companion_socket(&self.config.control_socket, "host")
+    }
+
+    /// Protected session control channel for the login's verified session.
+    pub fn session_control_path(&self) -> PathBuf {
+        companion_socket(&self.config.control_socket, "session")
     }
 
     pub fn shutdown(&self) {
@@ -345,7 +372,20 @@ impl DaemonHandle {
     /// has already authenticated the original peer and bound the Seat id and
     /// generation; no second socket endpoint exists to bypass that check.
     pub fn control_request(&self, request: ControlRequest) -> ControlResponse {
-        handle_control_request(
+        self.control_request_with_peer(request, domain::self_peer())
+    }
+
+    /// In-process control dispatch carrying the kernel-authenticated peer of
+    /// the original caller. Domain-host supervisor operations check this peer
+    /// against the configured trusted supervisor instead of trusting the
+    /// daemon's own identity.
+    pub fn control_request_with_peer(
+        &self,
+        request: ControlRequest,
+        peer: ControlPeer,
+    ) -> ControlResponse {
+        let mut retired = Vec::new();
+        let response = handle_control_request(
             request,
             &self.engine,
             &self.writers,
@@ -354,17 +394,26 @@ impl DaemonHandle {
             None,
             self.managed,
             self.vt_proof.as_ref(),
-        )
+            &self.domain_hosts,
+            peer,
+            &mut retired,
+        );
+        for (domain, generation) in retired {
+            notify_host_retired(&self.host_connections, domain, generation);
+        }
+        response
     }
 
     /// In-process targeted dispatch for the multi-Seat supervisor. The
     /// supervisor has already resolved the Seat and checked its generation.
-    pub(crate) fn control_request_targeted(
+    pub(crate) fn control_request_targeted_with_peer(
         &self,
         target: SeatTarget,
         request: ControlRequest,
+        peer: ControlPeer,
     ) -> ControlResponse {
-        handle_control_request(
+        let mut retired = Vec::new();
+        let response = handle_control_request(
             request,
             &self.engine,
             &self.writers,
@@ -373,7 +422,14 @@ impl DaemonHandle {
             Some(target),
             self.managed,
             self.vt_proof.as_ref(),
-        )
+            &self.domain_hosts,
+            peer,
+            &mut retired,
+        );
+        for (domain, generation) in retired {
+            notify_host_retired(&self.host_connections, domain, generation);
+        }
+        response
     }
 
     pub(crate) fn is_managed(&self) -> bool {
@@ -385,6 +441,11 @@ impl DaemonHandle {
             return;
         }
         self.shutdown.store(true, Ordering::SeqCst);
+        // Close host lanes before stopping supervised hosts: a host that
+        // dropped to another UID exits on its lane EOF, and its supervisor
+        // may no longer have permission to signal it.
+        close_all_host_lanes(&self.host_connections);
+        self.domain_hosts.shutdown();
         for fd in self.sockets.lock().expect("sockets").values() {
             let _ = shutdown(fd.as_raw_fd(), Shutdown::Both);
         }
@@ -394,6 +455,8 @@ impl DaemonHandle {
         }
         let _ = std::fs::remove_file(&self.config.producer_socket);
         let _ = std::fs::remove_file(&self.config.control_socket);
+        let _ = std::fs::remove_file(companion_socket(&self.config.control_socket, "host"));
+        let _ = std::fs::remove_file(companion_socket(&self.config.control_socket, "session"));
     }
 }
 
@@ -401,6 +464,14 @@ impl Drop for DaemonHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn companion_socket(base: &Path, suffix: &str) -> PathBuf {
+    let name = base
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "control".to_string());
+    base.with_file_name(format!("{name}.{suffix}"))
 }
 
 /// Start the daemon. The producer endpoint speaks the record protocol on
@@ -427,7 +498,25 @@ pub fn start_with_vt_proof(
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    start_with_engine_inner(config, engine, false, true, vt_proof)
+    start_with_engine_inner(config, engine, false, true, vt_proof, None)
+}
+
+/// Start the daemon with a protected domain-host launch configuration so the
+/// daemon itself supervises real domain host processes (C-PD1/C-R9).
+pub fn start_with_domain_host_launch(
+    config: DaemonConfig,
+    domain_host_launch: DomainHostLaunch,
+) -> io::Result<DaemonHandle> {
+    let clock = Arc::new(SystemClock);
+    let engine = Engine::new(
+        EngineConfig::new(config.seat.clone()),
+        clock,
+        Arc::new(ProcVerifier),
+        CredentialSigner::random(1),
+        Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    start_with_engine_inner(config, engine, false, true, None, Some(domain_host_launch))
 }
 
 /// Start the daemon with an explicit output backend. Tests use this to drive
@@ -468,7 +557,7 @@ pub fn start_with_engine(
     engine: Engine,
     managed_display: bool,
 ) -> io::Result<DaemonHandle> {
-    start_with_engine_inner(config, engine, managed_display, true, None)
+    start_with_engine_inner(config, engine, managed_display, true, None, None)
 }
 
 /// Producer-only start used by the multi-Seat supervisor: control requests are
@@ -479,8 +568,16 @@ pub fn start_with_engine_producer_only(
     engine: Engine,
     managed_display: bool,
     vt_proof: Option<Arc<VtProof>>,
+    domain_host_launch: Option<DomainHostLaunch>,
 ) -> io::Result<DaemonHandle> {
-    start_with_engine_inner(config, engine, managed_display, false, vt_proof)
+    start_with_engine_inner(
+        config,
+        engine,
+        managed_display,
+        false,
+        vt_proof,
+        domain_host_launch,
+    )
 }
 
 fn start_with_engine_inner(
@@ -489,10 +586,19 @@ fn start_with_engine_inner(
     managed_display: bool,
     with_control: bool,
     vt_proof: Option<Arc<VtProof>>,
+    domain_host_launch: Option<DomainHostLaunch>,
 ) -> io::Result<DaemonHandle> {
     let engine = Arc::new(Mutex::new(engine));
     let seat_id = engine.lock().expect("engine lock").seat_id();
     let revocation = RevocationAuthority::for_seat(seat_id);
+    let host_control = companion_socket(&config.control_socket, "host");
+    let session_control = companion_socket(&config.control_socket, "session");
+    let domain_hosts = domain::new_service_with_supervision(
+        config.trusted_supervisor,
+        domain_host_launch,
+        host_control.clone(),
+        Some(engine.clone()),
+    );
     let writers: Writers = Arc::new(Mutex::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let trusted_inputs: TrustedInputQueue = Arc::new(Mutex::new(Vec::new()));
@@ -500,10 +606,12 @@ fn start_with_engine_inner(
 
     let producer_listener = bind_seqpacket(&config.producer_socket)?;
     let control_listener = if with_control {
-        Some(bind_stream(&config.control_socket)?)
+        Some(bind_stream(&config.control_socket, 0o600)?)
     } else {
         None
     };
+    let host_listener = bind_stream(&host_control, 0o666)?;
+    let session_listener = bind_stream(&session_control, 0o666)?;
 
     let producer_engine = engine.clone();
     let producer_writers = writers.clone();
@@ -521,31 +629,67 @@ fn start_with_engine_inner(
                 producer_shutdown,
             )
         })?;
+    let host_connections: HostConnections = domain_hosts.lanes().clone();
     let control_shared = ControlShared {
+        authority_uid: config.authority_uid,
         engine: engine.clone(),
         writers: writers.clone(),
         trusted: trusted_inputs.clone(),
         commands: display_commands.clone(),
         managed: Arc::new(AtomicBool::new(managed_display)),
         vt_proof: vt_proof.clone(),
+        domain_hosts: domain_hosts.clone(),
+        host_connections: host_connections.clone(),
+        next_host_connection: Arc::new(AtomicU64::new(1)),
     };
     let control_shutdown = shutdown.clone();
-    let authority_uid = config.authority_uid;
     let mut threads = vec![producer_thread];
     if let Some(listener) = control_listener {
+        let shared = control_shared.clone();
+        let shutdown = control_shutdown.clone();
         threads.push(
             thread::Builder::new()
                 .name("seatloomd-control-accept".to_string())
                 .spawn(move || {
-                    accept_control(listener, authority_uid, control_shared, control_shutdown)
+                    accept_control(listener, ControlChannel::Supervisor, shared, shutdown)
                 })?,
         );
     }
+    let host_shutdown = shutdown.clone();
+    let host_shared = control_shared.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("seatloomd-host-control-accept".to_string())
+            .spawn(move || {
+                accept_control(
+                    host_listener,
+                    ControlChannel::Host,
+                    host_shared,
+                    host_shutdown,
+                )
+            })?,
+    );
+    let session_shutdown = shutdown.clone();
+    let session_shared = control_shared;
+    threads.push(
+        thread::Builder::new()
+            .name("seatloomd-session-control-accept".to_string())
+            .spawn(move || {
+                accept_control(
+                    session_listener,
+                    ControlChannel::Session,
+                    session_shared,
+                    session_shutdown,
+                )
+            })?,
+    );
 
     Ok(DaemonHandle {
         config,
         engine,
         revocation,
+        domain_hosts,
+        host_connections,
         writers,
         shutdown,
         threads: Mutex::new(threads),
@@ -582,10 +726,10 @@ fn bind_seqpacket(path: &Path) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn bind_stream(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+fn bind_stream(path: &Path, mode: u32) -> io::Result<std::os::unix::net::UnixListener> {
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     listener.set_nonblocking(true)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
 }
 
@@ -816,17 +960,21 @@ fn recv_packet(fd: &OwnedFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
 
 #[derive(Clone)]
 struct ControlShared {
+    authority_uid: u32,
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
     trusted: TrustedInputQueue,
     commands: DisplayCommandQueue,
     managed: Arc<AtomicBool>,
     vt_proof: Option<Arc<VtProof>>,
+    domain_hosts: SharedDomainHosts,
+    host_connections: HostConnections,
+    next_host_connection: Arc<AtomicU64>,
 }
 
 fn accept_control(
     listener: std::os::unix::net::UnixListener,
-    authority_uid: u32,
+    channel: ControlChannel,
     shared: ControlShared,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -836,7 +984,7 @@ fn accept_control(
                 let shared = shared.clone();
                 let _ = thread::Builder::new()
                     .name("seatloomd-control-connection".to_string())
-                    .spawn(move || control_connection(stream, authority_uid, shared));
+                    .spawn(move || control_connection(stream, channel, shared));
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -846,15 +994,74 @@ fn accept_control(
     }
 }
 
+struct HostLaneGuard {
+    connections: HostConnections,
+    id: u64,
+}
+
+impl Drop for HostLaneGuard {
+    fn drop(&mut self) {
+        self.connections
+            .lock()
+            .expect("host connections lock")
+            .remove(&self.id);
+    }
+}
+
+fn notify_host_retired(connections: &HostConnections, domain: u64, generation: HostGeneration) {
+    domain::notify_lane_retired(connections, domain, generation);
+}
+
+fn close_all_host_lanes(connections: &HostConnections) {
+    domain::close_all_lanes(connections);
+}
+
+fn close_host_lane(connections: &HostConnections, id: u64) {
+    domain::close_one_lane(connections, id);
+}
+
+fn update_host_binding(connections: &HostConnections, id: u64, binding: Option<HostLaneBinding>) {
+    domain::set_lane_binding(connections, id, binding);
+}
+
+fn host_connection_binding(connections: &HostConnections, id: u64) -> Option<HostLaneBinding> {
+    domain::lane_binding(connections, id)
+}
+
+/// A host lane closed. Only a connection that was bound to a specific host
+/// generation can settle it; an unbound or already-replaced connection is
+/// ignored, and a stale generation cannot revoke a successor.
+fn settle_host_lane(shared: &ControlShared, peer: ControlPeer, connection_id: Option<u64>) {
+    let binding = connection_id
+        .and_then(|id| host_connection_binding(&shared.host_connections, id))
+        .map(|binding| (binding.domain, binding.generation));
+    domain::settle_host_channel_eof(&shared.domain_hosts, &shared.engine, peer, binding);
+}
+
 fn control_connection(
     mut stream: std::os::unix::net::UnixStream,
-    authority_uid: u32,
+    channel: ControlChannel,
     shared: ControlShared,
 ) {
-    let authorized = getsockopt(&stream, sockopt::PeerCredentials)
-        .map(|credentials| credentials.uid() == authority_uid)
-        .unwrap_or(false);
-    if !authorized {
+    let peer = getsockopt(&stream, sockopt::PeerCredentials)
+        .ok()
+        .and_then(|credentials| {
+            let uid = credentials.uid();
+            let pid = credentials.pid() as u32;
+            if pid == 0 {
+                return None;
+            }
+            if channel == ControlChannel::Supervisor && uid != shared.authority_uid {
+                return None;
+            }
+            Some(ControlPeer {
+                channel,
+                pid,
+                start_time: process_start_time(pid)?,
+                uid,
+            })
+        });
+    let Some(peer) = peer else {
         let _ = control::write_response(
             &mut stream,
             &ControlResponse::Err {
@@ -862,11 +1069,30 @@ fn control_connection(
             },
         );
         return;
-    }
+    };
+    let connection_id = if channel == ControlChannel::Host {
+        let Ok(clone) = stream.try_clone() else {
+            return;
+        };
+        let id = shared.next_host_connection.fetch_add(1, Ordering::SeqCst);
+        domain::insert_lane(&shared.host_connections, id, clone);
+        Some(id)
+    } else {
+        None
+    };
+    let _host_lane_guard = connection_id.map(|id| HostLaneGuard {
+        connections: Arc::clone(&shared.host_connections),
+        id,
+    });
     loop {
         let (request, seat) = match control::read_request_with_seat(&mut stream) {
             Ok(Some((request, seat))) => (request, seat),
-            Ok(None) => return,
+            Ok(None) => {
+                if channel == ControlChannel::Host {
+                    settle_host_lane(&shared, peer, connection_id);
+                }
+                return;
+            }
             Err(_) => {
                 let _ = control::write_response(
                     &mut stream,
@@ -874,20 +1100,103 @@ fn control_connection(
                         error: "invalid request".to_string(),
                     },
                 );
+                if channel == ControlChannel::Host {
+                    settle_host_lane(&shared, peer, connection_id);
+                }
                 return;
             }
         };
-        let response = handle_control_request(
-            request,
-            &shared.engine,
-            &shared.writers,
-            &shared.trusted,
-            &shared.commands,
-            seat,
-            shared.managed.load(Ordering::SeqCst),
-            shared.vt_proof.as_ref(),
+        let host_request = match &request {
+            ControlRequest::GetHostBinding { domain } => Some((*domain, None)),
+            ControlRequest::PublishDomainEndpoints {
+                domain,
+                host_generation,
+                ..
+            } => Some((*domain, Some(*host_generation))),
+            _ => None,
+        };
+        let mut retired: Vec<(u64, HostGeneration)> = Vec::new();
+        let response = if channel == ControlChannel::Supervisor {
+            handle_control_request(
+                request,
+                &shared.engine,
+                &shared.writers,
+                &shared.trusted,
+                &shared.commands,
+                seat,
+                shared.managed.load(Ordering::SeqCst),
+                shared.vt_proof.as_ref(),
+                &shared.domain_hosts,
+                peer,
+                &mut retired,
+            )
+        } else {
+            match domain::handle_domain_request(
+                request,
+                &shared.domain_hosts,
+                peer,
+                &shared.engine,
+                &mut retired,
+            ) {
+                Ok(response) => response,
+                Err(_) => ControlResponse::Err {
+                    error: "unauthorized".to_string(),
+                },
+            }
+        };
+        let succeeded = matches!(
+            response,
+            ControlResponse::Ok { .. } | ControlResponse::Host { .. }
         );
-        if control::write_response(&mut stream, &response).is_err() {
+        if succeeded && channel == ControlChannel::Host {
+            if let Some((domain, generation)) = host_request {
+                let generation = generation.or_else(|| {
+                    shared
+                        .domain_hosts
+                        .lock()
+                        .expect("domain host lock")
+                        .current_host(domain)
+                        .map(|host| host.generation)
+                });
+                if let (Some(id), Some(generation)) = (connection_id, generation) {
+                    update_host_binding(
+                        &shared.host_connections,
+                        id,
+                        Some(HostLaneBinding { domain, generation }),
+                    );
+                }
+            }
+        }
+        // Closing the retired host lane is driven by the generation this
+        // settlement actually retired, and runs before the response write so
+        // a blocked or lost response cannot keep the old binding alive. A
+        // host lane that reported its own loss still receives the response
+        // first, then closes regardless of whether that write succeeded.
+        let self_binding =
+            connection_id.and_then(|id| host_connection_binding(&shared.host_connections, id));
+        let mut deferred_self_close = false;
+        for (domain, generation) in retired.drain(..) {
+            let target = HostLaneBinding { domain, generation };
+            if self_binding == Some(target) {
+                deferred_self_close = true;
+            } else {
+                notify_host_retired(&shared.host_connections, domain, generation);
+            }
+        }
+        let write_ok = control::write_response(&mut stream, &response).is_ok();
+        if deferred_self_close {
+            if let Some(id) = connection_id {
+                close_host_lane(&shared.host_connections, id);
+            }
+            return;
+        }
+        if !write_ok {
+            // The ledger settlement above already happened; closing bound
+            // host and protocol lanes must not depend on the response
+            // reaching the requester.
+            if channel == ControlChannel::Host {
+                settle_host_lane(&shared, peer, connection_id);
+            }
             return;
         }
     }
@@ -903,7 +1212,18 @@ fn handle_control_request(
     seat: Option<SeatTarget>,
     dm_mode: bool,
     _vt_proof: Option<&Arc<VtProof>>,
+    domain_hosts: &SharedDomainHosts,
+    peer: ControlPeer,
+    retired: &mut Vec<(u64, HostGeneration)>,
 ) -> ControlResponse {
+    // Domain-host operations carry their own peer proof and are admitted only
+    // through the domain-host service, never through the display-manager
+    // low-level drain.
+    let request = match domain::handle_domain_request(request, domain_hosts, peer, engine, retired)
+    {
+        Ok(response) => return response,
+        Err(other) => *other,
+    };
     if dm_mode && manages_low_level(&request) {
         return ControlResponse::Err {
             error: "managed".to_string(),
@@ -917,17 +1237,33 @@ fn handle_control_request(
             seat,
             uid,
             authorized_outputs,
-        } => match engine.lock().expect("engine lock").grant_login(LoginGrant {
-            login_instance,
-            login_generation,
-            domain,
-            seat,
-            uid,
-            authorized_outputs,
-        }) {
-            Ok(()) => ControlResponse::Ok { credential: None },
-            Err(err) => control_error(err),
-        },
+        } => {
+            let granted = engine.lock().expect("engine lock").grant_login(LoginGrant {
+                login_instance,
+                login_generation,
+                domain,
+                seat,
+                uid,
+                authorized_outputs,
+            });
+            match granted {
+                Ok(()) => {
+                    let scope = HostScope {
+                        login_instance,
+                        login_generation,
+                        domain,
+                        seat,
+                        uid,
+                    };
+                    if let Err(error) = domain::register_login(domain_hosts, scope) {
+                        return crate::domain::host_error_response(error);
+                    }
+                    domain_hosts.start_supervised_host(scope);
+                    ControlResponse::Ok { credential: None }
+                }
+                Err(err) => control_error(err),
+            }
+        }
         ControlRequest::IssueCredential {
             login_instance,
             login_generation,
@@ -1227,7 +1563,40 @@ fn handle_control_request(
         }
         ControlRequest::RevokeDomain { domain, reason } => {
             let reason = Reason::from_name(&reason).unwrap_or(Reason::Unavailable);
+            domain_hosts.notify_retired(domain);
+            // Keep the cross-account order Engine -> Hosts everywhere.
             let mut guard = engine.lock().expect("engine lock");
+            let mut hosts = domain_hosts.lock().expect("domain host lock");
+            if !guard.has_domain(domain) {
+                return match hosts.retire_domain_by_authority(domain, "revoked") {
+                    Ok(loss) => {
+                        if let Some(loss) = loss {
+                            retired.push((domain, loss.lost_generation));
+                        }
+                        control_error(ControlError::Unavailable)
+                    }
+                    Err(LaunchError::NotAvailable) => control_error(ControlError::Unavailable),
+                    Err(error) => ControlResponse::Err {
+                        error: error.code().to_string(),
+                    },
+                };
+            }
+            let mut host_retired = false;
+            match hosts.retire_domain_by_authority(domain, "revoked") {
+                Ok(loss) => {
+                    if let Some(loss) = loss {
+                        retired.push((domain, loss.lost_generation));
+                    }
+                    host_retired = true;
+                }
+                Err(LaunchError::NotAvailable) => {}
+                Err(error) => {
+                    return ControlResponse::Err {
+                        error: error.code().to_string(),
+                    };
+                }
+            }
+            drop(hosts);
             match guard.revoke_domain(domain, reason) {
                 Ok(deliveries) => {
                     // Same ordering rule as the input sink: send while the
@@ -1241,6 +1610,11 @@ fn handle_control_request(
                         {
                             let _ = sender.send(WriterCommand::Messages(delivery.events));
                         }
+                    }
+                    if host_retired {
+                        // A revoked host is gone: seal its domain route and
+                        // candidate rights so no stale producer route survives.
+                        guard.host_lost(domain);
                     }
                     drop(guard);
                     ControlResponse::Ok { credential: None }
@@ -1258,6 +1632,11 @@ fn handle_control_request(
                 .retain(|event| current == Some((event.challenge_id, event.challenge_generation)));
             ControlResponse::TrustedInput { events }
         }
+        // Domain-host operations are intercepted before this dispatcher; this
+        // arm keeps the match exhaustive if a future caller bypasses it.
+        _ => ControlResponse::Err {
+            error: "invalid".to_string(),
+        },
     }
 }
 
@@ -1537,7 +1916,17 @@ mod tests {
         ];
         for request in requests {
             let response = handle_control_request(
-                request, &engine, &writers, &trusted, &commands, None, true, None,
+                request,
+                &engine,
+                &writers,
+                &trusted,
+                &commands,
+                None,
+                true,
+                None,
+                &crate::domain::new_service(None),
+                crate::domain::self_peer(),
+                &mut Vec::new(),
             );
             match response {
                 ControlResponse::Err { error } => {
@@ -1586,6 +1975,9 @@ mod tests {
             None,
             true,
             None,
+            &crate::domain::new_service(None),
+            crate::domain::self_peer(),
+            &mut Vec::new(),
         );
         assert!(matches!(response, ControlResponse::Err { error } if error == "managed"));
         // The display manager's trusted-input queue is not consumed by the
@@ -1618,6 +2010,9 @@ mod tests {
                 Some(target),
                 true,
                 None,
+                &crate::domain::new_service(None),
+                crate::domain::self_peer(),
+                &mut Vec::new(),
             );
             assert!(matches!(response, ControlResponse::Ok { .. }));
             let queued = commands.drain(consumer).into_iter().next();
@@ -1647,6 +2042,9 @@ mod tests {
                 Some(wrong),
                 true,
                 None,
+                &crate::domain::new_service(None),
+                crate::domain::self_peer(),
+                &mut Vec::new(),
             );
             assert!(matches!(response, ControlResponse::Err { error } if error == "seat mismatch"));
         }
@@ -1665,6 +2063,9 @@ mod tests {
             Some(stale),
             true,
             None,
+            &crate::domain::new_service(None),
+            crate::domain::self_peer(),
+            &mut Vec::new(),
         );
         assert!(matches!(response, ControlResponse::Err { error } if error == "seat mismatch"));
         // A missing target is refused.
@@ -1677,6 +2078,9 @@ mod tests {
             None,
             true,
             None,
+            &crate::domain::new_service(None),
+            crate::domain::self_peer(),
+            &mut Vec::new(),
         );
         assert!(
             matches!(response, ControlResponse::Err { error } if error == "seat target required")
@@ -1694,6 +2098,9 @@ mod tests {
                 Some(target),
                 true,
                 None,
+                &crate::domain::new_service(None),
+                crate::domain::self_peer(),
+                &mut Vec::new(),
             );
             assert!(
                 matches!(response, ControlResponse::Err { error } if error == "no display manager")
@@ -1718,6 +2125,9 @@ mod tests {
                 }),
                 false,
                 None,
+                &crate::domain::new_service(None),
+                crate::domain::self_peer(),
+                &mut Vec::new(),
             );
             assert!(
                 matches!(response, ControlResponse::Err { error } if error == "no display manager"),

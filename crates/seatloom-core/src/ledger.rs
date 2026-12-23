@@ -458,6 +458,35 @@ impl TicketLedger {
         quarantined
     }
 
+    /// Mark a frame's storage isolated while leaving its reader tickets
+    /// intact. Late completions may still settle the original account, but
+    /// the storage never becomes reusable.
+    pub fn isolate_frame(&mut self, frame_id: u64) -> bool {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return false;
+        };
+        frame.isolated = true;
+        true
+    }
+
+    /// Quarantine only the scanout reader after actual output stop evidence.
+    /// Copy, capture and GPU obligations stay open until their own evidence
+    /// arrives, so scanout stop and media closure remain separately provable.
+    pub fn quarantine_scanout(&mut self, frame_id: u64) -> Vec<u64> {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        frame.isolated = true;
+        let mut quarantined = Vec::new();
+        for ticket in &mut frame.tickets {
+            if ticket.consumer_kind == ConsumerKind::Scanout && ticket.is_open() {
+                ticket.status = TicketStatus::Quarantined;
+                quarantined.push(ticket.ticket_id);
+            }
+        }
+        quarantined
+    }
+
     pub fn reuse_outcome(&self, frame_id: u64) -> ReuseOutcome {
         let Some(frame) = self.frames.get(&frame_id) else {
             return ReuseOutcome::Pending;
@@ -661,6 +690,33 @@ mod tests {
             SettleOutcome::Settled { .. }
         ));
         assert!(ledger.copies_settled());
+    }
+
+    #[test]
+    fn scanout_quarantine_isolates_without_closing_media_settlement() {
+        let mut ledger = TicketLedger::new();
+        let tickets = ledger
+            .accept_frame(meta(1), &[ConsumerKind::Copy, ConsumerKind::Scanout], 10)
+            .expect("accept");
+        let copy = tickets[0].ticket_id;
+        let scanout = tickets[1].ticket_id;
+        ledger.start_execution(1, true).expect("executing");
+        assert_eq!(
+            ledger.quarantine_scanout(1),
+            vec![scanout],
+            "stop evidence settles only the scanout reader"
+        );
+        assert!(ledger.frame(1).expect("frame").isolated);
+        assert_eq!(
+            ledger.settle_reader(copy, ReaderEvidence::CopyComplete, 7, 11),
+            SettleOutcome::Settled {
+                frame_id: 1,
+                consumer_kind: ConsumerKind::Copy,
+                all_readers_released: false
+            },
+            "media closure is separate evidence, not inferred from scanout stop"
+        );
+        assert_eq!(ledger.reuse_outcome(1), ReuseOutcome::Isolated);
     }
 
     #[test]

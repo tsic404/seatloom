@@ -113,7 +113,7 @@ ln -sfn "$VERSION-$TARGET" "$installed/current"
 install -d -m 0755 "$prefix/bin" "$prefix/share/seatloom" "$prefix/share/doc/seatloom"
 cp -a "$tmp/share/seatloom/." "$prefix/share/seatloom/"
 cp -a "$tmp/share/doc/seatloom/." "$prefix/share/doc/seatloom/"
-for binary in seatloomd seatloom-example-producer seatloom-support; do
+for binary in seatloomd seatloom-domain-host seatloom-example-producer seatloom-support; do
     ln -sfn "../lib/seatloom/current/bin/$binary" "$prefix/bin/$binary"
 done
 cat >"$prefix/share/seatloom/installed.env" <<EOF

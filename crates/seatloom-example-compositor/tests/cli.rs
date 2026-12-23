@@ -14,6 +14,7 @@ fn daemon(dir: &TempDir, outputs: Vec<OutputConfig>) -> seatloomd::DaemonHandle 
             outputs,
         },
         authority_uid: getuid().as_raw(),
+        trusted_supervisor: None,
     })
     .expect("daemon starts")
 }

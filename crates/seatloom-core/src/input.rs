@@ -219,6 +219,22 @@ impl InputRouter {
         entry.route_generation
     }
 
+    /// Seal ordinary input only when the current route belongs to `domain`.
+    /// A renderer loss in another domain must not interrupt this route.
+    pub fn seal_domain_route(&mut self, seat_id: u64, domain: u64) -> Option<u32> {
+        let entry = self.seats.get_mut(&seat_id)?;
+        if entry
+            .active_producer
+            .is_none_or(|(active, _)| active != domain)
+        {
+            return None;
+        }
+        entry.route_generation += 1;
+        entry.sealed = true;
+        entry.active_producer = None;
+        Some(entry.route_generation)
+    }
+
     pub fn seal_all(&mut self, seat_id: u64) -> u32 {
         let entry = self.seats.entry(seat_id).or_insert(SeatRoute {
             seat_id,

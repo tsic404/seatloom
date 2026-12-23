@@ -28,6 +28,7 @@ fn fixture(authority_uid: u32) -> Fixture {
         control_socket: dir.path().join("control.sock"),
         seat,
         authority_uid,
+        trusted_supervisor: None,
     })
     .expect("daemon starts");
     Fixture { _dir: dir, handle }

@@ -333,6 +333,21 @@ impl PresentationBackend for HeadlessBackend {
         })
     }
 
+    fn stop_scanout(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+    ) -> Result<ScanoutStopEvidence, BackendError> {
+        Ok(ScanoutStopEvidence {
+            output_id,
+            output_generation,
+            crtc_id: 0,
+            crtc_active: false,
+            planes: Vec::new(),
+            observed_at_ns: self.clock.mono_ns(),
+        })
+    }
+
     fn label(&self) -> &'static str {
         "headless"
     }

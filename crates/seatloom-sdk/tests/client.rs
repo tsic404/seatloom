@@ -49,6 +49,7 @@ impl TestDaemon {
             control_socket,
             seat,
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         };
         let handle = match backend {
             Some(backend) => start_with_backend(config, backend),
@@ -133,6 +134,7 @@ impl TestDaemon {
                 outputs: vec![OutputConfig::standard("primary", WIDTH, HEIGHT)],
             },
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         };
         let handle = start(config).expect("daemon restarts");
         handle
@@ -218,6 +220,11 @@ fn submission(frame: &Frame, frame_id: u64) -> SubmitBuffer {
         color_space: Some("srgb".to_string()),
         transfer_function: Some("srgb".to_string()),
         transform: Some(0),
+        host_generation: None,
+        launch_id: None,
+        window: None,
+        view: None,
+        host_hit_revision: None,
     }
 }
 
@@ -482,6 +489,11 @@ fn local_backpressure_blocks_the_65th_outstanding_request() {
                     color_space: Some("srgb".to_string()),
                     transfer_function: Some("srgb".to_string()),
                     transform: Some(0),
+                    host_generation: None,
+                    launch_id: None,
+                    window: None,
+                    view: None,
+                    host_hit_revision: None,
                 },
                 fence.as_fd(),
             )
@@ -516,6 +528,11 @@ fn local_backpressure_blocks_the_65th_outstanding_request() {
             color_space: Some("srgb".to_string()),
             transfer_function: Some("srgb".to_string()),
             transform: Some(0),
+            host_generation: None,
+            launch_id: None,
+            window: None,
+            view: None,
+            host_hit_revision: None,
         },
         fence.as_fd(),
     );
@@ -656,6 +673,11 @@ fn reconnect_after_disconnect_rejects_old_object_generations() {
         color_space: Some("srgb".to_string()),
         transfer_function: Some("srgb".to_string()),
         transform: Some(0),
+        host_generation: None,
+        launch_id: None,
+        window: None,
+        view: None,
+        host_hit_revision: None,
     };
     let request = new_client
         .submit(old_submission, fence.as_fd())
@@ -718,6 +740,11 @@ fn dummy_submission(frame_id: u64) -> SubmitBuffer {
         color_space: Some("srgb".to_string()),
         transfer_function: Some("srgb".to_string()),
         transform: Some(0),
+        host_generation: None,
+        launch_id: None,
+        window: None,
+        view: None,
+        host_hit_revision: None,
     }
 }
 

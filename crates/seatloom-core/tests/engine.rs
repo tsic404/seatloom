@@ -262,6 +262,11 @@ impl Harness {
             color_space: Some("srgb".to_string()),
             transfer_function: Some("srgb".to_string()),
             transform: Some(0),
+            host_generation: None,
+            launch_id: None,
+            window: None,
+            view: None,
+            host_hit_revision: None,
         })
     }
 
@@ -567,6 +572,7 @@ fn activation_rejects_expiry_bad_binding_and_bad_signature() {
             issued_at_ns: NOW,
             expires_at_ns: NOW + 30_000_000_000,
             nonce: [9u8; 16],
+            renderer_generation: 1,
         };
         overrides(&mut claims);
         h.engine
@@ -1216,7 +1222,7 @@ fn revoke_seals_new_submits_and_settles_old_accounts_only() {
 }
 
 #[test]
-fn disconnect_quarantines_open_tickets_without_reusable_events() {
+fn disconnect_isolates_open_storage_without_reusable_events() {
     let mut h = Harness::with_config(EngineConfig::new(seat_config()), Box::new(QueuedBackend));
     h.hello();
     let conn = h.activate_current();
@@ -1228,11 +1234,15 @@ fn disconnect_quarantines_open_tickets_without_reusable_events() {
 
     h.engine.disconnect(conn);
     assert_eq!(h.engine.quarantined_count(), 1);
-    assert_eq!(h.engine.quarantined_ticket_ids(), vec![ticket_id]);
     assert!(h.engine.active_producer(DOMAIN).is_none());
     assert!(
         h.engine.complete_ticket(ticket_id).is_empty(),
         "no events after disconnect"
+    );
+    assert_eq!(
+        h.engine.quarantined_ticket_ids(),
+        Vec::<u64>::new(),
+        "storage isolation must not quarantine the open ticket accounts"
     );
 
     // A new producer can be granted and activated for the same domain.

@@ -461,6 +461,11 @@ impl CompositorSession {
             color_space: frame.color_space(),
             transfer_function: frame.transfer_function(),
             transform: Some(frame.transform),
+            host_generation: None,
+            launch_id: None,
+            window: None,
+            view: None,
+            host_hit_revision: None,
         };
         let fence = ready_fence()?;
         let request = self.client.submit(submission, fence.as_fd())?;
