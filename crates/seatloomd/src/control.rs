@@ -126,6 +126,19 @@ pub struct SeatRecord {
     pub state: String,
 }
 
+/// One explicit batch item. The wire discriminator keeps successful Seat
+/// projections and per-position `unavailable` entries unambiguous.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SeatStatusItem {
+    Seat {
+        seat_id: u64,
+        seat_generation: u32,
+        state: String,
+    },
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ControlResponse {
@@ -142,6 +155,9 @@ pub enum ControlResponse {
     },
     Seats {
         seats: Vec<SeatRecord>,
+    },
+    SeatStatusBatch {
+        results: Vec<SeatStatusItem>,
     },
     Layer {
         layer_id: u64,
@@ -249,13 +265,58 @@ pub fn write_request_with_seat<W: Write>(
     let mut value = serde_json::to_value(request)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     if let Some(object) = value.as_object_mut() {
-        if !object.contains_key("seat") && !object.contains_key("seat_id") {
+        if let Some(seat) = object.get("seat") {
+            let seat = seat.as_u64().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seat must be an unsigned integer",
+                )
+            })?;
+            if seat != seat_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seat conflicts with target",
+                ));
+            }
+        }
+        if let Some(canonical) = object.get("seat_id") {
+            let canonical = canonical.as_u64().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seat_id must be an unsigned integer",
+                )
+            })?;
+            if canonical != seat_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seat_id conflicts with target",
+                ));
+            }
+        } else {
             object.insert("seat_id".to_string(), serde_json::json!(seat_id));
         }
-        object.insert(
-            "seat_generation".to_string(),
-            serde_json::json!(seat_generation),
-        );
+        if let Some(canonical) = object.get("seat_generation") {
+            let canonical = canonical.as_u64().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seat_generation must be an unsigned integer",
+                )
+            })?;
+            let canonical = u32::try_from(canonical).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "seat_generation out of range")
+            })?;
+            if canonical != seat_generation {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seat_generation conflicts with target",
+                ));
+            }
+        } else {
+            object.insert(
+                "seat_generation".to_string(),
+                serde_json::json!(seat_generation),
+            );
+        }
     }
     let body = serde_json::to_vec(&value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
@@ -287,6 +348,97 @@ pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<ControlRequest
 pub struct SeatTarget {
     pub seat_id: u64,
     pub seat_generation: u32,
+}
+
+pub(crate) enum SupervisorRequest {
+    Untargeted(ControlRequest),
+    Targeted {
+        target: SeatTarget,
+        request: ControlRequest,
+    },
+    SeatStatusBatch(Vec<Option<SeatTarget>>),
+}
+
+fn parse_seat_target(value: &serde_json::Value) -> Result<SeatTarget, ()> {
+    let seat_id = value.get("seat_id").and_then(|v| v.as_u64()).ok_or(())?;
+    let generation = value
+        .get("seat_generation")
+        .and_then(|v| v.as_u64())
+        .ok_or(())?;
+    let seat_generation = u32::try_from(generation).map_err(|_| ())?;
+    if let Some(seat) = value.get("seat") {
+        let seat = seat.as_u64().ok_or(())?;
+        if seat != seat_id {
+            return Err(());
+        }
+    }
+    Ok(SeatTarget {
+        seat_id,
+        seat_generation,
+    })
+}
+
+pub(crate) fn request_binds_target(target: SeatTarget, request: &ControlRequest) -> bool {
+    match request {
+        ControlRequest::GrantLogin { seat, .. } | ControlRequest::IssueCredential { seat, .. } => {
+            *seat == target.seat_id
+        }
+        ControlRequest::InputRoute {
+            seat_id,
+            seat_generation,
+            ..
+        } => *seat_id == target.seat_id && *seat_generation == target.seat_generation,
+        _ => true,
+    }
+}
+
+pub(crate) fn parse_supervisor_request(
+    mut value: serde_json::Value,
+) -> Result<SupervisorRequest, ()> {
+    let op = value
+        .get("op")
+        .and_then(|v| v.as_str())
+        .ok_or(())?
+        .to_string();
+    if value.get("targets").is_some() {
+        if op != "seat_status"
+            || value.get("seat_id").is_some()
+            || value.get("seat_generation").is_some()
+            || value.get("seat").is_some()
+        {
+            return Err(());
+        }
+        let Some(items) = value.get("targets").and_then(|v| v.as_array()) else {
+            return Err(());
+        };
+        if items.len() > 256 {
+            return Err(());
+        }
+        return Ok(SupervisorRequest::SeatStatusBatch(
+            items
+                .iter()
+                .map(|item| parse_seat_target(item).ok())
+                .collect(),
+        ));
+    }
+    let has_explicit = value.get("seat_id").is_some() || value.get("seat_generation").is_some();
+    let has_seat = value.get("seat").is_some();
+    if !has_explicit && !has_seat {
+        let request = serde_json::from_value(value).map_err(|_| ())?;
+        return Ok(SupervisorRequest::Untargeted(request));
+    }
+    let target = parse_seat_target(&value)?;
+    if op != "input_route" {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("seat_id");
+            object.remove("seat_generation");
+        }
+    }
+    let request: ControlRequest = serde_json::from_value(value).map_err(|_| ())?;
+    if !request_binds_target(target, &request) {
+        return Err(());
+    }
+    Ok(SupervisorRequest::Targeted { target, request })
 }
 
 /// Read one framed request together with its optional supervisor seat target.

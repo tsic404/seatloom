@@ -20,7 +20,7 @@ use seatloom_example_compositor::{
     StoragePattern, Tier,
 };
 use seatloom_sdk::{ConnectOptions, EventKind, EventMode};
-use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
+use seatloomd::control::{read_response, write_request_with_seat, ControlRequest, ControlResponse};
 use seatloomd::proc::process_start_time;
 
 const MAX_CREDENTIAL_LEN: usize = 4096;
@@ -51,6 +51,10 @@ struct Args {
     /// Seat id used by the supervisor.
     #[arg(long, default_value_t = 1)]
     seat: u64,
+
+    /// Seat generation the control request is bound to.
+    #[arg(long, default_value_t = 1)]
+    seat_generation: u32,
 
     /// Output alias to present on. Repeatable; the default is every authorized
     /// output.
@@ -110,6 +114,8 @@ fn run_supervisor(args: &Args) -> Result<(), String> {
     println!("supervisor: granting login instance {}", args.login);
     connect_control(
         &args.control_socket,
+        args.seat,
+        args.seat_generation,
         ControlRequest::GrantLogin {
             login_instance: args.login,
             login_generation: 1,
@@ -164,6 +170,7 @@ fn run_supervisor(args: &Args) -> Result<(), String> {
             login: args.login,
             domain: args.domain,
             seat: args.seat,
+            seat_generation: args.seat_generation,
             pid,
             start_time,
         },
@@ -190,6 +197,7 @@ struct CredentialRequest {
     login: u64,
     domain: u64,
     seat: u64,
+    seat_generation: u32,
     pid: u32,
     start_time: u64,
 }
@@ -203,6 +211,8 @@ fn issue_credential(socket: &PathBuf, request: CredentialRequest) -> Result<Vec<
     loop {
         let outcome = connect_control(
             socket,
+            request.seat,
+            request.seat_generation,
             ControlRequest::IssueCredential {
                 login_instance: request.login,
                 login_generation: 1,
@@ -224,10 +234,16 @@ fn issue_credential(socket: &PathBuf, request: CredentialRequest) -> Result<Vec<
     }
 }
 
-fn connect_control(socket: &PathBuf, request: ControlRequest) -> Result<Vec<u8>, String> {
+fn connect_control(
+    socket: &PathBuf,
+    seat_id: u64,
+    seat_generation: u32,
+    request: ControlRequest,
+) -> Result<Vec<u8>, String> {
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|err| format!("connect control socket: {err}"))?;
-    write_request(&mut stream, &request).map_err(|err| format!("send request: {err}"))?;
+    write_request_with_seat(&mut stream, seat_id, seat_generation, &request)
+        .map_err(|err| format!("send request: {err}"))?;
     match read_response(&mut stream).map_err(|err| format!("read response: {err}"))? {
         Some(ControlResponse::Ok { credential }) => Ok(credential.unwrap_or_default()),
         Some(ControlResponse::Err { error }) => Err(format!("control plane: {error}")),
