@@ -32,6 +32,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::Connection;
 
 use crate::deployment::{systemd_escape_string, DeploymentConfig};
+use seatloom_core::GreeterSessionClose;
 
 const MAX_ANCHOR_FRAME: usize = 16 * 1024;
 const MAX_STARTUP_RECORD_BYTES: usize = 64 * 1024;
@@ -1847,7 +1848,7 @@ fn declared_template_slice(text: &str) -> Result<Option<String>, String> {
     Ok(Some(value))
 }
 
-fn expected_template_slice(template_unit: &str, template_text: &str) -> Result<String, String> {
+pub fn expected_template_slice(template_unit: &str, template_text: &str) -> Result<String, String> {
     if let Some(declared) = declared_template_slice(template_text)? {
         return Ok(declared);
     }
@@ -3276,6 +3277,12 @@ pub enum AnchorRequest {
         anchor_pid: u32,
         anchor_start_time: u64,
     },
+    SessionClosed {
+        startup_instance: String,
+        close_session: i32,
+        setcred: i32,
+        end: i32,
+    },
     Shutdown,
 }
 
@@ -3295,6 +3302,7 @@ pub enum AnchorResponse {
         service_generation: u64,
         seat_probe_generation: u64,
     },
+    SessionClosed,
     Shutdown,
     Rejected {
         reason: String,
@@ -3375,6 +3383,7 @@ struct RecordState {
     exited: bool,
     trusted_record: Option<TrustedStartupRecord>,
     session_verified: bool,
+    session_close: Option<(u32, seatloom_core::GreeterSessionClose)>,
 }
 
 struct PendingBootstrap {
@@ -3436,6 +3445,7 @@ impl StartupRegistry {
                 exited: false,
                 trusted_record: None,
                 session_verified: true,
+                session_close: None,
             },
         );
     }
@@ -3621,6 +3631,7 @@ impl StartupRegistry {
                 exited: false,
                 trusted_record: Some(record.clone()),
                 session_verified: self.session_hook.is_none(),
+                session_close: None,
             },
         );
         Ok(record)
@@ -3850,8 +3861,41 @@ impl StartupRegistry {
             bootstrap_pidfd: accepted.bootstrap_pidfd.clone(),
         });
         state.accepted_at = Some(now);
+        state.session_close = None;
         self.accepted_sessions.insert(session_id.clone());
         Ok(accepted)
+    }
+
+    pub fn note_session_close(
+        &mut self,
+        startup_instance: &str,
+        anchor_pid: u32,
+        close: seatloom_core::GreeterSessionClose,
+    ) -> bool {
+        let Some(state) = self.records.get_mut(startup_instance) else {
+            return false;
+        };
+        let Some(accepted) = &state.accepted else {
+            return false;
+        };
+        if accepted.anchor_pid != anchor_pid {
+            return false;
+        }
+        state.session_close = Some((anchor_pid, close));
+        true
+    }
+
+    pub fn session_close(
+        &self,
+        startup_instance: &str,
+        anchor_pid: u32,
+    ) -> Option<seatloom_core::GreeterSessionClose> {
+        let state = self.records.get(startup_instance)?;
+        state.accepted.as_ref()?;
+        match state.session_close {
+            Some((pid, close)) if pid == anchor_pid => Some(close),
+            _ => None,
+        }
     }
 
     pub fn mark_exited(&mut self, startup_instance: &str) {
@@ -4084,12 +4128,20 @@ fn serve_anchor(
                             },
                             None,
                         )?;
+                        break;
                     }
                     Err(reject_reason) => {
                         reject(&mut stream, reject_reason.to_string());
                         break;
                     }
                 }
+            }
+            AnchorRequest::SessionClosed { .. } => {
+                reject(
+                    &mut stream,
+                    "session close requires a registered anchor".to_string(),
+                );
+                break;
             }
             AnchorRequest::Shutdown => {
                 let _ = write_anchor_response(&mut stream, &AnchorResponse::Shutdown, None);
@@ -4124,11 +4176,36 @@ fn serve_anchor(
                     )
                 {
                     match read_frame(&mut stream) {
-                        Ok(Some(body)) => {
-                            if matches!(
-                                serde_json::from_slice::<AnchorRequest>(&body),
-                                Ok(AnchorRequest::Shutdown)
-                            ) {
+                        Ok(Some(body)) => match serde_json::from_slice::<AnchorRequest>(&body) {
+                            Ok(AnchorRequest::SessionClosed {
+                                startup_instance,
+                                close_session,
+                                setcred,
+                                end,
+                            }) => {
+                                let recorded = registry
+                                    .lock()
+                                    .expect("anchor registry")
+                                    .note_session_close(
+                                        &startup_instance,
+                                        peer.pid,
+                                        GreeterSessionClose {
+                                            close_session,
+                                            setcred,
+                                            end,
+                                        },
+                                    );
+                                let response = if recorded {
+                                    AnchorResponse::SessionClosed
+                                } else {
+                                    AnchorResponse::Rejected {
+                                        reason: "session close does not match this anchor"
+                                            .to_string(),
+                                    }
+                                };
+                                let _ = write_anchor_response(&mut stream, &response, None);
+                            }
+                            Ok(AnchorRequest::Shutdown) => {
                                 let _ = write_anchor_response(
                                     &mut stream,
                                     &AnchorResponse::Shutdown,
@@ -4136,7 +4213,8 @@ fn serve_anchor(
                                 );
                                 break;
                             }
-                        }
+                            _ => {}
+                        },
                         Ok(None) | Err(_) => break,
                     }
                     thread::sleep(Duration::from_millis(20));
@@ -4222,6 +4300,24 @@ impl AnchorConnection {
 
     pub fn shutdown(&mut self) -> io::Result<AnchorResponse> {
         write_anchor_request(&mut self.stream, &AnchorRequest::Shutdown, None)?;
+        read_anchor_response(&mut self.stream)
+    }
+
+    pub fn session_closed(
+        &mut self,
+        startup_instance: &str,
+        close: GreeterSessionClose,
+    ) -> io::Result<AnchorResponse> {
+        write_anchor_request(
+            &mut self.stream,
+            &AnchorRequest::SessionClosed {
+                startup_instance: startup_instance.to_string(),
+                close_session: close.close_session,
+                setcred: close.setcred,
+                end: close.end,
+            },
+            None,
+        )?;
         read_anchor_response(&mut self.stream)
     }
 }
@@ -4863,12 +4959,13 @@ pub fn run_anchor(deployment_config_path: &Path, startup_instance: String) -> Re
         AnchorResponse::Rejected { reason } => return Err(format!("anchor rejected: {reason}")),
         _ => return Err("unexpected anchor registration response".to_string()),
     }
-    wait_for_anchor_shutdown(&mut connection, &mut session);
+    wait_for_anchor_shutdown(&mut connection, &startup_instance, &mut session);
     Ok(())
 }
 
 fn wait_for_anchor_shutdown(
     connection: &mut AnchorConnection,
+    startup_instance: &str,
     session: &mut seatloom_core::GreeterDeviceSession,
 ) {
     // A shutdown request or a closed supervisor channel ends the held session.
@@ -4893,7 +4990,11 @@ fn wait_for_anchor_shutdown(
             Err(_) => break,
         }
     }
-    session.close();
+    let close = session.close();
+    let _ = connection
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = connection.session_closed(startup_instance, close);
 }
 
 #[cfg(test)]
@@ -5090,6 +5191,26 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
+        let unregistered_close = GreeterSessionClose {
+            close_session: 0,
+            setcred: 0,
+            end: 0,
+        };
+        let mut unregistered =
+            AnchorConnection::connect(&path).expect("connect unregistered close");
+        match unregistered
+            .session_closed("instance", unregistered_close)
+            .expect("unregistered close response")
+        {
+            AnchorResponse::Rejected { .. } => {}
+            other => panic!("unregistered close must be rejected, got {other:?}"),
+        }
+        assert!(registry
+            .lock()
+            .unwrap()
+            .session_close("instance", own_pid)
+            .is_none());
+
         let mut client = AnchorConnection::connect(&path).expect("connect");
         match client.identify("instance").expect("identify") {
             AnchorResponse::Assignment {
@@ -5124,6 +5245,34 @@ mod tests {
             other => panic!("expected registered, got {other:?}"),
         }
         assert!(registry.lock().unwrap().accepted("instance").is_some());
+        let reported_close = GreeterSessionClose {
+            close_session: 0,
+            setcred: 25,
+            end: 0,
+        };
+        match client
+            .session_closed("other", reported_close)
+            .expect("mismatched close response")
+        {
+            AnchorResponse::Rejected { .. } => {}
+            other => panic!("mismatched close must be rejected, got {other:?}"),
+        }
+        assert!(registry
+            .lock()
+            .unwrap()
+            .session_close("instance", own_pid)
+            .is_none());
+        match client
+            .session_closed("instance", reported_close)
+            .expect("session closed response")
+        {
+            AnchorResponse::SessionClosed => {}
+            other => panic!("expected session closed, got {other:?}"),
+        }
+        assert_eq!(
+            registry.lock().unwrap().session_close("instance", own_pid),
+            Some(reported_close)
+        );
         // A second connection cannot deliver the same startup instance again.
         let mut replay = AnchorConnection::connect(&path).expect("connect replay");
         match replay

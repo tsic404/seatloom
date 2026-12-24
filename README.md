@@ -63,9 +63,10 @@ The authoritative design lives in the project design repository
 `verification/end-to-end-baseline.md`.
 
 The control socket drives system-side operations: Seat status, lock, unlock,
-logout, VT yield/resume, hotplug, GPU reset, compositor/control-plane loss,
-trusted UI layers, output quarantine/re-probe, input routing and trace dump,
-alongside login grants, credential issuance and revocation. Trusted display
+logout, hotplug, GPU reset, compositor/control-plane loss, trusted UI layers,
+output quarantine/re-probe, input routing and trace dump, alongside login
+grants, credential issuance and revocation. VT yield/resume requests are
+refused as `unavailable` in this build. Trusted display
 is not a control confirmation: the engine marks a trusted layer displayed only
 from a flip whose layer set and commit sequence match the frame's approved
 composition. Frame submissions must carry their own color space, transfer
@@ -135,11 +136,19 @@ without development headers still build:
   (`ScanoutStopEvidence`). A commit whose flip event does not arrive is
   reported as `Uncertain`; its output generation is quarantined so later
   frames cannot reach the backend or replace retained resources until an
-  explicit re-probe, never presented or reused.
-- `--session auto|libseat|none` loads `libseat` at runtime. The session thread
-  handles logind/seatd VT enable/disable handoff, acknowledges disable only
-  after the daemon stops scanout, and opens DRM/input devices through
-  `libseat_open_device`. Disable suspends the Seat; enable reopens the DRM
+  explicit re-probe, never presented or reused. A `--session` host device
+  chain is optional for logical Seats; managed device sessions are registered
+  per logical Seat by deployment configuration and a per-Seat anchor, and the
+  daemon proves logind's `TakeControl`/`TakeDevice` authority for that Seat's
+  device instead of relying on a host-wide session; cooperative pause/resume
+  is not enabled in the managed display-manager entry.
+- `--session auto|libseat|none` optionally loads one host-wide `libseat`
+  device-access chain at runtime for the physical console (Logical Seats are
+  owned by Seatloom and are not logind/libseat Seat identities). The session
+  thread acknowledges disable only after the daemon stops scanout and opens
+  DRM/input devices through `libseat_open_device`; when no host session or the
+  session cannot open an assigned card, the deployment device permissions open
+  it directly. Disable suspends the console Seat; enable reopens the DRM
   device, advances device/output generations and resumes into recovery.
 - `--input auto|libinput|none` loads `libinput`/`libudev` at runtime, assigns
   the configured seat name, opens devices through the libseat session when
@@ -178,6 +187,75 @@ tests and the smoke script; it advertises no refresh timing range or VRR
 capability. Physical display evidence belongs to deployment acceptance, not
 this repository document.
 
+
+## Display manager and Greeter
+
+`seatloomd --display-manager` is the formal boot/VT login entry (C-R6/C-R6-P).
+It is started by `seatloomd.service` under the package's dedicated non-root
+service account and reads all deployment values from a protected deployment
+config (`--deployment-config`). For each accepted Seat it starts a static
+per-seat systemd template instance running the narrow bootstrap and
+`session-anchor`, records trusted startup evidence under
+`/run/seatloom/managed-sessions/`, registers a managed logind device session
+on the target SystemSeat, proves `TakeControl(false)` and `TakeDevice` through
+an independent per-Seat logind connection, and runs the built-in trusted
+Greeter. It authenticates through the human-login PAM service, starts the
+deployment session supervisor and returns to the Greeter on logout. The
+desktop opens only after the session compositor becomes the active producer and
+its first frame is actually presented; authentication and process launch are
+not readiness. This narrowed entry does not enable cooperative pause/resume,
+per-Seat input shares, retirement isolation or VT handoff, and it does not
+claim Greeter readiness because no managed trusted-input path is installed.
+
+The C-R6-P protected deployment values (anchor entry and path, per-seat unit
+naming, service account and UID, greeter and user PAM service literals,
+fixed human-login session entry, protected channel, supported systemd/logind
+versions and timeouts) are release-owned. `seatloomd` has no
+default for them: a missing, invalid or unprotected value fails closed as
+`unconfigured` and no Seat is exposed; the removed capability keys
+`vt_allocation`, `vt_timeout_ms`, `pause_timeout_ms` and per-seat `vt` are
+rejected as `unconfigured`. The session supervisor comes from
+`--session-command` and must match `user_session_entry` in the protected
+config; seatloom has no built-in session path and no default. Starting the
+display manager without either flag fails with a startup diagnostic (exit 2)
+and never substitutes a path. A LUWE deployment configures its own
+`luwe-session` path; seatloom does not require or install LUWE:
+
+```sh
+export SEATLOOM_DEPLOYMENT_CONFIG=/etc/seatloom/deployment.json
+export SEATLOOM_SESSION_COMMAND=/path/to/deployment/session-agent
+sudo seatloomd --display-manager \
+    --deployment-config "$SEATLOOM_DEPLOYMENT_CONFIG" \
+    --session-command "$SEATLOOM_SESSION_COMMAND" \
+    --producer-socket /run/seatloom/runtime/producer.sock \
+    --control-socket /run/seatloom/runtime/control.sock \
+    --ready-file /run/seatloom/runtime/ready
+```
+
+The session supervisor starts the compositor child, writes that child's decimal
+PID and a newline to descriptor 3 (`SEATLOOM_CREDENTIAL_FD`), then reads the
+one-time producer credential from the same descriptor. The daemon verifies the
+PID is a live child in the login session with the login UID and binds the
+credential to that process instance; the supervisor passes it to the
+compositor for its producer handshake. The credential never appears in argv,
+the environment, logs, diagnostics or trace.
+
+`packaging/seatloomd.service`, `packaging/seatloom-session-anchor@.service`,
+`packaging/tmpfiles.d/seatloom.conf`, `packaging/seatloomd.env.example` and
+both PAM stacks (`packaging/pam.d/seatloom` for human login,
+`packaging/pam.d/seatloom-greeter` for the anchor's device session) are
+included in the official artifact.
+`docs/operations.md` has the systemd install, the deployment-config schema, the
+managed device-session/anchor flow, expected Greeter outcomes, session contract
+and privileged `seatloom-support --status`, `--lock` and `--logout` recovery
+commands. All Seats are explicit logical Seats: the managed path takes them
+from the deployment config and checks the current logind `ListSeats` at
+startup (there is no implicit `seat0`; this narrowed entry does not subscribe
+to later `SeatNew`/`SeatRemoved` events); the non-managed path takes the
+complete list from `--seat`/`SEATLOOM_SEATS`,
+`--seat-name` only filters configured logical Seats, and every seat-scoped
+control request carries `seat_id` and `seat_generation`.
+
 ## Build and test
 
 Requires a stable Rust toolchain (rustfmt and clippy are part of CI).
@@ -191,11 +269,11 @@ bash scripts/smoke.sh
 
 CI (`.github/workflows/ci.yml`) runs formatting, clippy with
 `-D warnings`, the full test suite, the conformance fixtures, the smoke test,
-and a line-coverage gate of at least 80%. The packaging gate
-(`packaging/tests.sh`: reproducibility, install, upgrade and downgrade
-refusal) is required in CI but not wired yet: the automation identity cannot
-push workflow changes. See `docs/operations.md` for the pending permission and
-the job to add.
+`packaging/tests.sh`, and a line-coverage gate of at least 80%. The packaging
+gate covers reproducibility, install, upgrade and downgrade refusal plus the
+same-UID endpoint/view probe inside a user and mount namespace; an environment
+that cannot provide the namespaces reports `BLOCKED` and fails rather than
+skipping the probe.
 
 Packaging, installation and version verification live in `packaging/`:
 
@@ -332,8 +410,8 @@ repository): it exists to exercise the announced producer surface end to end.
 
 ```sh
 target/debug/seatloom-example-compositor \
-    --control-socket /run/seatloom/control.sock \
-    --producer-socket /run/seatloom/producer.sock \
+    --control-socket /run/seatloom/runtime/control.sock \
+    --producer-socket /run/seatloom/runtime/producer.sock \
     --login 1 --domain 1 --seat 1 --frames 2
 ```
 

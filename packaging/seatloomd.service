@@ -1,0 +1,39 @@
+[Unit]
+Description=Seatloom system compositor and display manager
+Documentation=file:/usr/local/share/doc/seatloom/README.md
+After=systemd-user-sessions.service
+Conflicts=getty@tty1.service
+Before=graphical.target
+
+[Service]
+Type=simple
+# C-R6-P: dedicated non-root service account. The numeric UID, anchor entry,
+# per-seat unit naming, PAM services, protected channel, supported
+# systemd/logind versions and timeout values come from the protected
+# deployment config; the unit embeds no deployment value as a default.
+User=seatloom
+Group=seatloom
+# /run/seatloom and /run/seatloom/managed-sessions are owned by the packaged
+# tmpfiles.d entry so trusted startup records survive a seatloomd stop/start
+# and are not removed by RuntimeDirectory= on service stop. The runtime
+# endpoints live in /run/seatloom/runtime, the only directory writable by
+# the non-root service UID.
+EnvironmentFile=-/etc/seatloom/seatloomd.env
+# Devices arrive only through the proven logind TakeDevice grant on the
+# managed session (no direct node access and no generic device groups). The
+# only capabilities are the ones needed to enter an authenticated user
+# session as that user's UID.
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+ExecStart=/usr/local/bin/seatloomd --display-manager \
+    --deployment-config "${SEATLOOM_DEPLOYMENT_CONFIG}" \
+    --authority-uid 0 \
+    --session-command "${SEATLOOM_SESSION_COMMAND}" \
+    --producer-socket /run/seatloom/runtime/producer.sock \
+    --control-socket /run/seatloom/runtime/control.sock \
+    --ready-file /run/seatloom/runtime/ready
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,19 @@
+# Device-session (greeter class) PAM service for the per-Seat session-anchor.
+#
+# C-R6-P: this stack is separate from the human login PAM service. The literal
+# service name is a release deployment value (greeter_pam_service in the
+# protected deployment config); install this stack under that name. The narrow
+# anchor sets PAM_USER to the service account and XDG_SEAT /
+# XDG_SESSION_CLASS=greeter from the trusted startup record.
+#
+# It only opens and closes the machine session: it never prompts for or
+# verifies a user password and never allows an arbitrary account to log in.
+# pam_systemd registers the Session and paired close_class teardown runs on
+# session close. Replace "seatloom" below with the deployment's service
+# account name.
+auth required pam_succeed_if.so user = seatloom
+auth required pam_permit.so
+account required pam_succeed_if.so user = seatloom
+account required pam_unix.so
+session required pam_systemd.so
+session optional pam_unix.so

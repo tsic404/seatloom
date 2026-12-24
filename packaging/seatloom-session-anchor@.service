@@ -1,0 +1,17 @@
+[Unit]
+Description=Seatloom managed session anchor %N
+Requisite=seatloomd.service
+After=seatloomd.service
+StopPropagatedFrom=seatloomd.service
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+User=seatloom
+Group=seatloom
+# The bootstrap and anchor report evidence over the protected channel and must
+# not read or write trusted startup records even though they share the
+# service UID.
+InaccessiblePaths=/run/seatloom/managed-sessions
+ExecStart=/usr/local/bin/seatloomd --session-bootstrap --deployment-config /etc/seatloom/deployment.json --unit-instance %N
+KillMode=control-group

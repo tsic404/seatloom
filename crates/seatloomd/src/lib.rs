@@ -14,6 +14,7 @@ pub mod deployment;
 pub mod display_manager;
 pub mod effect;
 pub mod logind;
+pub mod managed;
 pub mod managed_session;
 pub mod multi_seat;
 pub mod package;

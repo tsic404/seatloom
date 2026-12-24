@@ -86,7 +86,7 @@ missing value is 待证 and cannot be used for performance or isolation claims.
 | Driver | `i915` (in-tree) | observed |
 | Mode | HDMI-A-2 reports `4096x2160`, `3840x2160` among its modes; refresh timings were not read back | 待证 |
 | Refresh | no vblank/flip timestamps were collected; every `refresh.*` tier stays closed | 待证 |
-| Seat topology | one Seat configured; `seatd` and `systemd-logind` are present; no seat session is attached to the build user, so `card0` (`root:video`, 0660) cannot be opened | 待证 |
+| Seat topology | logical multi-Seat runtime is implemented and covered by deterministic tests; Seats are Seatloom-owned deployment configuration, not logind seat identities; this host probe configured one logical Seat and cannot open `card0` (`root:video`, 0660) without deployment device permissions | 待证 |
 | Sync path | explicit sync-file acquire fence on the Buffer path (tested); no physical fence timing recorded | partially 待证 |
 | Output paths | `direct`, `plane`, `full` selected by configuration and probe; host probe could not run without DRM master | 待证 for physical commit |
 | Tool versions | `cargo 1.100.1`, `rustc 1.100.1` | observed |
@@ -108,7 +108,7 @@ seatloom-support
 seatloomd --support-info --backend drm --composition-mode full --output primary=4096x2160
 
 # Runtime view of a running daemon (authoritative for announced + effective)
-seatloom-support --control-socket /run/seatloom/control.sock --json
+seatloom-support --control-socket /run/seatloom/runtime/control.sock --json
 
 # Attempt to enable a closed tier: refused with the unlift condition
 seatloom-support --tier refresh.120

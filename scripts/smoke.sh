@@ -23,6 +23,7 @@ trap cleanup EXIT
 # deterministic protocol check, and a host with DRM master access or readable
 # input devices must not change which backend or input path it exercises.
 target/debug/seatloomd \
+    --seat seat0 \
     --backend headless \
     --session none \
     --input none \

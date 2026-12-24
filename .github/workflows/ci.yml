@@ -26,6 +26,8 @@ jobs:
         run: cargo run -p seatloom-protocol --bin seatloom-conformance -- conformance
       - name: End-to-end producer smoke test
         run: bash scripts/smoke.sh
+      - name: Packaging reproducibility, install and endpoint probe
+        run: bash packaging/tests.sh
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Coverage (lines >= 80%)
         run: cargo llvm-cov --workspace --fail-under-lines 80 --lcov --output-path lcov.info

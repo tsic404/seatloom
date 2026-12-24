@@ -22,6 +22,8 @@ use crate::logind::{
     ActiveSession, LogindClient, LogindError, LogindEvent, LogindSession, PauseKind, TakeDevice,
 };
 
+pub type ControlBarrier<'a> = &'a mut dyn FnMut(&str, Option<&str>) -> Result<(), String>;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ManagedError {
     #[error("logind has no current owner")]
@@ -167,6 +169,9 @@ pub trait LogindAuthority: Send + Sync {
     fn get_seat(&self, owner: &str, seat_name: &str) -> Result<String, LogindError>;
     fn list_seats(&self, owner: &str) -> Result<Vec<(String, String)>, LogindError>;
     fn unique_name(&self) -> Option<String>;
+    fn bus_id(&self) -> Option<String> {
+        None
+    }
     fn session_props(&self, owner: &str, session_path: &str) -> Result<LogindSession, LogindError>;
     fn seat_active_session(
         &self,
@@ -223,6 +228,10 @@ impl LogindAuthority for LogindClient {
 
     fn unique_name(&self) -> Option<String> {
         LogindClient::unique_name(self)
+    }
+
+    fn bus_id(&self) -> Option<String> {
+        LogindClient::bus_id(self).ok()
     }
 
     fn session_props(&self, owner: &str, session_path: &str) -> Result<LogindSession, LogindError> {
@@ -415,6 +424,15 @@ impl ManagedSeatSession {
         anchor: &AcceptedAnchor,
         plan: &SeatDevicePlan,
     ) -> Result<Self, ManagedError> {
+        Self::open_with_control_barrier(authority, anchor, plan, None)
+    }
+
+    pub fn open_with_control_barrier(
+        authority: Arc<dyn LogindAuthority>,
+        anchor: &AcceptedAnchor,
+        plan: &SeatDevicePlan,
+        control_barrier: Option<ControlBarrier<'_>>,
+    ) -> Result<Self, ManagedError> {
         if !anchor.is_alive() {
             return Err(ManagedError::AnchorDead);
         }
@@ -472,6 +490,14 @@ impl ManagedSeatSession {
             plan,
             None,
         )?;
+
+        if let Some(barrier) = control_barrier {
+            let unique_name = authority.unique_name().ok_or_else(|| {
+                ManagedError::Authority("control client unique name unavailable".to_string())
+            })?;
+            let bus_id = authority.bus_id();
+            barrier(&unique_name, bus_id.as_deref()).map_err(ManagedError::Authority)?;
+        }
 
         authority
             .take_control(&owner, &session_path, false)
