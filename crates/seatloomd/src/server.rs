@@ -28,6 +28,7 @@ use crate::control::{self, ControlRequest, ControlResponse, SeatTarget, TrustedI
 use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::revocation::RevocationAuthority;
+use crate::vt::VtProof;
 
 /// Daemon endpoints and the authorized account. Only `authority_uid` may issue
 /// login grants and credentials on the control socket.
@@ -291,6 +292,7 @@ pub struct DaemonHandle {
     trusted_inputs: TrustedInputQueue,
     display_commands: DisplayCommandQueue,
     managed: bool,
+    vt_proof: Option<Arc<VtProof>>,
 }
 
 impl DaemonHandle {
@@ -351,7 +353,31 @@ impl DaemonHandle {
             &self.display_commands,
             None,
             self.managed,
+            self.vt_proof.as_ref(),
         )
+    }
+
+    /// In-process targeted dispatch for the multi-Seat supervisor. The
+    /// supervisor has already resolved the Seat and checked its generation.
+    pub(crate) fn control_request_targeted(
+        &self,
+        target: SeatTarget,
+        request: ControlRequest,
+    ) -> ControlResponse {
+        handle_control_request(
+            request,
+            &self.engine,
+            &self.writers,
+            &self.trusted_inputs,
+            &self.display_commands,
+            Some(target),
+            self.managed,
+            self.vt_proof.as_ref(),
+        )
+    }
+
+    pub(crate) fn is_managed(&self) -> bool {
+        self.managed
     }
 
     pub fn stop(&self) {
@@ -383,6 +409,25 @@ impl Drop for DaemonHandle {
 pub fn start(config: DaemonConfig) -> io::Result<DaemonHandle> {
     let clock = Arc::new(SystemClock);
     start_with_backend(config, Box::new(HeadlessBackend::new(clock)))
+}
+
+/// Start the single-Seat daemon with an explicit platform VT proof token.
+/// Production multi-Seat startup constructs this token from the device
+/// session's real grant evidence; library tests inject it directly.
+pub fn start_with_vt_proof(
+    config: DaemonConfig,
+    vt_proof: Option<Arc<VtProof>>,
+) -> io::Result<DaemonHandle> {
+    let clock = Arc::new(SystemClock);
+    let engine = Engine::new(
+        EngineConfig::new(config.seat.clone()),
+        clock,
+        Arc::new(ProcVerifier),
+        CredentialSigner::random(1),
+        Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    start_with_engine_inner(config, engine, false, true, vt_proof)
 }
 
 /// Start the daemon with an explicit output backend. Tests use this to drive
@@ -423,7 +468,7 @@ pub fn start_with_engine(
     engine: Engine,
     managed_display: bool,
 ) -> io::Result<DaemonHandle> {
-    start_with_engine_inner(config, engine, managed_display, true)
+    start_with_engine_inner(config, engine, managed_display, true, None)
 }
 
 /// Producer-only start used by the multi-Seat supervisor: control requests are
@@ -433,8 +478,9 @@ pub fn start_with_engine_producer_only(
     config: DaemonConfig,
     engine: Engine,
     managed_display: bool,
+    vt_proof: Option<Arc<VtProof>>,
 ) -> io::Result<DaemonHandle> {
-    start_with_engine_inner(config, engine, managed_display, false)
+    start_with_engine_inner(config, engine, managed_display, false, vt_proof)
 }
 
 fn start_with_engine_inner(
@@ -442,6 +488,7 @@ fn start_with_engine_inner(
     engine: Engine,
     managed_display: bool,
     with_control: bool,
+    vt_proof: Option<Arc<VtProof>>,
 ) -> io::Result<DaemonHandle> {
     let engine = Arc::new(Mutex::new(engine));
     let seat_id = engine.lock().expect("engine lock").seat_id();
@@ -480,6 +527,7 @@ fn start_with_engine_inner(
         trusted: trusted_inputs.clone(),
         commands: display_commands.clone(),
         managed: Arc::new(AtomicBool::new(managed_display)),
+        vt_proof: vt_proof.clone(),
     };
     let control_shutdown = shutdown.clone();
     let authority_uid = config.authority_uid;
@@ -506,6 +554,7 @@ fn start_with_engine_inner(
         trusted_inputs,
         display_commands,
         managed: managed_display,
+        vt_proof,
     })
 }
 
@@ -772,6 +821,7 @@ struct ControlShared {
     trusted: TrustedInputQueue,
     commands: DisplayCommandQueue,
     managed: Arc<AtomicBool>,
+    vt_proof: Option<Arc<VtProof>>,
 }
 
 fn accept_control(
@@ -835,6 +885,7 @@ fn control_connection(
             &shared.commands,
             seat,
             shared.managed.load(Ordering::SeqCst),
+            shared.vt_proof.as_ref(),
         );
         if control::write_response(&mut stream, &response).is_err() {
             return;
@@ -842,6 +893,7 @@ fn control_connection(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_control_request(
     request: ControlRequest,
     engine: &Arc<Mutex<Engine>>,
@@ -850,6 +902,7 @@ fn handle_control_request(
     commands: &DisplayCommandQueue,
     seat: Option<SeatTarget>,
     dm_mode: bool,
+    _vt_proof: Option<&Arc<VtProof>>,
 ) -> ControlResponse {
     if dm_mode && manages_low_level(&request) {
         return ControlResponse::Err {
@@ -962,9 +1015,12 @@ fn handle_control_request(
             );
             step_response(step, engine)
         }
-        ControlRequest::SeatVtYield { .. }
-        | ControlRequest::SeatVtResume { .. }
-        | ControlRequest::DisplayVtYield { .. } => ControlResponse::Err {
+        ControlRequest::SeatVtYield { .. } | ControlRequest::SeatVtResume { .. } => {
+            ControlResponse::Err {
+                error: "unavailable".to_string(),
+            }
+        }
+        ControlRequest::DisplayVtYield { .. } => ControlResponse::Err {
             error: "unavailable".to_string(),
         },
         ControlRequest::SeatHotplug { layout_generation } => {
@@ -1316,7 +1372,7 @@ pub fn apply_input_startup(
 /// writer. The display manager's own Lock/Logout entries are `DisplayLock` and
 /// `DisplayLogout`, which require a live consumer; the low-level `SeatLock`
 /// and `SeatLogout` entries cannot bypass that path.
-fn manages_low_level(request: &ControlRequest) -> bool {
+pub(crate) fn manages_low_level(request: &ControlRequest) -> bool {
     matches!(
         request,
         ControlRequest::GrantLogin { .. }
@@ -1480,8 +1536,9 @@ mod tests {
             },
         ];
         for request in requests {
-            let response =
-                handle_control_request(request, &engine, &writers, &trusted, &commands, None, true);
+            let response = handle_control_request(
+                request, &engine, &writers, &trusted, &commands, None, true, None,
+            );
             match response {
                 ControlResponse::Err { error } => {
                     assert_eq!(error, "managed", "low-level requests report managed");
@@ -1528,6 +1585,7 @@ mod tests {
             &commands,
             None,
             true,
+            None,
         );
         assert!(matches!(response, ControlResponse::Err { error } if error == "managed"));
         // The display manager's trusted-input queue is not consumed by the
@@ -1559,6 +1617,7 @@ mod tests {
                 &commands,
                 Some(target),
                 true,
+                None,
             );
             assert!(matches!(response, ControlResponse::Ok { .. }));
             let queued = commands.drain(consumer).into_iter().next();
@@ -1587,6 +1646,7 @@ mod tests {
                 &commands,
                 Some(wrong),
                 true,
+                None,
             );
             assert!(matches!(response, ControlResponse::Err { error } if error == "seat mismatch"));
         }
@@ -1604,6 +1664,7 @@ mod tests {
             &commands,
             Some(stale),
             true,
+            None,
         );
         assert!(matches!(response, ControlResponse::Err { error } if error == "seat mismatch"));
         // A missing target is refused.
@@ -1615,6 +1676,7 @@ mod tests {
             &commands,
             None,
             true,
+            None,
         );
         assert!(
             matches!(response, ControlResponse::Err { error } if error == "seat target required")
@@ -1631,6 +1693,7 @@ mod tests {
                 &commands,
                 Some(target),
                 true,
+                None,
             );
             assert!(
                 matches!(response, ControlResponse::Err { error } if error == "no display manager")
@@ -1654,6 +1717,7 @@ mod tests {
                     seat_generation: 1,
                 }),
                 false,
+                None,
             );
             assert!(
                 matches!(response, ControlResponse::Err { error } if error == "no display manager"),

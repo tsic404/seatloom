@@ -17,7 +17,7 @@ use clap::Parser;
 use nix::unistd::{pipe, write};
 use seatloom_protocol::{BufferDescriptor, PlaneDesc, Rect, SubmitBuffer};
 use seatloom_sdk::{BufferHandle, Client, ConnectOptions, Event, EventKind, SdkError};
-use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
+use seatloomd::control::{read_response, write_request_with_seat, ControlRequest, ControlResponse};
 use seatloomd::proc::process_start_time;
 
 const MAX_CREDENTIAL_LEN: usize = 4096;
@@ -46,6 +46,10 @@ struct Args {
     /// Seat id used by the supervisor.
     #[arg(long, default_value_t = 1)]
     seat: u64,
+
+    /// Seat generation the control request is bound to.
+    #[arg(long, default_value_t = 1)]
+    seat_generation: u32,
 
     /// Output alias to present.
     #[arg(long, default_value = "primary")]
@@ -100,6 +104,8 @@ fn run_supervisor(args: &Args) -> Result<i32, String> {
     println!("supervisor: granting login instance {}", args.login);
     connect_control(
         &args.control_socket,
+        args.seat,
+        args.seat_generation,
         ControlRequest::GrantLogin {
             login_instance: args.login,
             login_generation: 1,
@@ -137,6 +143,8 @@ fn run_supervisor(args: &Args) -> Result<i32, String> {
     println!("supervisor: requesting credential for process {pid}");
     let credential = connect_control(
         &args.control_socket,
+        args.seat,
+        args.seat_generation,
         ControlRequest::IssueCredential {
             login_instance: args.login,
             login_generation: 1,
@@ -164,10 +172,16 @@ fn run_supervisor(args: &Args) -> Result<i32, String> {
         .ok_or_else(|| "producer terminated by signal".to_string())
 }
 
-fn connect_control(socket: &PathBuf, request: ControlRequest) -> Result<Vec<u8>, String> {
+fn connect_control(
+    socket: &PathBuf,
+    seat_id: u64,
+    seat_generation: u32,
+    request: ControlRequest,
+) -> Result<Vec<u8>, String> {
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|err| format!("connect control socket: {err}"))?;
-    write_request(&mut stream, &request).map_err(|err| format!("send request: {err}"))?;
+    write_request_with_seat(&mut stream, seat_id, seat_generation, &request)
+        .map_err(|err| format!("send request: {err}"))?;
     match read_response(&mut stream).map_err(|err| format!("read response: {err}"))? {
         Some(ControlResponse::Ok { credential }) => Ok(credential.unwrap_or_default()),
         Some(ControlResponse::Err { error }) => Err(format!("control plane: {error}")),

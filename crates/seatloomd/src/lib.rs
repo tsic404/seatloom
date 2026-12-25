@@ -13,12 +13,14 @@ pub mod deployment;
 pub mod display_manager;
 pub mod effect;
 pub mod logind;
+pub mod multi_seat;
 pub mod package;
 pub mod proc;
 pub mod revocation;
 pub mod server;
 pub mod starter;
 pub mod support_info;
+pub mod vt;
 
 pub use composition::{apply_composition_mode, DEFAULT_COMPOSITION_MODE};
 pub use control::{ControlRequest, ControlResponse};
