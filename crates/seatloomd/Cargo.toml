@@ -12,6 +12,7 @@ seatloom-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 nix.workspace = true
 clap.workspace = true
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }

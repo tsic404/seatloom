@@ -6,6 +6,7 @@
 //! the service manager to grant logins, issue one-time credentials and revoke
 //! domains.
 
+pub mod anchor;
 pub mod cleanup;
 pub mod composition;
 pub mod control;

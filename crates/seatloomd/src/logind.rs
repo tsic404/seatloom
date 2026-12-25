@@ -29,6 +29,9 @@ pub const DBUS_NAME: &str = "org.freedesktop.DBus";
 pub const DBUS_PATH: &str = "/org/freedesktop/DBus";
 pub const DBUS_IFACE: &str = "org.freedesktop.DBus";
 pub const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+const SYSTEMD_BUS_NAME: &str = "org.freedesktop.systemd1";
+const SYSTEMD_MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+const SYSTEMD_MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogindError {
@@ -241,28 +244,47 @@ impl LogindClient {
             .map(|name| name.to_string())
     }
 
-    pub fn manager_version(&self) -> Result<u32, LogindError> {
+    /// Read the systemd manager version through the current systemd owner.
+    /// This is not a logind `Manager.Version` property; logind ships with
+    /// systemd, so the future managed daemon entry can use this value when
+    /// checking `DeploymentConfig::logind_version_min`.
+    pub fn systemd_manager_version(&self) -> Result<u32, LogindError> {
         let connection = self.connection()?;
-        let message = self.block_on(async move {
-            let message = connection
+        self.block_on(async move {
+            let owner_message = connection
                 .call_method(
-                    Some(LOGIND_BUS_NAME),
-                    LOGIND_MANAGER_PATH,
-                    Some(PROPERTIES_IFACE),
-                    "Get",
-                    &(LOGIND_MANAGER_IFACE, "Version"),
+                    Some(DBUS_NAME),
+                    DBUS_PATH,
+                    Some(DBUS_IFACE),
+                    "GetNameOwner",
+                    &(SYSTEMD_BUS_NAME,),
                 )
                 .await
                 .map_err(map_bus_error)?;
-            Ok(message)
-        })?;
-        let value: OwnedValue = decode_body(&message)?;
-        let text = String::try_from(value)
-            .map_err(|err| LogindError::Bus(format!("logind Version property: {err}")))?;
-        let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        digits
-            .parse::<u32>()
-            .map_err(|_| LogindError::Bus(format!("invalid logind version {text:?}")))
+            verify_sender(&owner_message, DBUS_NAME)?;
+            let owner: String = decode_body(&owner_message)?;
+            if owner.is_empty() {
+                return Err(LogindError::NoOwner);
+            }
+            let message = connection
+                .call_method(
+                    Some(owner.as_str()),
+                    SYSTEMD_MANAGER_PATH,
+                    Some(PROPERTIES_IFACE),
+                    "Get",
+                    &(SYSTEMD_MANAGER_IFACE, "Version"),
+                )
+                .await
+                .map_err(map_bus_error)?;
+            verify_sender(&message, &owner)?;
+            let value: OwnedValue = decode_body(&message)?;
+            let text = String::try_from(value)
+                .map_err(|err| LogindError::Bus(format!("systemd Version property: {err}")))?;
+            let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            digits
+                .parse::<u32>()
+                .map_err(|_| LogindError::Bus(format!("invalid systemd version {text:?}")))
+        })
     }
 
     pub fn bus_id(&self) -> Result<String, LogindError> {
