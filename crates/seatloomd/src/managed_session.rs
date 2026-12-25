@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::sys::stat::{fstat, major, minor, SFlag};
@@ -366,6 +367,166 @@ struct PendingPause {
     completed: bool,
 }
 
+/// Escape hatch for the bounded platform-answer path when the session mutex
+/// is itself contended past the deadline. The shared answered set still
+/// guarantees one cooperative pause is answered at most once.
+#[derive(Clone)]
+pub struct PauseAnswerHandle {
+    authority: Arc<dyn LogindAuthority>,
+    owner: String,
+    session_path: String,
+    answered: Arc<Mutex<BTreeSet<(u64, u32, u32)>>>,
+}
+
+impl PauseAnswerHandle {
+    pub fn answer_once(
+        &self,
+        generation: u64,
+        major: u32,
+        minor: u32,
+        deadline: Instant,
+    ) -> PauseCompletion {
+        let key = (generation, major, minor);
+        if !self.answered.lock().expect("answered pauses").insert(key) {
+            return PauseCompletion::AlreadyAnswered;
+        }
+        match self.authority.pause_device_complete(
+            &self.owner,
+            &self.session_path,
+            major,
+            minor,
+            deadline,
+        ) {
+            Ok(()) => PauseCompletion::Completed,
+            Err(_) => PauseCompletion::Isolated,
+        }
+    }
+}
+
+/// Immutable identity of one proven managed Session. Used to decide, without
+/// taking the session mutex, whether an arriving logind event can affect this
+/// Seat's authority and therefore must seal the lock-free terminal latch
+/// before any lock wait.
+#[derive(Clone)]
+pub struct ManagedSeatIdentity {
+    pub owner: String,
+    pub session_id: String,
+    pub session_path: String,
+    pub seat_path: String,
+    pub system_seat: String,
+    pub device_major: u32,
+    pub device_minor: u32,
+    pause_timeout_ms: u64,
+    pause_generation: Arc<AtomicU64>,
+    pause_answer: PauseAnswerHandle,
+}
+
+/// One cooperative pause binding derived without taking the Session mutex:
+/// the original signal deadline, current device generation and the device
+/// major/minor to answer for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CooperativePauseBinding {
+    pub deadline: Instant,
+    pub generation: u64,
+    pub major: u32,
+    pub minor: u32,
+    pub timeout_ms: u64,
+}
+
+impl ManagedSeatIdentity {
+    /// Bind a cooperative pause from the immutable identity and the signal's
+    /// arrival clock. This never waits on the Session mutex, so a contended
+    /// Session can still answer the platform within the original deadline.
+    pub fn cooperative_pause(&self, event: &LogindEvent) -> Option<CooperativePauseBinding> {
+        match event {
+            LogindEvent::PauseDevice {
+                sender,
+                session_path,
+                major,
+                minor,
+                kind: PauseKind::Pause,
+                received_at,
+                ..
+            } if sender.as_deref() == Some(self.owner.as_str())
+                && session_path == &self.session_path
+                && *major == self.device_major
+                && *minor == self.device_minor =>
+            {
+                Some(CooperativePauseBinding {
+                    deadline: *received_at + Duration::from_millis(self.pause_timeout_ms),
+                    generation: self.pause_generation.load(Ordering::SeqCst),
+                    major: *major,
+                    minor: *minor,
+                    timeout_ms: self.pause_timeout_ms,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn pause_answer(&self) -> PauseAnswerHandle {
+        self.pause_answer.clone()
+    }
+
+    /// True when the event can pause, revoke or replace this Seat's authority.
+    /// Benign property updates and events from a foreign sender are excluded so
+    /// they do not prematurely seal a healthy Seat.
+    pub fn is_authority_loss(&self, event: &LogindEvent) -> bool {
+        match event {
+            LogindEvent::OwnerChanged {
+                new_owner,
+                old_owner,
+            } => {
+                !(old_owner.as_deref() != Some(self.owner.as_str())
+                    && new_owner.as_deref() == Some(self.owner.as_str()))
+            }
+            LogindEvent::PauseDevice {
+                sender,
+                session_path,
+                major,
+                minor,
+                ..
+            } => {
+                sender.as_deref() == Some(self.owner.as_str())
+                    && session_path == &self.session_path
+                    && *major == self.device_major
+                    && *minor == self.device_minor
+            }
+            LogindEvent::SessionChanged {
+                sender,
+                session_path,
+                active,
+                seat,
+            } => {
+                if sender.as_deref() != Some(self.owner.as_str())
+                    || session_path != &self.session_path
+                {
+                    return false;
+                }
+                *active == Some(false)
+                    || seat.as_ref().is_some_and(|(name, path)| {
+                        name != &self.system_seat || path != &self.seat_path
+                    })
+            }
+            LogindEvent::SeatChanged {
+                sender,
+                seat_path,
+                active_session,
+            } => {
+                if sender.as_deref() != Some(self.owner.as_str()) || seat_path != &self.seat_path {
+                    return false;
+                }
+                !active_session.as_ref().is_some_and(|active| {
+                    active.id == self.session_id && active.path == self.session_path
+                })
+            }
+            LogindEvent::SeatRemoved { seat_name, .. } => seat_name == &self.system_seat,
+            LogindEvent::StreamEnded => true,
+            LogindEvent::ResumeDevice { .. } | LogindEvent::SeatNew { .. } => false,
+        }
+    }
+}
+
 struct ActiveDevice {
     fd: OwnedFd,
     active: bool,
@@ -408,8 +569,9 @@ pub struct ManagedSeatSession {
     control_held: bool,
     device_state: Option<ActiveDevice>,
     pending_pause: Option<PendingPause>,
-    answered_pauses: BTreeSet<(u64, u32, u32)>,
+    answered_pauses: Arc<Mutex<BTreeSet<(u64, u32, u32)>>>,
     device_generation: u64,
+    shared_generation: Arc<AtomicU64>,
     isolated: bool,
     revoked: bool,
     closed: bool,
@@ -586,8 +748,9 @@ impl ManagedSeatSession {
                 master,
             }),
             pending_pause: None,
-            answered_pauses: BTreeSet::new(),
+            answered_pauses: Arc::new(Mutex::new(BTreeSet::new())),
             device_generation: 1,
+            shared_generation: Arc::new(AtomicU64::new(1)),
             isolated: false,
             revoked: false,
             closed: false,
@@ -672,6 +835,34 @@ impl ManagedSeatSession {
         &self.device
     }
 
+    pub fn identity(&self) -> ManagedSeatIdentity {
+        ManagedSeatIdentity {
+            owner: self.owner.clone(),
+            session_id: self.session_id.clone(),
+            session_path: self.session_path.clone(),
+            seat_path: self.seat_path.clone(),
+            system_seat: self.system_seat.clone(),
+            device_major: self.device.major,
+            device_minor: self.device.minor,
+            pause_timeout_ms: self.pause_timeout_ms,
+            pause_generation: self.shared_generation.clone(),
+            pause_answer: self.pause_answer_handle(),
+        }
+    }
+
+    pub fn pending_pause_deadline(&self) -> Option<Instant> {
+        self.pending_pause.as_ref().map(|pending| pending.deadline)
+    }
+
+    pub fn pause_answer_handle(&self) -> PauseAnswerHandle {
+        PauseAnswerHandle {
+            authority: self.authority.clone(),
+            owner: self.owner.clone(),
+            session_path: self.session_path.clone(),
+            answered: self.answered_pauses.clone(),
+        }
+    }
+
     pub fn pause_timeout_ms(&self) -> u64 {
         self.pause_timeout_ms
     }
@@ -735,16 +926,21 @@ impl ManagedSeatSession {
                 if self.isolated || self.revoked {
                     return ManagedEvent::Ignored(StaleReason::Isolated);
                 }
-                if self.pending_pause.is_some() {
-                    return ManagedEvent::Ignored(StaleReason::Duplicate);
-                }
                 let generation = self.device_generation;
-                let key = (generation, major, minor);
-                if self.answered_pauses.contains(&key) {
-                    return ManagedEvent::Ignored(StaleReason::Duplicate);
-                }
                 match kind {
                     PauseKind::Pause => {
+                        if self.pending_pause.is_some() {
+                            return ManagedEvent::Ignored(StaleReason::Duplicate);
+                        }
+                        let key = (generation, major, minor);
+                        if self
+                            .answered_pauses
+                            .lock()
+                            .expect("answered pauses")
+                            .contains(&key)
+                        {
+                            return ManagedEvent::Ignored(StaleReason::Duplicate);
+                        }
                         self.pending_pause = Some(PendingPause {
                             major,
                             minor,
@@ -820,6 +1016,8 @@ impl ManagedSeatSession {
                     return ManagedEvent::Ignored(StaleReason::Isolated);
                 }
                 self.device_generation += 1;
+                self.shared_generation
+                    .store(self.device_generation, Ordering::SeqCst);
                 let generation = self.device_generation;
                 self.device_state = Some(ActiveDevice {
                     fd,
@@ -906,26 +1104,50 @@ impl ManagedSeatSession {
     }
 
     /// Answer one cooperative pause only after the caller has sealed routes,
-    /// completed a safe replacement or stop-scan proof. Without proof the
-    /// device is isolated and no completion is sent.
+    /// completed a safe replacement or stop-scan proof. The answer is bounded
+    /// by the signal's single absolute deadline. Without a proof that landed
+    /// before that deadline the device is isolated first and the one platform
+    /// acknowledgement is still attempted within the original budget: C-R6
+    /// requires the device to be returned on time even though that answer is
+    /// not stop-scan evidence.
     pub fn complete_cooperative_pause(&mut self, proved: bool) -> PauseCompletion {
-        let Some(pending) = self.pending_pause.as_mut() else {
+        let Some(pending) = self.pending_pause.as_ref() else {
             return PauseCompletion::NotPending;
         };
         if pending.completed {
             return PauseCompletion::AlreadyAnswered;
         }
-        if !proved {
-            self.isolate("cooperative pause could not be proven in time");
-            return PauseCompletion::Isolated;
-        }
-        let key = (pending.generation, pending.major, pending.minor);
-        if !self.answered_pauses.insert(key) {
-            return PauseCompletion::AlreadyAnswered;
-        }
+        let generation = pending.generation;
         let major = pending.major;
         let minor = pending.minor;
         let deadline = pending.deadline;
+        let proved = proved && Instant::now() < deadline;
+        if !proved {
+            // Mark the logical isolation first so no effect can claim this
+            // Seat while the platform answer is in flight. Device and control
+            // release runs after the answer so the platform obligation still
+            // returns on time.
+            self.isolated = true;
+            self.revoked = true;
+            self.current_owner_verified = false;
+            self.pending_pause = None;
+            if let Some(device) = self.device_state.as_mut() {
+                device.active = false;
+                device.master = false;
+            }
+        }
+        let key = (generation, major, minor);
+        if !self
+            .answered_pauses
+            .lock()
+            .expect("answered pauses")
+            .insert(key)
+        {
+            if !proved {
+                self.finish_pause_isolation();
+            }
+            return PauseCompletion::AlreadyAnswered;
+        }
         let result = self.authority.pause_device_complete(
             &self.owner,
             &self.session_path,
@@ -933,8 +1155,14 @@ impl ManagedSeatSession {
             minor,
             deadline,
         );
-        if let Err(err) = result {
-            self.isolate(&format!("PauseDeviceComplete failed: {err}"));
+        if !proved {
+            self.finish_pause_isolation();
+        }
+        if let Err(_err) = result {
+            self.isolate("PauseDeviceComplete failed");
+            return PauseCompletion::Isolated;
+        }
+        if !proved {
             return PauseCompletion::Isolated;
         }
         if let Some(pending) = self.pending_pause.as_mut() {
@@ -945,6 +1173,17 @@ impl ManagedSeatSession {
             device.master = false;
         }
         PauseCompletion::Completed
+    }
+
+    fn finish_pause_isolation(&mut self) {
+        self.release_device_and_control();
+        self.device_state = None;
+    }
+
+    /// Mark this Seat permanently isolated outside a cooperative pause (for
+    /// example when the authority event stream disconnected).
+    pub fn force_isolate(&mut self) {
+        self.isolate("authority lost");
     }
 
     /// Re-prove the live logind view of this session and its Seat before a
@@ -1880,7 +2119,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unproven_cooperative_pause_isolates_without_completion() {
+    fn unproven_cooperative_pause_isolates_and_answers_the_platform_once() {
         let uid = nix::unistd::Uid::effective().as_raw();
         let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
         let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
@@ -1908,10 +2147,20 @@ pub(crate) mod tests {
             PauseCompletion::Isolated
         );
         assert!(opened.is_isolated());
-        assert!(!authority
+        // C-R6: an unproven pause is isolated first and the device is still
+        // returned to the platform exactly once within the original deadline.
+        assert_eq!(
+            authority
+                .calls()
+                .iter()
+                .filter(|call| *call == "PauseDeviceComplete(1,3)")
+                .count(),
+            1
+        );
+        assert!(authority
             .calls()
             .iter()
-            .any(|call| call.starts_with("PauseDeviceComplete")));
+            .any(|call| call == "ReleaseDevice(1,3)"));
         // Isolated old generation cannot be reopened by a late ResumeDevice.
         let file = std::fs::File::open("/dev/null").unwrap();
         let fd: OwnedFd = file.into();
@@ -1928,6 +2177,47 @@ pub(crate) mod tests {
             ManagedEvent::Ignored(StaleReason::Isolated)
         );
         assert!(!opened.is_device_active());
+    }
+
+    #[test]
+    fn proof_after_the_original_deadline_is_not_reported_as_a_stop() {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
+        let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
+        let mut opened = open_session(
+            &authority,
+            "c1",
+            "seat0",
+            "/org/freedesktop/login1/seat/seat0",
+        );
+        let pause = LogindEvent::PauseDevice {
+            sender: Some(":1.7".to_string()),
+            session_id: "c1".to_string(),
+            session_path: "/org/freedesktop/login1/session/c1".to_string(),
+            major: 1,
+            minor: 3,
+            kind: PauseKind::Pause,
+            received_at: Instant::now() - Duration::from_millis(600),
+        };
+        assert!(matches!(
+            opened.ingest(pause),
+            ManagedEvent::CooperativePause { .. }
+        ));
+        // The signal's 500 ms budget has already elapsed at the boundary, so
+        // a late proof must not be reported as a timely stop-scan proof.
+        assert_eq!(
+            opened.complete_cooperative_pause(true),
+            PauseCompletion::Isolated
+        );
+        assert!(opened.is_isolated());
+        assert_eq!(
+            authority
+                .calls()
+                .iter()
+                .filter(|call| *call == "PauseDeviceComplete(1,3)")
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -2,20 +2,28 @@
 //! controlled logind D-Bus authority on an isolated test bus.
 
 use std::io::{BufRead, BufReader};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use seatloom_core::{
+    BackendDecision, BackendError, BackendFrame, DeviceEvent, DropReason, HeadlessBackend,
+    InputKind, OutputConfig, PresentationBackend, RouteDecision, ScanoutStopEvidence, SeatConfig,
+    SystemClock,
+};
 use seatloomd::anchor::{
     pidfd_open, AnchorRequest, PeerCredentials, StartupRecord, StartupRegistry,
 };
+use seatloomd::display_manager::{DisplayCommandQueue, DisplayManagerConfig, DisplayOutput};
 use seatloomd::logind::{LogindClient, LogindEvent, PauseKind};
+use seatloomd::managed::handle_managed_event;
 use seatloomd::managed_session::{
     ManagedEvent, ManagedSeatSession, PauseCompletion, SeatDevicePlan,
 };
+use seatloomd::multi_seat::{SeatRuntime, SeatSpec};
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
@@ -75,6 +83,7 @@ struct MockData {
     active_session: Option<(String, String)>,
     sessions: Vec<(String, String)>,
     seats: Vec<(String, String)>,
+    pause_complete_at: Option<Instant>,
 }
 
 fn new_mock_data() -> Arc<Mutex<MockData>> {
@@ -195,6 +204,7 @@ impl MockSession {
 
     async fn pause_device_complete(&self, major: u32, minor: u32) -> zbus::fdo::Result<()> {
         record(&self.data, format!("PauseDeviceComplete({major},{minor})"));
+        self.data.lock().expect("mock data").pause_complete_at = Some(Instant::now());
         Ok(())
     }
 
@@ -857,5 +867,697 @@ fn managed_session_round_trip_runs_over_controlled_logind_bus() {
     assert!(recorded.iter().any(|call| call == "ReleaseDevice(1,3)"));
     assert!(recorded.iter().any(|call| call == "ReleaseControl()"));
     session.close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+struct StubBackend {
+    inner: HeadlessBackend,
+}
+
+impl StubBackend {
+    fn new() -> Self {
+        StubBackend {
+            inner: HeadlessBackend::new(Arc::new(SystemClock)),
+        }
+    }
+}
+
+impl PresentationBackend for StubBackend {
+    fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        self.inner.submit(frame, storage)
+    }
+
+    fn submit_system(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[seatloom_core::SystemLayer],
+    ) -> BackendDecision {
+        self.inner
+            .submit_system(output_id, output_generation, layers)
+    }
+
+    fn stop_scanout(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+    ) -> Result<ScanoutStopEvidence, BackendError> {
+        Ok(ScanoutStopEvidence {
+            output_id,
+            output_generation,
+            crtc_id: 1,
+            crtc_active: false,
+            planes: Vec::new(),
+            observed_at_ns: 1,
+        })
+    }
+
+    fn set_session_enabled(&mut self, _enabled: bool) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn replace_device_fd(&mut self, _fd: BorrowedFd<'_>) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+fn managed_pause_runtime(dir: &Path, uid: u32) -> SeatRuntime {
+    let display_config = DisplayManagerConfig {
+        host_label: String::new(),
+        seat_name: SEAT_NAME.to_string(),
+        pam_service: "seatloom".to_string(),
+        session_command: None,
+        session_args: Vec::new(),
+        input_available: false,
+        rescue_available: false,
+        osk_available: false,
+        preparation_timeout: Duration::from_secs(5),
+        auth_timeout: Duration::from_secs(5),
+        login_accept_timeout: Duration::from_secs(5),
+        config_generation: "test".to_string(),
+    };
+    SeatRuntime::start(
+        SeatSpec {
+            seat_id: 1,
+            name: SEAT_NAME.to_string(),
+        },
+        SeatConfig {
+            seat_id: 1,
+            outputs: vec![OutputConfig::standard("primary", 640, 480)],
+        },
+        vec![DisplayOutput {
+            output_id: 1,
+            width: 640,
+            height: 480,
+        }],
+        Box::new(StubBackend::new()),
+        dir.join("producer.sock"),
+        dir.join("control.sock"),
+        uid,
+        true,
+        Some((display_config, None, None, true)),
+        false,
+        None,
+        None,
+    )
+    .expect("managed pause runtime")
+}
+
+fn open_proven_session(
+    bus: &TestBus,
+    runtime: &tokio::runtime::Runtime,
+    data: &Arc<Mutex<MockData>>,
+) -> (
+    Arc<Mutex<ManagedSeatSession>>,
+    Receiver<LogindEvent>,
+    Connection,
+) {
+    let own_pid = std::process::id();
+    let own_uid = nix::unistd::Uid::effective().as_raw();
+    {
+        let mut state = data.lock().expect("mock data");
+        state.leader_pid = own_pid;
+        state.uid = own_uid;
+    }
+    let server = serve(runtime, &bus.address, data).expect("mock logind");
+    let mut registry = StartupRegistry::new(None, Duration::from_secs(5));
+    registry.record(StartupRecord::new(
+        "instance-pause".to_string(),
+        3,
+        7,
+        1,
+        SEAT_NAME.to_string(),
+        own_uid,
+        "seatloom".to_string(),
+        Some(1),
+    ));
+    let registration = AnchorRequest::Register {
+        startup_instance: "instance-pause".to_string(),
+        service_generation: 3,
+        seat_probe_generation: 7,
+        system_seat: SEAT_NAME.to_string(),
+        uid: own_uid,
+        session_id: SESSION_ID.to_string(),
+        anchor_pid: own_pid,
+        anchor_start_time: seatloomd::proc::process_start_time(own_pid).expect("start time"),
+    };
+    let peer = PeerCredentials {
+        pid: own_pid,
+        uid: own_uid,
+        gid: 0,
+    };
+    let anchor = registry
+        .accept(
+            &registration,
+            &peer,
+            Some(pidfd_open(own_pid).expect("pidfd")),
+        )
+        .expect("accepted anchor");
+    let client =
+        LogindClient::connect_address(&bus.address, Duration::from_secs(2)).expect("client");
+    let events = client.start_events().expect("events");
+    let session = ManagedSeatSession::open(
+        Arc::new(client),
+        &anchor,
+        &SeatDevicePlan {
+            service_uid: own_uid,
+            card: PathBuf::from("/dev/null"),
+            vt: Some(1),
+            pause_timeout_ms: 500,
+        },
+    )
+    .expect("managed session open");
+    (Arc::new(Mutex::new(session)), events, server)
+}
+
+#[test]
+fn cooperative_pause_seals_terminal_gates_and_answers_once_within_the_deadline() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    let (session, events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seat = managed_pause_runtime(dir.path(), nix::unistd::Uid::effective().as_raw());
+    let gate = seat.gate().expect("display manager gate");
+    let commands = seat.commands();
+    let engine = seat.engine();
+
+    let emitter = runtime.block_on(async {
+        server
+            .object_server()
+            .interface::<_, MockSession>(SESSION_PATH)
+            .await
+            .expect("session interface")
+            .signal_emitter()
+            .clone()
+    });
+    let before_emit = Instant::now();
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 3, "pause"))
+        .expect("emit cooperative pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                kind: PauseKind::Pause,
+                ..
+            }
+        )
+    });
+    let report = handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event)
+        .expect("cooperative pause report");
+    assert!(report.proven, "a stoppable device pause must be proven");
+    assert!(report.terminal_at <= Instant::now());
+    let ack_at = data
+        .lock()
+        .expect("mock data")
+        .pause_complete_at
+        .expect("PauseDeviceComplete timestamp");
+    assert!(
+        report.terminal_at <= ack_at,
+        "terminal conclusion must precede the platform answer"
+    );
+    assert!(
+        ack_at < before_emit + Duration::from_millis(500),
+        "the single platform answer must land inside the original deadline"
+    );
+    assert_eq!(
+        data.lock()
+            .expect("mock data")
+            .calls
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,3)")
+            .count(),
+        1
+    );
+    assert!(gate.effect_latch_sealed());
+    assert_eq!(
+        engine.lock().expect("engine").system().state(),
+        seatloom_core::SeatState::Paused
+    );
+    // Terminal gate: after the seal, a routed device event makes zero delivery
+    // and readiness can no longer be published.
+    let dropped = seat.input_sink().deliver(
+        1,
+        &DeviceEvent::Input {
+            device_id: 1,
+            kind: InputKind::Keyboard,
+            payload: None,
+        },
+    );
+    assert!(matches!(
+        dropped,
+        Some(RouteDecision::Dropped(DropReason::Sealed))
+    ));
+    assert!(seat.trusted_input().lock().expect("trusted").is_empty());
+    assert!(!seat.input_sink().set_input_enabled(true));
+
+    // A forced pause is never acknowledged cooperatively and isolates the Seat.
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 3, "force"))
+        .expect("emit forced pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                kind: PauseKind::Force,
+                ..
+            }
+        )
+    });
+    assert!(
+        handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event).is_none()
+    );
+    assert_eq!(
+        data.lock()
+            .expect("mock data")
+            .calls
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,3)")
+            .count(),
+        1,
+        "a forced pause must add no cooperative answer"
+    );
+    assert!(session.lock().expect("session").is_isolated());
+    assert!(matches!(
+        engine.lock().expect("engine").system().state(),
+        seatloom_core::SeatState::Quarantined
+    ));
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn cooperative_pause_with_no_remaining_budget_still_answers_once() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    let (session, _events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seat = managed_pause_runtime(dir.path(), nix::unistd::Uid::effective().as_raw());
+    let gate = seat.gate().expect("display manager gate");
+    let commands = seat.commands();
+    let engine = seat.engine();
+
+    // The signal arrived before the previous 500 ms budget: no time remains.
+    let event = LogindEvent::PauseDevice {
+        sender: Some(identity.owner.clone()),
+        session_id: identity.session_id.clone(),
+        session_path: identity.session_path.clone(),
+        major: 1,
+        minor: 3,
+        kind: PauseKind::Pause,
+        received_at: Instant::now() - Duration::from_millis(600),
+    };
+    assert!(
+        handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event).is_none()
+    );
+    assert!(session.lock().expect("session").is_isolated());
+    assert_eq!(
+        data.lock()
+            .expect("mock data")
+            .calls
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,3)")
+            .count(),
+        1,
+        "a zero-budget platform obligation must still be attempted exactly once"
+    );
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn pause_entry_seals_the_effect_latch_before_waiting_for_the_session_lock() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    let (session, _events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seat = managed_pause_runtime(dir.path(), nix::unistd::Uid::effective().as_raw());
+    let gate = seat.gate().expect("display manager gate");
+    let commands = seat.commands();
+    let engine = seat.engine();
+    let event = LogindEvent::PauseDevice {
+        sender: Some(identity.owner.clone()),
+        session_id: identity.session_id.clone(),
+        session_path: identity.session_path.clone(),
+        major: 1,
+        minor: 3,
+        kind: PauseKind::Pause,
+        received_at: Instant::now(),
+    };
+
+    // Keep the Session mutex held so the handler cannot ingest yet. The
+    // lock-free terminal latch must still be sealed at the entry, before that
+    // wait can block old-generation effects.
+    let held = session.lock().expect("hold session");
+    let worker_engine = engine.clone();
+    let worker_gate = gate.clone();
+    let worker_commands = commands.clone();
+    let worker_session = session.clone();
+    let worker_identity = identity.clone();
+    let handle = std::thread::spawn(move || {
+        handle_managed_event(
+            &worker_engine,
+            Some(&worker_gate),
+            &worker_commands,
+            &worker_session,
+            &worker_identity,
+            event,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !gate.effect_latch_sealed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        gate.effect_latch_sealed(),
+        "the terminal latch must be sealed before waiting for the session lock"
+    );
+    drop(held);
+    let _ = handle.join().expect("pause handler");
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn cooperative_pause_seals_and_answers_within_the_deadline_when_engine_is_contended() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    let (session, events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seat = managed_pause_runtime(dir.path(), nix::unistd::Uid::effective().as_raw());
+    let gate = seat.gate().expect("display manager gate");
+    let commands = seat.commands();
+    let engine = seat.engine();
+    let sink = seat.input_sink();
+    let emitter = runtime.block_on(async {
+        server
+            .object_server()
+            .interface::<_, MockSession>(SESSION_PATH)
+            .await
+            .expect("session interface")
+            .signal_emitter()
+            .clone()
+    });
+    let before_emit = Instant::now();
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 3, "pause"))
+        .expect("emit cooperative pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                kind: PauseKind::Pause,
+                ..
+            }
+        )
+    });
+
+    let (sealed_tx, sealed_rx) = std::sync::mpsc::channel();
+    gate.set_before_seal_publish(move || {
+        let _ = sealed_tx.send(());
+    });
+
+    // Keep the Engine locked and let an input commit enter its commit path.
+    // In the inverted order it would hold effect_commit while waiting here and
+    // block the terminal seal past the pause deadline.
+    let held_engine = engine.lock().expect("hold engine lock");
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    let commit_sink = sink.clone();
+    let commit = std::thread::spawn(move || {
+        let _ = commit_tx.send(commit_sink.set_input_enabled(true));
+    });
+    let (deliver_tx, deliver_rx) = std::sync::mpsc::channel();
+    let deliver_sink = sink.clone();
+    let delivery = std::thread::spawn(move || {
+        let decision = deliver_sink.deliver(
+            1,
+            &DeviceEvent::Input {
+                device_id: 77,
+                kind: InputKind::Keyboard,
+                payload: None,
+            },
+        );
+        let _ = deliver_tx.send(decision);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+
+    let pause_engine = engine.clone();
+    let pause_gate = gate.clone();
+    let pause_commands = commands.clone();
+    let pause_session = session.clone();
+    let pause_identity = identity.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let pause = std::thread::spawn(move || {
+        let report = handle_managed_event(
+            &pause_engine,
+            Some(&pause_gate),
+            &pause_commands,
+            &pause_session,
+            &pause_identity,
+            event,
+        );
+        let _ = done_tx.send(report.is_some());
+    });
+
+    let sealed_before_release = sealed_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+    let answer_budget =
+        (before_emit + Duration::from_millis(500)).saturating_duration_since(Instant::now());
+    let answered_before_release = done_rx.recv_timeout(answer_budget).is_ok();
+    let ack_before_release = data.lock().expect("mock data").pause_complete_at;
+
+    drop(held_engine);
+    pause.join().expect("pause handler");
+    commit.join().expect("commit writer");
+    delivery.join().expect("delivery writer");
+
+    assert!(
+        sealed_before_release,
+        "the terminal latch must be sealed while the Engine lock is still held"
+    );
+    assert!(
+        answered_before_release,
+        "the cooperative pause must finish while the Engine lock is still held"
+    );
+    let ack_at = ack_before_release.expect("PauseDeviceComplete timestamp");
+    assert!(
+        ack_at < before_emit + Duration::from_millis(500),
+        "the single platform answer must land inside the original deadline"
+    );
+    assert_eq!(
+        data.lock()
+            .expect("mock data")
+            .calls
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,3)")
+            .count(),
+        1,
+        "Engine contention must still produce exactly one platform answer"
+    );
+    assert!(gate.effect_latch_sealed());
+    let committed = commit_rx.recv_timeout(Duration::from_secs(1));
+    assert_eq!(
+        committed,
+        Ok(false),
+        "the gated commit must observe the seal and publish nothing"
+    );
+    assert!(matches!(
+        deliver_rx.recv_timeout(Duration::from_secs(1)),
+        Ok(Some(RouteDecision::Dropped(DropReason::Sealed)))
+    ));
+    assert!(seat.trusted_input().lock().expect("trusted").is_empty());
+    assert!(!engine.lock().expect("engine").input_enabled());
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn cooperative_pause_with_a_contended_session_isolates_and_answers_within_the_deadline() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    let (session, events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seat = managed_pause_runtime(dir.path(), nix::unistd::Uid::effective().as_raw());
+    let gate = seat.gate().expect("display manager gate");
+    let commands = seat.commands();
+    let engine = seat.engine();
+    let emitter = runtime.block_on(async {
+        server
+            .object_server()
+            .interface::<_, MockSession>(SESSION_PATH)
+            .await
+            .expect("session interface")
+            .signal_emitter()
+            .clone()
+    });
+
+    // Hold the Session mutex across the signal and the whole stop-scan
+    // budget. The handler must still derive the answer binding without the
+    // lock, publish isolation, and answer inside the original deadline.
+    let held = session.lock().expect("hold session");
+    let before_emit = Instant::now();
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 3, "pause"))
+        .expect("emit cooperative pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                kind: PauseKind::Pause,
+                ..
+            }
+        )
+    });
+    let worker_engine = engine.clone();
+    let worker_gate = gate.clone();
+    let worker_commands = commands.clone();
+    let worker_session = session.clone();
+    let worker_identity = identity.clone();
+    let handle = std::thread::spawn(move || {
+        handle_managed_event(
+            &worker_engine,
+            Some(&worker_gate),
+            &worker_commands,
+            &worker_session,
+            &worker_identity,
+            event,
+        )
+    });
+    assert!(handle.join().expect("pause handler").is_none());
+    drop(held);
+
+    let ack_at = data
+        .lock()
+        .expect("mock data")
+        .pause_complete_at
+        .expect("PauseDeviceComplete timestamp");
+    assert!(
+        ack_at < before_emit + Duration::from_millis(500),
+        "the single platform answer must land inside the original deadline"
+    );
+    assert_eq!(
+        data.lock()
+            .expect("mock data")
+            .calls
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,3)")
+            .count(),
+        1,
+        "a contended Session must still produce exactly one platform answer"
+    );
+    assert!(
+        gate.effect_latch_sealed(),
+        "a contended Session must still publish the lock-free isolation verdict"
+    );
+    assert!(matches!(
+        engine.lock().expect("engine").system().state(),
+        seatloom_core::SeatState::Quarantined
+    ));
+    assert!(!seat.input_sink().set_input_enabled(true));
+
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn cooperative_pause_without_a_stop_scan_ack_isolates_and_answers_within_the_deadline() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    let (session, events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seat = managed_pause_runtime(dir.path(), nix::unistd::Uid::effective().as_raw());
+    let gate = seat.gate().expect("display manager gate");
+    let engine = seat.engine();
+    let commands = DisplayCommandQueue::new();
+    let consumer = commands.register_consumer();
+
+    let emitter = runtime.block_on(async {
+        server
+            .object_server()
+            .interface::<_, MockSession>(SESSION_PATH)
+            .await
+            .expect("session interface")
+            .signal_emitter()
+            .clone()
+    });
+    let before_emit = Instant::now();
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 3, "pause"))
+        .expect("emit cooperative pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                kind: PauseKind::Pause,
+                ..
+            }
+        )
+    });
+    assert!(
+        handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event).is_none()
+    );
+
+    let ack_at = data
+        .lock()
+        .expect("mock data")
+        .pause_complete_at
+        .expect("PauseDeviceComplete timestamp");
+    assert!(
+        ack_at < before_emit + Duration::from_millis(500),
+        "a missing stop-scan receipt must not push the answer past the deadline"
+    );
+    assert_eq!(
+        data.lock()
+            .expect("mock data")
+            .calls
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,3)")
+            .count(),
+        1,
+        "a missing stop-scan receipt must still produce exactly one platform answer"
+    );
+    assert!(session.lock().expect("session").is_isolated());
+    assert!(gate.effect_latch_sealed());
+    assert!(matches!(
+        engine.lock().expect("engine").system().state(),
+        seatloom_core::SeatState::Quarantined
+    ));
+    commands.revoke_consumer(consumer);
+    session.lock().expect("session").close();
     runtime.block_on(server.close()).expect("close server");
 }

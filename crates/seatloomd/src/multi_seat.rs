@@ -235,6 +235,11 @@ impl SeatRuntime {
                 display_manager = Some(Arc::new(Mutex::new(manager)));
             }
         }
+        if let Some(gate) = gate.as_ref() {
+            // Producer submissions, input delivery and readiness share the
+            // display manager's lock-free terminal latch.
+            handle.set_effect_gate(gate.clone());
+        }
         Ok(SeatRuntime {
             spec,
             engine,

@@ -150,8 +150,8 @@ cannot substitute another file. Required keys:
 | `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card` |
 | `release_tier`, `avatar_authority`, `avatar_formats`, `avatar_max_bytes`, `avatar_max_pixels` | release tier and avatar profile bounds |
 
-This narrowed entry does not enable VT allocation, cooperative pause or
-trusted input shares. A deployment config that still carries `vt_allocation`,
+This narrowed entry does not enable VT allocation, per-Seat trusted input
+shares or retirement isolation. A deployment config that still carries `vt_allocation`,
 `vt_timeout_ms`, `pause_timeout_ms` or a per-seat `vt` is rejected as
 `unconfigured` instead of silently ignoring the request.
 
@@ -162,9 +162,16 @@ logind owner and requires `ListSeats` to list the configured `system_seat`
 before it starts an anchor instance or opens a device session for that Seat.
 A missing or unknown seat is refused without disturbing seats that were
 already proven. This narrowed entry reconciles seats at startup only; it does
-not install the per-Seat logind event worker that would adopt a later
-`SeatNew` or retire on `SeatRemoved`, so those platform events are left to a
-later entry instead of running a half-open lifecycle path.
+not adopt a later `SeatNew` or retire on `SeatRemoved`, so those platform
+lifecycle events are left to a later entry instead of running a half-open
+lifecycle path.
+
+Each proven Seat subscribes to its own authority-bound logind event stream. A
+cooperative pause seals the effect latch before any wait, stops scanout and
+answers `PauseDeviceComplete` once within the signal's single deadline; a
+`force`, `gone`, owner change or stream loss isolates the Seat instead. A
+`ResumeDevice` installs only a newly proven device fd, and a failed or
+unproven pause leaves the Seat isolated.
 
 #### Per-seat supervision unit
 
@@ -547,9 +554,9 @@ The unit tests in this repository cover this narrowed entry (effective-unit
 binding, trusted-record reconciliation and PAM acceptance) on an isolated
 D-Bus test bus with a controlled logind authority (T evidence). They do not
 prove real PAM/logind, two physical device chains and screens, a declared VT
-or an independent rescue path. Cooperative pause/resume, per-Seat input
-shares, retirement isolation and VT handoff are not enabled in this entry
-and belong to separate work. The listed D/U fixtures remain release
+or an independent rescue path. Per-Seat input shares, retirement
+isolation and VT handoff are not enabled in this entry and belong to separate
+work. The listed D/U fixtures remain release
 prerequisites: without them the managed tier is not reported ready and
 acceptance is not claimed.
 
@@ -772,6 +779,6 @@ not claimed:
   entry);
 - a release-designated independent rescue entry that does not depend on
   Seatloom or the old desktop processes;
-- the deferred cooperative pause/resume and per-Seat trusted-input production
-  paths, which this narrowed entry does not enable; there is no managed input
-  worker in this build, so the Greeter surface is not reported ready.
+- the per-Seat trusted-input production path, which this narrowed entry does
+  not enable; there is no managed input worker in this build, so the Greeter
+  surface is not reported ready.

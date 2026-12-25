@@ -141,7 +141,8 @@ without development headers still build:
   per logical Seat by deployment configuration and a per-Seat anchor, and the
   daemon proves logind's `TakeControl`/`TakeDevice` authority for that Seat's
   device instead of relying on a host-wide session; cooperative pause/resume
-  is not enabled in the managed display-manager entry.
+  runs through a per-Seat logind authority event worker, while VT allocation
+  and trusted input shares remain disabled.
 - `--session auto|libseat|none` optionally loads one host-wide `libseat`
   device-access chain at runtime for the physical console (Logical Seats are
   owned by Seatloom and are not logind/libseat Seat identities). The session
@@ -203,9 +204,10 @@ Greeter. It authenticates through the human-login PAM service, starts the
 deployment session supervisor and returns to the Greeter on logout. The
 desktop opens only after the session compositor becomes the active producer and
 its first frame is actually presented; authentication and process launch are
-not readiness. This narrowed entry does not enable cooperative pause/resume,
-per-Seat input shares, retirement isolation or VT handoff, and it does not
-claim Greeter readiness because no managed trusted-input path is installed.
+not readiness. This narrowed entry runs cooperative pause/resume through each
+Seat's logind authority event worker, but does not enable per-Seat input
+shares, retirement isolation or VT handoff; it does not claim Greeter
+readiness because no managed trusted-input path is installed.
 
 The C-R6-P protected deployment values (anchor entry and path, per-seat unit
 naming, service account and UID, greeter and user PAM service literals,

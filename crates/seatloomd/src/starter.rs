@@ -71,11 +71,14 @@ impl GateState {
 /// `SeatEffectCommitter` commit entries and the starter's auth/session start
 /// checks. The resume generation is separate: `commit_resume` reopens a
 /// proven generation through `StartGate::reopen` and checks the separate
-/// force-seal gate instead. This latch does not cover `server.rs` producer
-/// submissions or final input delivery; those stay behind their own engine
-/// and delivery checks. It is set before the Engine lock is taken, so a
-/// caller that acquires the Engine after the latch observes it even while
-/// the authority-loss path is still waiting for that lock.
+/// force-seal gate instead. Server producer submissions, effect-issuing
+/// control requests, input readiness and input delivery take the same
+/// `effect_commit` gate as the seal while they check the latch and publish
+/// the commit, so a seal that wins the gate produces zero delivery and a
+/// seal that loses waits until the in-flight commit finishes. It is set
+/// before the Engine lock is taken, so a caller that acquires the Engine
+/// after the latch observes it even while the authority-loss path is still
+/// waiting for that lock.
 #[derive(Debug, Default)]
 pub struct EffectSealLatch {
     sealed: AtomicBool,
@@ -106,6 +109,9 @@ pub struct StartGate {
     state: Mutex<GateState>,
     forced: AtomicBool,
     effect_latch: EffectSealLatch,
+    effect_commit: Mutex<()>,
+    #[cfg(debug_assertions)]
+    before_seal_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl StartGate {
@@ -117,6 +123,9 @@ impl StartGate {
             }),
             forced: AtomicBool::new(false),
             effect_latch: EffectSealLatch::new(),
+            effect_commit: Mutex::new(()),
+            #[cfg(debug_assertions)]
+            before_seal_publish: Mutex::new(None),
         }
     }
 
@@ -156,17 +165,40 @@ impl StartGate {
     /// start that cannot be waited for must still observe that the Seat is no
     /// longer startable. It is never reopened.
     pub fn force_seal(&self) {
+        let _commit = self.lock_effect_commit();
         self.forced.store(true, Ordering::SeqCst);
     }
 
     /// Seal the latch read by the display-manager/starter commit points listed
-    /// on `EffectSealLatch`.
+    /// on `EffectSealLatch` and by the server's effect/route commit points.
     pub fn seal_effect_latch(&self) {
+        let _commit = self.lock_effect_commit();
+        #[cfg(debug_assertions)]
+        if let Some(hook) = self
+            .before_seal_publish
+            .lock()
+            .expect("seal publish hook")
+            .clone()
+        {
+            hook();
+        }
         self.effect_latch.seal();
     }
 
     pub fn effect_latch_sealed(&self) -> bool {
         self.effect_latch.is_sealed()
+    }
+
+    /// Serialize a terminal seal with a server commit point. The commit point
+    /// holds this guard while it checks the latch and routes, publishes or
+    /// applies the effect, so the seal and the commit share one order.
+    pub fn lock_effect_commit(&self) -> MutexGuard<'_, ()> {
+        self.effect_commit.lock().expect("effect commit gate")
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_before_seal_publish(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_seal_publish.lock().expect("seal publish hook") = Some(Arc::new(hook));
     }
 
     pub fn sealed_generation(&self) -> Option<u64> {
@@ -799,12 +831,20 @@ fn start_session(
             let event_tx = events.clone();
             let engine = deps.engine.clone();
             let jobs = deps.jobs.clone();
+            let worker_gate = deps.gate.clone();
             let spawned = thread::Builder::new()
                 .name("seatloom-session-worker".to_string())
                 .spawn(move || {
                     let mut credential = |pid: u32, start_time: u64| {
                         let mut engine = engine.lock().expect("engine lock");
                         let jobs = jobs.lock().expect("job registry");
+                        // The terminal gate is re-read while both the Engine
+                        // and job registry locks are held, so a seal that set
+                        // the latch while this closure waited for either lock
+                        // can never issue a credential for the withdrawn job.
+                        if worker_gate.force_sealed() || worker_gate.effect_latch_sealed() {
+                            return Err("session authorization is no longer active".to_string());
+                        }
                         match jobs.issue_credential(
                             job_id,
                             &mut engine,

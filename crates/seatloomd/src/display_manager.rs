@@ -24,8 +24,8 @@ use crate::cleanup::{AuthResultOutcome, CleanupExecutor, SessionLease};
 use crate::control::TrustedInputEvent;
 use crate::effect::{
     ActiveKind, AuthOutcome, AuthResultBinding, AuthorityKind, CommitOutcome, JobRegistry,
-    Presented, PublicationGate, Retired, SeatBinding, SeatEffectCommitter, SessionReadyOutcome,
-    SubmitAuthBinding,
+    PauseReport, Presented, PublicationGate, Retired, SeatBinding, SeatEffectCommitter,
+    SessionReadyOutcome, SubmitAuthBinding,
 };
 use crate::revocation::{
     AttemptHandle, AttemptSnapshot, AttemptSpec, Disposition, FormView, PendingRecoveryKind,
@@ -43,6 +43,14 @@ pub enum DisplayCommand {
     Resume {
         device_reprobed: bool,
         new_device_generation: u32,
+    },
+    /// Cooperative platform pause: seal every effect, stop scanout and
+    /// disable the session inside the signal's single deadline, then report
+    /// whether the terminal conclusion was proven before it.
+    PlatformPause {
+        device_generation: u64,
+        deadline: Instant,
+        ack: std::sync::mpsc::Sender<PauseReport>,
     },
     Authority(AuthorityKind),
     /// Managed platform VT entry; commits through the Seat's live barrier,
@@ -773,6 +781,20 @@ impl DisplayManager {
                 self.apply_presented(outcome);
                 Ok(())
             }
+            DisplayCommand::PlatformPause {
+                device_generation,
+                deadline,
+                ack,
+            } => {
+                let mut report = self.committer.commit_cooperative_pause(deadline);
+                report.device_generation = device_generation;
+                // The platform answer is what must return on time, so it is
+                // sent before blocking cleanup or form bookkeeping that can
+                // outlive the original deadline.
+                let _ = ack.send(report);
+                self.seal_for_platform_pause();
+                Ok(())
+            }
             DisplayCommand::Authority(kind) => {
                 let outcome = self.committer.try_commit_authority(kind);
                 if matches!(outcome, CommitOutcome::Busy) {
@@ -883,6 +905,28 @@ impl DisplayManager {
                 self.dirty = !matches!(state, Some(SeatState::Quarantined));
             }
         }
+    }
+
+    /// Withdraw the visible form and any in-flight attempt after a
+    /// cooperative platform pause. The Seat is already Paused (proven) or
+    /// isolated (unproven) and its terminal latch is sealed; nothing here may
+    /// reopen an old challenge or start.
+    fn seal_for_platform_pause(&mut self) {
+        if self.attempt.is_some() {
+            self.invalidate_attempt(Vec::new(), AttemptView::Expire);
+        }
+        if let Some(mut pending) = self.pending_session.take() {
+            if let Some(mut ready) = pending.ready.take() {
+                ready.terminate();
+            }
+            self.handoff_cleanup(pending.cleanup.take());
+            self.committer.finish_pending_job(pending.job_id);
+        }
+        self.view.set_unavailable();
+        self.set_challenge(None);
+        self.form_pending = None;
+        self.last_state = self.committer.try_state();
+        self.dirty = false;
     }
 
     fn set_challenge(&mut self, challenge: Option<(u64, u32)>) {
@@ -6427,6 +6471,50 @@ mod tests {
         assert_eq!(fixture.engine.lock().expect("engine").login_count(), 0);
         assert_eq!(fixture.manager.active_session(), None);
         assert!(fixture.launcher.terminated.load(Ordering::SeqCst));
+        assert_eq!(fixture.launcher.spawns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn credential_is_refused_when_the_effect_latch_seals_before_issuance() {
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth);
+        let gate = fixture.manager.gate();
+        fixture.set_before_credential(move || {
+            // The lock-free terminal latch is sealed after the session start
+            // boundary and before credential issuance, with no Engine
+            // transition involved: the credential closure must re-read the
+            // same latch while holding its own locks.
+            gate.seal_effect_latch();
+        });
+        fixture.manager.start().expect("start");
+        submit_credentials(&mut fixture, "alice");
+        poll_until(&mut fixture, |fixture| {
+            fixture.launcher.terminated.load(Ordering::SeqCst)
+                || !fixture
+                    .launcher
+                    .launches
+                    .lock()
+                    .expect("launches")
+                    .is_empty()
+        });
+        fixture.manager.poll();
+        assert!(fixture.launcher.terminated.load(Ordering::SeqCst));
+        assert!(fixture
+            .launcher
+            .launches
+            .lock()
+            .expect("launches")
+            .is_empty());
+        let engine = fixture.engine.lock().expect("engine");
+        // Credential issuance was refused after the latch sealed, so the
+        // child never became a usable launch and the Seat never left
+        // preparation.
+        assert_eq!(engine.system().state(), SeatState::Preparing);
+        drop(engine);
+        assert_eq!(fixture.manager.active_session(), None);
         assert_eq!(fixture.launcher.spawns.load(Ordering::SeqCst), 1);
     }
 

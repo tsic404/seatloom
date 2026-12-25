@@ -4,22 +4,25 @@
 //! the narrow anchor, accepts its registration, and then proves the anchor's
 //! logind Session through an independent per-Seat logind connection. The DRM
 //! backend receives the proven `TakeDevice` fd; there is no direct-open or
-//! libseat fallback on the managed path. This narrowed entry covers startup
-//! admission, effective-unit binding and restart reconciliation; cooperative
-//! pause, resume, per-Seat input shares and retirement isolation are not
-//! enabled here and remain separate work.
+//! libseat fallback on the managed path. This entry covers startup admission,
+//! effective-unit binding and restart reconciliation, and each proven Seat
+//! runs a per-Seat authority event worker for cooperative pause and resume.
+//! Per-Seat input shares, retirement isolation and VT handoff remain separate
+//! work.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
-    Authenticator, DrmKmsBackend, DrmKmsDevice, GreeterSessionClose, HeadlessBackend, OutputConfig,
-    SeatConfig, SeatDevice, SessionLauncher, SystemClock,
+    Authenticator, DrmKmsBackend, DrmKmsDevice, Engine, GreeterSessionClose, HeadlessBackend,
+    OutputConfig, SeatConfig, SeatDevice, SessionLauncher, SystemClock,
 };
 
 use crate::anchor::{
@@ -35,11 +38,16 @@ use crate::anchor::{
 use crate::deployment::DeploymentConfig;
 use crate::deployment::DeploymentSeat;
 use crate::display_manager::{
-    AcceptanceProbeResult, DisplayManagerConfig, DisplayOutput, SubmissionConfig,
+    AcceptanceProbeResult, DisplayCommand, DisplayCommandQueue, DisplayManagerConfig,
+    DisplayOutput, SubmissionConfig,
 };
-use crate::logind::{LogindClient, LogindError, LogindSession};
-use crate::managed_session::{ManagedSeatSession, SeatDevicePlan};
+use crate::effect::PauseReport;
+use crate::logind::{LogindClient, LogindError, LogindEvent, LogindSession};
+use crate::managed_session::{
+    ManagedEvent, ManagedSeatIdentity, ManagedSeatSession, PauseCompletion, SeatDevicePlan,
+};
 use crate::multi_seat::{SeatRuntime, SeatSpec, SeatSupervisor};
+use crate::starter::StartGate;
 
 pub struct AnchorGuard {
     child: Option<Child>,
@@ -373,6 +381,7 @@ struct OpenedSeat {
     deployment_index: usize,
     seat_id: u64,
     session: Arc<Mutex<ManagedSeatSession>>,
+    events: Receiver<LogindEvent>,
     anchor: AnchorGuard,
     duplicate_fd: Option<OwnedFd>,
     domain: String,
@@ -1989,14 +1998,19 @@ struct ManagedRuntimeContext<'a> {
 struct RunningSeat {
     session: Arc<Mutex<ManagedSeatSession>>,
     anchor: Option<AnchorGuard>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl RunningSeat {
     /// Close the proven device/control session and then let the anchor guard
-    /// shut down its exact supervised unit instance. No worker is joined here.
+    /// shut down its exact supervised unit instance. The event worker observes
+    /// the closed session and exits.
     fn close(&mut self) {
         self.session.lock().expect("managed session").close();
         self.anchor.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -2246,6 +2260,12 @@ fn open_managed_seat(
         *control_record.lock().expect("trusted record") = next;
         Ok(())
     };
+    // Subscribe to the same authority-bound logind connection's events before
+    // the device session is proven. Every later PauseDevice, ResumeDevice,
+    // activity or owner change is then bound to that connection and Seat.
+    let events = client
+        .start_events()
+        .map_err(|err| fail(format!("logind event subscription failed: {err}")))?;
     let session = match ManagedSeatSession::open_with_control_barrier(
         Arc::new(client),
         &accepted,
@@ -2292,6 +2312,7 @@ fn open_managed_seat(
         deployment_index: index,
         seat_id,
         session,
+        events,
         anchor,
         duplicate_fd: Some(duplicate_fd),
         domain,
@@ -2442,11 +2463,229 @@ fn start_managed_seat(
             deployment_seat.system_seat.clone(),
         ));
     }
+    let identity = seat.session.lock().expect("managed session").identity();
+    let worker = spawn_managed_worker(
+        seat.seat_id,
+        runtime.engine(),
+        runtime.gate(),
+        runtime.commands(),
+        seat.session.clone(),
+        identity,
+        seat.events,
+    );
     supervisor.add(runtime);
     Ok(RunningSeat {
         session: seat.session,
         anchor: Some(seat.anchor),
+        worker: Some(worker),
     })
+}
+
+/// Spawn the per-Seat logind event worker. Every event is handled on the same
+/// authority-bound connection that proved the Session; a closed subscription
+/// is treated as authority loss instead of waiting for a signal that can no
+/// longer arrive.
+fn spawn_managed_worker(
+    seat_id: u64,
+    engine: Arc<Mutex<Engine>>,
+    gate: Option<Arc<StartGate>>,
+    commands: DisplayCommandQueue,
+    session: Arc<Mutex<ManagedSeatSession>>,
+    identity: ManagedSeatIdentity,
+    events: Receiver<LogindEvent>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(format!("seatloomd-managed-{seat_id}"))
+        .spawn(move || loop {
+            match session.try_lock() {
+                Ok(guard) if guard.is_closed() => break,
+                Ok(_) | Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => break,
+            }
+            match events.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => {
+                    let _ = handle_managed_event(
+                        &engine,
+                        gate.as_ref(),
+                        &commands,
+                        &session,
+                        &identity,
+                        event,
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    seal_and_isolate(&engine, gate.as_ref(), &session);
+                    break;
+                }
+            }
+        })
+        .expect("spawn managed seat worker")
+}
+
+/// Formal managed event entry: ingest one authority event on the shared
+/// Session barrier. The lock-free terminal latch is sealed at the entry,
+/// before any Session or barrier wait, whenever the event can affect this
+/// Seat's authority. A cooperative pause then uses one absolute deadline from
+/// the signal arrival for the platform stop and the single platform answer.
+pub fn handle_managed_event(
+    engine: &Arc<Mutex<Engine>>,
+    gate: Option<&Arc<StartGate>>,
+    commands: &DisplayCommandQueue,
+    session: &Arc<Mutex<ManagedSeatSession>>,
+    identity: &ManagedSeatIdentity,
+    event: LogindEvent,
+) -> Option<PauseReport> {
+    if identity.is_authority_loss(&event) {
+        if let Some(gate) = gate {
+            gate.seal_effect_latch();
+        }
+    }
+    // Bind the cooperative pause from the immutable identity before any lock
+    // wait, so a contended Session mutex cannot consume the budget needed for
+    // the single platform answer.
+    let pause_binding = identity.cooperative_pause(&event);
+    let session_limit = pause_binding.map(|binding| {
+        let reserve = Duration::from_millis((binding.timeout_ms / 2).min(PAUSE_ANSWER_RESERVE_MS));
+        binding
+            .deadline
+            .checked_sub(reserve)
+            .unwrap_or(binding.deadline)
+    });
+    let acquired = match session_limit {
+        Some(limit) => lock_session_until(session, limit),
+        None => Some(session.lock().expect("managed session")),
+    };
+    let Some(mut guard) = acquired else {
+        // The Session stayed contended through the whole stop-scan budget.
+        // Publish the lock-free isolation verdict first, then answer once
+        // with the generation bound at signal arrival.
+        seal_and_isolate(engine, gate, session);
+        if let Some(binding) = pause_binding {
+            let _ = identity.pause_answer().answer_once(
+                binding.generation,
+                binding.major,
+                binding.minor,
+                binding.deadline,
+            );
+        }
+        return None;
+    };
+    let outcome = guard.ingest(event);
+    let deadline = guard.pending_pause_deadline();
+    match outcome {
+        ManagedEvent::Ignored(_) => None,
+        ManagedEvent::CooperativePause {
+            major: _,
+            minor: _,
+            generation,
+            timeout_ms,
+        } => {
+            let deadline =
+                deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(timeout_ms));
+            // Leave a bounded reserve for PauseDeviceComplete itself: the
+            // platform answer must land before the original deadline, not
+            // after it through the expired-budget fallback.
+            let reserve = Duration::from_millis((timeout_ms / 2).min(PAUSE_ANSWER_RESERVE_MS));
+            let answer_at = deadline.checked_sub(reserve).unwrap_or(deadline);
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let queued = commands.enqueue(DisplayCommand::PlatformPause {
+                device_generation: generation,
+                deadline,
+                ack: ack_tx,
+            });
+            let report = if queued {
+                let wait = answer_at.saturating_duration_since(Instant::now());
+                ack_rx.recv_timeout(wait).ok()
+            } else {
+                None
+            };
+            let proved = report.as_ref().is_some_and(|report| {
+                report.proven
+                    && report.device_generation == generation
+                    && Instant::now() < answer_at
+            });
+            let completion = guard.complete_cooperative_pause(proved);
+            drop(guard);
+            if !proved || completion == PauseCompletion::Isolated {
+                seal_and_isolate(engine, gate, session);
+            }
+            report.filter(|report| report.device_generation == generation)
+        }
+        ManagedEvent::ForcedPause { .. }
+        | ManagedEvent::SessionRevoked(_)
+        | ManagedEvent::OwnerChanged { .. } => {
+            drop(guard);
+            seal_and_isolate(engine, gate, session);
+            None
+        }
+        ManagedEvent::ResumeCandidate { generation, .. } => {
+            let duplicate = guard.duplicate_device_fd();
+            drop(guard);
+            let swapped = match duplicate {
+                Some(fd) => engine
+                    .lock()
+                    .expect("engine lock")
+                    .replace_backend_device_fd(fd.as_fd()),
+                None => Err(seatloom_core::BackendError::Unavailable(
+                    "resumed device fd is not active".to_string(),
+                )),
+            };
+            if swapped.is_err() {
+                seal_and_isolate(engine, gate, session);
+                return None;
+            }
+            let _ = commands.enqueue(DisplayCommand::Resume {
+                device_reprobed: true,
+                new_device_generation: generation as u32,
+            });
+            None
+        }
+    }
+}
+
+const PAUSE_ANSWER_RESERVE_MS: u64 = 100;
+
+fn lock_session_until<'a>(
+    session: &'a Arc<Mutex<ManagedSeatSession>>,
+    deadline: Instant,
+) -> Option<std::sync::MutexGuard<'a, ManagedSeatSession>> {
+    loop {
+        match session.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        }
+    }
+}
+
+/// Seal the terminal latch and isolate the Seat without waiting for any lock.
+/// If the Engine or Session mutex is contended the lock-free latch remains
+/// the observable terminal gate and the caller still answers the platform on
+/// time.
+fn seal_and_isolate(
+    engine: &Arc<Mutex<Engine>>,
+    gate: Option<&Arc<StartGate>>,
+    session: &Arc<Mutex<ManagedSeatSession>>,
+) {
+    if let Some(gate) = gate {
+        gate.seal_effect_latch();
+    }
+    if let Ok(mut engine) = engine.try_lock() {
+        engine.seal_effects();
+        engine.system_mut().quarantine();
+        for output_id in engine.output_ids() {
+            engine.quarantine_output(output_id, seatloom_core::QuarantineReason::StopScanUnproven);
+        }
+    }
+    if let Ok(mut guard) = session.try_lock() {
+        guard.force_isolate();
+    }
 }
 
 /// Verify the protected human-login entry as an executable file owned by root
