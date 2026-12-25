@@ -7,6 +7,7 @@
 //! domains.
 
 pub mod anchor;
+pub mod authority;
 pub mod cleanup;
 pub mod composition;
 pub mod control;
