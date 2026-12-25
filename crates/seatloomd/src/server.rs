@@ -28,6 +28,7 @@ use crate::control::{self, ControlRequest, ControlResponse, SeatTarget, TrustedI
 use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::revocation::RevocationAuthority;
+use crate::starter::StartGate;
 use crate::vt::VtProof;
 
 /// Daemon endpoints and the authorized account. Only `authority_uid` may issue
@@ -56,13 +57,36 @@ pub struct DeviceInputSink {
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
     trusted: TrustedInputQueue,
+    gate: Arc<Mutex<Option<Arc<StartGate>>>>,
+}
+
+impl DeviceInputSink {
+    fn effect_gate(&self) -> Option<Arc<StartGate>> {
+        self.gate.lock().expect("effect gate").clone()
+    }
+
+    /// Terminal gate shared with the display manager and starter. The caller
+    /// holds the gate's effect-commit guard, so a seal either lands before the
+    /// check (and is observed) or waits until this commit finishes.
+    fn sealed(engine: &Engine, gate: Option<&StartGate>) -> bool {
+        engine.system().lifecycle().effects_sealed()
+            || gate.is_some_and(|gate| gate.force_sealed() || gate.effect_latch_sealed())
+    }
 }
 
 impl DeviceInputSink {
     /// Publish the effective input state and deliver any capability-change
     /// events the engine produced for already-connected producers.
     pub fn set_input_enabled(&self, enabled: bool) -> bool {
+        let gate = self.effect_gate();
+        // Take the Engine lock before the effect-commit gate. A commit that
+        // waits for the Engine must not hold the gate while it waits, or a
+        // terminal seal would be delayed behind an unrelated Engine holder.
         let mut engine = self.engine.lock().expect("engine lock");
+        let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
+        // Readiness is a terminal publication: a sealed seat never reports
+        // input enabled, even if the input source still holds devices.
+        let enabled = enabled && !Self::sealed(&engine, gate.as_deref());
         let deliveries = engine.set_input_enabled(enabled);
         // Enqueue before releasing the engine lock: every event id is allocated
         // under this lock, so holding it across the send is what keeps the
@@ -80,7 +104,12 @@ impl DeviceInputSink {
     /// Route one libinput event. Every queued delivery is consumed so the
     /// engine's per-recipient queues cannot accumulate across polls.
     pub fn deliver(&self, seat_id: u64, event: &DeviceEvent) -> Option<RouteDecision> {
+        let gate = self.effect_gate();
         let mut engine = self.engine.lock().expect("engine lock");
+        let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
+        if Self::sealed(&engine, gate.as_deref()) {
+            return Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed));
+        }
         let decision = engine.route_device_event(seat_id, event);
         let deliveries = engine.take_device_input_deliveries();
         for delivery in deliveries {
@@ -291,6 +320,7 @@ pub struct DaemonHandle {
     stopped: AtomicBool,
     trusted_inputs: TrustedInputQueue,
     display_commands: DisplayCommandQueue,
+    effect_gate: Arc<Mutex<Option<Arc<StartGate>>>>,
     managed: bool,
     vt_proof: Option<Arc<VtProof>>,
 }
@@ -325,7 +355,15 @@ impl DaemonHandle {
             engine: self.engine.clone(),
             writers: self.writers.clone(),
             trusted: self.trusted_inputs.clone(),
+            gate: self.effect_gate.clone(),
         }
+    }
+
+    /// Bind the lock-free terminal gate owned by this Seat's display manager
+    /// so producer submissions, input delivery and readiness all read the same
+    /// latch the authority-loss entries seal.
+    pub fn set_effect_gate(&self, gate: Arc<StartGate>) {
+        *self.effect_gate.lock().expect("effect gate") = Some(gate);
     }
 
     /// Queue of routed trusted-challenge input. The display manager is the
@@ -345,7 +383,7 @@ impl DaemonHandle {
     /// has already authenticated the original peer and bound the Seat id and
     /// generation; no second socket endpoint exists to bypass that check.
     pub fn control_request(&self, request: ControlRequest) -> ControlResponse {
-        handle_control_request(
+        handle_control_request_gated(
             request,
             &self.engine,
             &self.writers,
@@ -354,6 +392,7 @@ impl DaemonHandle {
             None,
             self.managed,
             self.vt_proof.as_ref(),
+            Some(&self.effect_gate),
         )
     }
 
@@ -364,7 +403,7 @@ impl DaemonHandle {
         target: SeatTarget,
         request: ControlRequest,
     ) -> ControlResponse {
-        handle_control_request(
+        handle_control_request_gated(
             request,
             &self.engine,
             &self.writers,
@@ -373,6 +412,7 @@ impl DaemonHandle {
             Some(target),
             self.managed,
             self.vt_proof.as_ref(),
+            Some(&self.effect_gate),
         )
     }
 
@@ -497,6 +537,7 @@ fn start_with_engine_inner(
     let shutdown = Arc::new(AtomicBool::new(false));
     let trusted_inputs: TrustedInputQueue = Arc::new(Mutex::new(Vec::new()));
     let display_commands = DisplayCommandQueue::new();
+    let effect_gate: Arc<Mutex<Option<Arc<StartGate>>>> = Arc::new(Mutex::new(None));
 
     let producer_listener = bind_seqpacket(&config.producer_socket)?;
     let control_listener = if with_control {
@@ -507,6 +548,7 @@ fn start_with_engine_inner(
 
     let producer_engine = engine.clone();
     let producer_writers = writers.clone();
+    let producer_gate = effect_gate.clone();
     let sockets = Arc::new(Mutex::new(HashMap::new()));
     let sockets_for_accept = Arc::clone(&sockets);
     let producer_shutdown = shutdown.clone();
@@ -519,6 +561,7 @@ fn start_with_engine_inner(
                 producer_writers,
                 sockets_for_accept,
                 producer_shutdown,
+                producer_gate,
             )
         })?;
     let control_shared = ControlShared {
@@ -528,6 +571,7 @@ fn start_with_engine_inner(
         commands: display_commands.clone(),
         managed: Arc::new(AtomicBool::new(managed_display)),
         vt_proof: vt_proof.clone(),
+        effect_gate: effect_gate.clone(),
     };
     let control_shutdown = shutdown.clone();
     let authority_uid = config.authority_uid;
@@ -553,6 +597,7 @@ fn start_with_engine_inner(
         stopped: AtomicBool::new(false),
         trusted_inputs,
         display_commands,
+        effect_gate,
         managed: managed_display,
         vt_proof,
     })
@@ -595,6 +640,7 @@ fn accept_producers(
     writers: Writers,
     sockets: Arc<Mutex<HashMap<u64, OwnedFd>>>,
     shutdown: Arc<AtomicBool>,
+    effect_gate: Arc<Mutex<Option<Arc<StartGate>>>>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match accept(listener.as_raw_fd()) {
@@ -606,6 +652,7 @@ fn accept_producers(
                     engine.clone(),
                     writers.clone(),
                     Some(sockets.clone()),
+                    effect_gate.clone(),
                 );
             }
             Err(nix::errno::Errno::EAGAIN) => thread::sleep(Duration::from_millis(20)),
@@ -620,6 +667,7 @@ fn spawn_producer_connection(
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
     sockets: Option<Arc<Mutex<HashMap<u64, OwnedFd>>>>,
+    effect_gate: Arc<Mutex<Option<Arc<StartGate>>>>,
 ) {
     let credentials = match getsockopt(&fd, sockopt::PeerCredentials) {
         Ok(credentials) => credentials,
@@ -663,10 +711,17 @@ fn spawn_producer_connection(
     let reader_engine = engine.clone();
     let reader_writers = writers.clone();
     let reader_sender = sender;
+    let reader_gate = effect_gate;
     let reader_thread = thread::Builder::new()
         .name(format!("seatloomd-producer-reader-{connection}"))
         .spawn(move || {
-            reader_loop(fd, connection, reader_engine.clone(), reader_sender);
+            reader_loop(
+                fd,
+                connection,
+                reader_engine.clone(),
+                reader_sender,
+                reader_gate,
+            );
             reader_engine
                 .lock()
                 .expect("engine lock")
@@ -702,6 +757,7 @@ fn reader_loop(
     connection: u64,
     engine: Arc<Mutex<Engine>>,
     sender: Sender<WriterCommand>,
+    effect_gate: Arc<Mutex<Option<Arc<StartGate>>>>,
 ) {
     loop {
         let packet = match recv_packet(&fd) {
@@ -729,7 +785,33 @@ fn reader_loop(
         // Hold the engine lock across the send: event ids are allocated under
         // it, so this is what keeps enqueue order equal to id order and stops a
         // finer-grained change event from being discarded as out of order.
+        let gate = effect_gate.lock().expect("effect gate").clone();
         let mut guard = engine.lock().expect("engine lock");
+        let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
+        // Terminal gate: the latch is sealed before the authority-loss path
+        // waits for the Engine, so a producer effect that reaches this point
+        // after the seal makes zero Engine change and zero backend call.
+        let sealed = guard.system().lifecycle().effects_sealed()
+            || gate
+                .as_ref()
+                .is_some_and(|gate| gate.force_sealed() || gate.effect_latch_sealed());
+        if sealed {
+            let error = WireMessage {
+                message: Message::Error(ProtocolError {
+                    reason: Reason::Unavailable,
+                    detail: Some("effects sealed".to_string()),
+                    request_complete: false,
+                }),
+                request_id: header.request_id,
+                generation: 0,
+            };
+            let sent = sender.send(WriterCommand::Messages(vec![error])).is_ok();
+            drop(guard);
+            if sent {
+                let _ = sender.send(WriterCommand::Close);
+            }
+            return;
+        }
         let outcome = guard.handle(
             connection,
             Inbound {
@@ -822,6 +904,7 @@ struct ControlShared {
     commands: DisplayCommandQueue,
     managed: Arc<AtomicBool>,
     vt_proof: Option<Arc<VtProof>>,
+    effect_gate: Arc<Mutex<Option<Arc<StartGate>>>>,
 }
 
 fn accept_control(
@@ -877,7 +960,7 @@ fn control_connection(
                 return;
             }
         };
-        let response = handle_control_request(
+        let response = handle_control_request_gated(
             request,
             &shared.engine,
             &shared.writers,
@@ -886,6 +969,7 @@ fn control_connection(
             seat,
             shared.managed.load(Ordering::SeqCst),
             shared.vt_proof.as_ref(),
+            Some(&shared.effect_gate),
         );
         if control::write_response(&mut stream, &response).is_err() {
             return;
@@ -893,6 +977,60 @@ fn control_connection(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_control_request_gated(
+    request: ControlRequest,
+    engine: &Arc<Mutex<Engine>>,
+    writers: &Writers,
+    trusted: &TrustedInputQueue,
+    commands: &DisplayCommandQueue,
+    seat: Option<SeatTarget>,
+    dm_mode: bool,
+    vt_proof: Option<&Arc<VtProof>>,
+    effect_gate: Option<&Arc<Mutex<Option<Arc<StartGate>>>>>,
+) -> ControlResponse {
+    let gate = effect_gate.and_then(|slot| slot.lock().expect("effect gate").clone());
+    let effect_request = matches!(
+        request,
+        ControlRequest::GrantLogin { .. }
+            | ControlRequest::IssueCredential { .. }
+            | ControlRequest::SeatLock { .. }
+            | ControlRequest::SeatUnlock { .. }
+            | ControlRequest::SeatLogout { .. }
+            | ControlRequest::SeatHotplug { .. }
+            | ControlRequest::TrustedLayerShow { .. }
+            | ControlRequest::TrustedLayerHide { .. }
+    );
+    // Acquire the Engine before the effect-commit gate so a commit waiting on
+    // the Engine never holds the gate that a terminal seal must acquire.
+    let mut engine = engine.lock().expect("engine lock");
+    let _commit = if effect_request {
+        gate.as_ref().map(|gate| gate.lock_effect_commit())
+    } else {
+        None
+    };
+    let sealed = engine.system().lifecycle().effects_sealed()
+        || gate
+            .as_ref()
+            .is_some_and(|gate| gate.force_sealed() || gate.effect_latch_sealed());
+    if effect_request && sealed {
+        return ControlResponse::Err {
+            error: "effects sealed".to_string(),
+        };
+    }
+    let _ = vt_proof;
+    handle_control_request_locked(
+        request,
+        &mut engine,
+        writers,
+        trusted,
+        commands,
+        seat,
+        dm_mode,
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_control_request(
     request: ControlRequest,
@@ -902,7 +1040,30 @@ fn handle_control_request(
     commands: &DisplayCommandQueue,
     seat: Option<SeatTarget>,
     dm_mode: bool,
-    _vt_proof: Option<&Arc<VtProof>>,
+    vt_proof: Option<&Arc<VtProof>>,
+) -> ControlResponse {
+    let _ = vt_proof;
+    let mut engine = engine.lock().expect("engine lock");
+    handle_control_request_locked(
+        request,
+        &mut engine,
+        writers,
+        trusted,
+        commands,
+        seat,
+        dm_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_control_request_locked(
+    request: ControlRequest,
+    engine: &mut Engine,
+    writers: &Writers,
+    trusted: &TrustedInputQueue,
+    commands: &DisplayCommandQueue,
+    seat: Option<SeatTarget>,
+    dm_mode: bool,
 ) -> ControlResponse {
     if dm_mode && manages_low_level(&request) {
         return ControlResponse::Err {
@@ -917,7 +1078,7 @@ fn handle_control_request(
             seat,
             uid,
             authorized_outputs,
-        } => match engine.lock().expect("engine lock").grant_login(LoginGrant {
+        } => match engine.grant_login(LoginGrant {
             login_instance,
             login_generation,
             domain,
@@ -938,19 +1099,16 @@ fn handle_control_request(
             domain,
             seat,
         } => {
-            match engine
-                .lock()
-                .expect("engine lock")
-                .issue_credential(IssueRequest {
-                    login_instance,
-                    login_generation,
-                    process_pid,
-                    process_start_time,
-                    role,
-                    purpose,
-                    domain,
-                    seat,
-                }) {
+            match engine.issue_credential(IssueRequest {
+                login_instance,
+                login_generation,
+                process_pid,
+                process_start_time,
+                role,
+                purpose,
+                domain,
+                seat,
+            }) {
                 Ok(credential) => ControlResponse::Ok {
                     credential: Some(credential),
                 },
@@ -958,7 +1116,6 @@ fn handle_control_request(
             }
         }
         ControlRequest::SeatStatus => {
-            let engine = engine.lock().expect("engine lock");
             let quarantined_outputs = engine
                 .output_ids()
                 .into_iter()
@@ -974,7 +1131,7 @@ fn handle_control_request(
             }
         }
         ControlRequest::DisplayLock => {
-            match enqueue_display_action(commands, engine, seat, dm_mode, DisplayCommand::Lock) {
+            match enqueue_display_action(commands, &*engine, seat, dm_mode, DisplayCommand::Lock) {
                 Ok(()) => ControlResponse::Ok { credential: None },
                 Err(reason) => ControlResponse::Err {
                     error: reason.to_string(),
@@ -982,7 +1139,8 @@ fn handle_control_request(
             }
         }
         ControlRequest::DisplayLogout => {
-            match enqueue_display_action(commands, engine, seat, dm_mode, DisplayCommand::Logout) {
+            match enqueue_display_action(commands, &*engine, seat, dm_mode, DisplayCommand::Logout)
+            {
                 Ok(()) => ControlResponse::Ok { credential: None },
                 Err(reason) => ControlResponse::Err {
                     error: reason.to_string(),
@@ -993,27 +1151,29 @@ fn handle_control_request(
             trusted_coverage_proven,
             stop_scan_proven,
         } => {
-            let step = engine.lock().expect("engine lock").system_mut().lock(
-                seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
-            );
-            step_response(step, engine)
+            let step = engine
+                .system_mut()
+                .lock(seatloom_core::TransitionProof::complete(
+                    trusted_coverage_proven,
+                    stop_scan_proven,
+                ));
+            step_response(step, &*engine)
         }
         ControlRequest::SeatUnlock { challenge_current } => {
-            let step = engine
-                .lock()
-                .expect("engine lock")
-                .system_mut()
-                .unlock_authenticated(challenge_current);
-            step_response(step, engine)
+            let step = engine.system_mut().unlock_authenticated(challenge_current);
+            step_response(step, &*engine)
         }
         ControlRequest::SeatLogout {
             trusted_coverage_proven,
             stop_scan_proven,
         } => {
-            let step = engine.lock().expect("engine lock").system_mut().logout(
-                seatloom_core::TransitionProof::complete(trusted_coverage_proven, stop_scan_proven),
-            );
-            step_response(step, engine)
+            let step = engine
+                .system_mut()
+                .logout(seatloom_core::TransitionProof::complete(
+                    trusted_coverage_proven,
+                    stop_scan_proven,
+                ));
+            step_response(step, &*engine)
         }
         ControlRequest::SeatVtYield { .. } | ControlRequest::SeatVtResume { .. } => {
             ControlResponse::Err {
@@ -1024,41 +1184,26 @@ fn handle_control_request(
             error: "unavailable".to_string(),
         },
         ControlRequest::SeatHotplug { layout_generation } => {
-            let step = engine
-                .lock()
-                .expect("engine lock")
-                .hotplug(layout_generation);
-            step_response(step, engine)
+            let step = engine.hotplug(layout_generation);
+            step_response(step, &*engine)
         }
         ControlRequest::SeatGpuReset => {
-            let mut guard = engine.lock().expect("engine lock");
-            guard.seal_effects();
-            let step = guard.gpu_reset();
-            drop(guard);
-            step_response(step, engine)
+            engine.seal_effects();
+            let step = engine.gpu_reset();
+            step_response(step, &*engine)
         }
         ControlRequest::SeatCompositorLost => {
-            let mut guard = engine.lock().expect("engine lock");
-            guard.seal_effects();
-            let step = guard.system_mut().compositor_disconnected();
-            drop(guard);
-            step_response(step, engine)
+            engine.seal_effects();
+            let step = engine.system_mut().compositor_disconnected();
+            step_response(step, &*engine)
         }
         ControlRequest::SeatControlPlaneLost { safe_state_proven } => {
-            let step = engine
-                .lock()
-                .expect("engine lock")
-                .system_mut()
-                .control_plane_lost(safe_state_proven);
-            step_response(step, engine)
+            let step = engine.system_mut().control_plane_lost(safe_state_proven);
+            step_response(step, &*engine)
         }
         ControlRequest::SeatControlPlaneRestored => {
-            let step = engine
-                .lock()
-                .expect("engine lock")
-                .system_mut()
-                .control_plane_restored();
-            step_response(step, engine)
+            let step = engine.system_mut().control_plane_restored();
+            step_response(step, &*engine)
         }
         ControlRequest::TrustedLayerShow {
             output_id,
@@ -1082,7 +1227,6 @@ fn handle_control_request(
                     }
                 }
             };
-            let mut engine = engine.lock().expect("engine lock");
             match engine.show_trusted_layer(output_id, kind, visible_order, opaque, covers_output) {
                 Ok(layer) => ControlResponse::Layer {
                     layer_id: layer.layer_id,
@@ -1095,12 +1239,7 @@ fn handle_control_request(
         ControlRequest::TrustedLayerHide {
             output_id,
             layer_id,
-        } => match engine
-            .lock()
-            .expect("engine lock")
-            .system_mut()
-            .hide_trusted_layer(output_id, layer_id)
-        {
+        } => match engine.system_mut().hide_trusted_layer(output_id, layer_id) {
             Some(_) => ControlResponse::Ok { credential: None },
             None => ControlResponse::Err {
                 error: "unavailable".to_string(),
@@ -1113,21 +1252,14 @@ fn handle_control_request(
                 "unknown_commit_outcome" => seatloom_core::QuarantineReason::UnknownCommitOutcome,
                 _ => seatloom_core::QuarantineReason::TrustedCoverageUnproven,
             };
-            engine
-                .lock()
-                .expect("engine lock")
-                .quarantine_output(output_id, reason);
+            engine.quarantine_output(output_id, reason);
             ControlResponse::Ok { credential: None }
         }
         ControlRequest::ReprobeOutput {
             output_id,
             generation,
         } => {
-            if engine
-                .lock()
-                .expect("engine lock")
-                .reprobe_output(output_id, generation)
-            {
+            if engine.reprobe_output(output_id, generation) {
                 ControlResponse::Ok { credential: None }
             } else {
                 ControlResponse::Err {
@@ -1174,12 +1306,7 @@ fn handle_control_request(
                 challenge_id,
                 challenge_generation,
             };
-            match engine
-                .lock()
-                .expect("engine lock")
-                .system_mut()
-                .route_input(&event)
-            {
+            match engine.system_mut().route_input(&event) {
                 seatloom_core::RouteDecision::Routed(target) => ControlResponse::Route {
                     routed: true,
                     target: Some(match target {
@@ -1201,14 +1328,11 @@ fn handle_control_request(
                 },
             }
         }
-        ControlRequest::TraceDump => {
-            let engine = engine.lock().expect("engine lock");
-            ControlResponse::Trace {
-                json: engine.trace_json(),
-            }
-        }
+        ControlRequest::TraceDump => ControlResponse::Trace {
+            json: engine.trace_json(),
+        },
         ControlRequest::EnableTier { tier } => {
-            let decision = engine.lock().expect("engine lock").request_tier(&tier);
+            let decision = engine.request_tier(&tier);
             ControlResponse::Tier {
                 wire: decision.wire,
                 announced: decision.announced,
@@ -1219,16 +1343,12 @@ fn handle_control_request(
                 reason: decision.reason.map(|reason| reason.to_string()),
             }
         }
-        ControlRequest::SupportInfo => {
-            let engine = engine.lock().expect("engine lock");
-            ControlResponse::Support {
-                json: crate::support_info::runtime_report(&engine),
-            }
-        }
+        ControlRequest::SupportInfo => ControlResponse::Support {
+            json: crate::support_info::runtime_report(engine),
+        },
         ControlRequest::RevokeDomain { domain, reason } => {
             let reason = Reason::from_name(&reason).unwrap_or(Reason::Unavailable);
-            let mut guard = engine.lock().expect("engine lock");
-            match guard.revoke_domain(domain, reason) {
+            match engine.revoke_domain(domain, reason) {
                 Ok(deliveries) => {
                     // Same ordering rule as the input sink: send while the
                     // engine lock is still held, because event ids are
@@ -1242,17 +1362,16 @@ fn handle_control_request(
                             let _ = sender.send(WriterCommand::Messages(delivery.events));
                         }
                     }
-                    drop(guard);
                     ControlResponse::Ok { credential: None }
                 }
                 Err(err) => control_error(err),
             }
         }
         ControlRequest::InputStatus => ControlResponse::Input {
-            enabled: engine.lock().expect("engine lock").input_enabled(),
+            enabled: engine.input_enabled(),
         },
         ControlRequest::TrustedInputPoll => {
-            let current = engine.lock().expect("engine lock").trusted_challenge();
+            let current = engine.trusted_challenge();
             let mut events = std::mem::take(&mut *trusted.lock().expect("trusted input lock"));
             events
                 .retain(|event| current == Some((event.challenge_id, event.challenge_generation)));
@@ -1261,11 +1380,7 @@ fn handle_control_request(
     }
 }
 
-fn step_response(
-    step: seatloom_core::LifecycleStep,
-    engine: &Arc<Mutex<Engine>>,
-) -> ControlResponse {
-    let engine = engine.lock().expect("engine lock");
+fn step_response(step: seatloom_core::LifecycleStep, engine: &Engine) -> ControlResponse {
     ControlResponse::Seat {
         seat_id: engine.seat_id(),
         seat_generation: engine.system().lifecycle().seat_generation(),
@@ -1404,7 +1519,7 @@ pub(crate) fn manages_low_level(request: &ControlRequest) -> bool {
 /// invalidated.
 fn enqueue_display_action(
     commands: &DisplayCommandQueue,
-    engine: &Arc<Mutex<Engine>>,
+    engine: &Engine,
     seat: Option<SeatTarget>,
     dm_mode: bool,
     command: DisplayCommand,
@@ -1418,13 +1533,10 @@ fn enqueue_display_action(
     let Some(target) = seat else {
         return Err("seat target required");
     };
+    if target.seat_id != engine.seat_id()
+        || target.seat_generation != engine.system().lifecycle().seat_generation()
     {
-        let engine = engine.lock().expect("engine lock");
-        if target.seat_id != engine.seat_id()
-            || target.seat_generation != engine.system().lifecycle().seat_generation()
-        {
-            return Err("seat mismatch");
-        }
+        return Err("seat mismatch");
     }
     if commands.enqueue(command) {
         Ok(())
@@ -1725,5 +1837,161 @@ mod tests {
             );
         }
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn sealed_effect_latch_gates_input_delivery_readiness_and_control_effects() {
+        let (engine, writers, trusted, commands) = fixture();
+        engine
+            .lock()
+            .expect("engine")
+            .display_manager_ready(true, true);
+        let gate = Arc::new(StartGate::new());
+        gate.seal_effect_latch();
+        let slot = Arc::new(Mutex::new(Some(gate)));
+        let sink = DeviceInputSink {
+            engine: engine.clone(),
+            writers: writers.clone(),
+            trusted: trusted.clone(),
+            gate: slot.clone(),
+        };
+        // Input delivery and readiness share the same terminal latch as the
+        // display manager and starter.
+        let routed = sink.deliver(
+            1,
+            &DeviceEvent::Input {
+                device_id: 1,
+                kind: InputKind::Keyboard,
+                payload: None,
+            },
+        );
+        assert!(matches!(
+            routed,
+            Some(seatloom_core::RouteDecision::Dropped(
+                seatloom_core::DropReason::Sealed
+            ))
+        ));
+        assert!(trusted.lock().expect("trusted").is_empty());
+        assert!(!sink.set_input_enabled(true));
+        assert!(!engine.lock().expect("engine").input_enabled());
+        // Control effects are a terminal path too.
+        let response = handle_control_request_gated(
+            ControlRequest::GrantLogin {
+                login_instance: 1,
+                login_generation: 1,
+                domain: 1,
+                seat: 1,
+                uid: 1000,
+                authorized_outputs: None,
+            },
+            &engine,
+            &writers,
+            &trusted,
+            &commands,
+            None,
+            false,
+            None,
+            Some(&slot),
+        );
+        assert!(matches!(response, ControlResponse::Err { error } if error == "effects sealed"));
+        assert_eq!(engine.lock().expect("engine").login_count(), 0);
+    }
+
+    fn trusted_pause_press() -> DeviceEvent {
+        DeviceEvent::Input {
+            device_id: 77,
+            kind: InputKind::Keyboard,
+            payload: None,
+        }
+    }
+
+    #[test]
+    fn seal_winning_the_commit_gate_drops_trusted_challenge_input() {
+        use seatloom_core::{DropReason, RouteDecision, RouteTarget};
+
+        // Baseline: with an open Greeter challenge the same press reaches the
+        // trusted queue, so the sealed run below can tell a drop from a dead
+        // route.
+        {
+            let (engine, writers, trusted, _commands) = fixture();
+            engine
+                .lock()
+                .expect("engine")
+                .display_manager_ready(true, true);
+            let gate = Arc::new(StartGate::new());
+            let slot = Arc::new(Mutex::new(Some(gate)));
+            let sink = DeviceInputSink {
+                engine: engine.clone(),
+                writers,
+                trusted: trusted.clone(),
+                gate: slot,
+            };
+            assert!(sink
+                .deliver(1, &DeviceEvent::Added { device_id: 77 })
+                .is_none());
+            let decision = sink.deliver(1, &trusted_pause_press());
+            assert!(matches!(
+                decision,
+                Some(RouteDecision::Routed(RouteTarget::TrustedChallenge { .. }))
+            ));
+            assert_eq!(trusted.lock().expect("trusted").len(), 1);
+        }
+
+        let (engine, writers, trusted, _commands) = fixture();
+        engine
+            .lock()
+            .expect("engine")
+            .display_manager_ready(true, true);
+        let gate = Arc::new(StartGate::new());
+        let slot = Arc::new(Mutex::new(Some(gate.clone())));
+        let sink = DeviceInputSink {
+            engine: engine.clone(),
+            writers,
+            trusted: trusted.clone(),
+            gate: slot,
+        };
+        assert!(sink
+            .deliver(1, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+
+        let (seal_started_tx, seal_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        gate.set_before_seal_publish(move || {
+            seal_started_tx.send(()).expect("seal started");
+            release_rx
+                .lock()
+                .expect("release")
+                .recv()
+                .expect("release seal");
+        });
+        let seal_gate = gate.clone();
+        let seal = thread::spawn(move || seal_gate.seal_effect_latch());
+        seal_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("seal acquired the commit gate");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let deliver_sink = sink.clone();
+        let delivery = thread::spawn(move || {
+            let decision = deliver_sink.deliver(1, &trusted_pause_press());
+            let _ = done_tx.send(());
+            decision
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "delivery must wait behind the seal that won the commit gate"
+        );
+
+        release_tx.send(()).expect("release seal");
+        let decision = delivery.join().expect("delivery thread");
+        seal.join().expect("seal thread");
+        assert!(matches!(
+            decision,
+            Some(RouteDecision::Dropped(DropReason::Sealed))
+        ));
+        assert!(trusted.lock().expect("trusted").is_empty());
+        let mut engine = engine.lock().expect("engine");
+        assert!(engine.take_trusted_input().is_empty());
     }
 }

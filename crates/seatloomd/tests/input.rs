@@ -15,6 +15,7 @@ use seatloom_protocol::{
 use seatloom_sdk::{Client, ConnectOptions, EventKind, SdkError};
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 use seatloomd::proc::process_start_time;
+use seatloomd::starter::StartGate;
 use seatloomd::{
     apply_input_startup, input_startup_for_devices, pump_input, start, DaemonConfig, DaemonHandle,
     InputStartup,
@@ -202,6 +203,42 @@ fn auto_input_unavailable_is_visible_in_ready_file_and_status() {
         ControlResponse::Input { enabled } => assert!(enabled),
         other => panic!("expected input status, got {other:?}"),
     }
+}
+
+#[test]
+fn sealed_effect_latch_refuses_producer_requests_and_input_readiness() {
+    let fixture = fixture();
+    let client = connect_client(&fixture, false);
+    let gate = std::sync::Arc::new(StartGate::new());
+    fixture.handle.set_effect_gate(gate.clone());
+    let (layers_before, challenge_before) = {
+        let engine = fixture.handle.engine();
+        let engine = engine.lock().expect("engine");
+        (
+            engine.system().trusted_layers(1).len(),
+            engine.system().trusted_challenge(),
+        )
+    };
+    gate.seal_effect_latch();
+
+    // The producer reader's terminal gate rejects the request before the
+    // Engine sees it; the Engine commits no requested effect.
+    assert!(
+        client.outputs().is_err(),
+        "a sealed latch must refuse the request at the terminal gate"
+    );
+    {
+        let engine = fixture.handle.engine();
+        let engine = engine.lock().expect("engine");
+        assert_eq!(engine.system().trusted_layers(1).len(), layers_before);
+        assert_eq!(engine.system().trusted_challenge(), challenge_before);
+    }
+
+    // Input readiness is a terminal publication and must not report enabled
+    // while the latch is sealed.
+    assert!(!fixture.handle.device_input().set_input_enabled(true));
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    assert!(!input_status(&mut stream));
 }
 
 #[test]
@@ -405,6 +442,95 @@ fn routed_device_input_reaches_producer_with_ordered_events_and_sequence_ids() {
             pair[0] + 1,
             "asynchronous receipts on the connection must be consecutive"
         );
+    }
+}
+
+#[test]
+fn seal_winning_the_commit_gate_delivers_no_producer_input() {
+    let fixture = fixture();
+    apply_input_startup(&fixture.handle, InputStartup::Enabled, None).expect("input enabled");
+    let client = connect_client(&fixture, false);
+    present_first_frame(&client);
+    let sink = fixture.handle.device_input();
+    assert!(sink
+        .deliver(1, &DeviceEvent::Added { device_id: 77 })
+        .is_none());
+    let press = DeviceEvent::Input {
+        device_id: 77,
+        kind: InputKind::Keyboard,
+        payload: Some(InputPayload::Key {
+            code: 30,
+            pressed: true,
+        }),
+    };
+    // The route is live before the seal; this press reaches the producer.
+    let decision = sink.deliver(1, &press).expect("baseline decision");
+    assert!(matches!(
+        decision,
+        seatloom_core::RouteDecision::Routed(seatloom_core::RouteTarget::DomainProducer { .. })
+    ));
+    assert!(
+        next_input_event(&client, Duration::from_secs(5)).is_some(),
+        "baseline input must reach the live producer"
+    );
+
+    let gate = std::sync::Arc::new(StartGate::new());
+    fixture.handle.set_effect_gate(gate.clone());
+    let (seal_started_tx, seal_started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    gate.set_before_seal_publish(move || {
+        seal_started_tx.send(()).expect("seal started");
+        release_rx
+            .lock()
+            .expect("release")
+            .recv()
+            .expect("release seal");
+    });
+    let seal_gate = gate.clone();
+    let seal = std::thread::spawn(move || seal_gate.seal_effect_latch());
+    seal_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("seal acquired the commit gate");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let deliver_sink = sink.clone();
+    let delivery = std::thread::spawn(move || {
+        let decision = deliver_sink.deliver(1, &press);
+        let _ = done_tx.send(());
+        decision
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "delivery must wait behind the seal that won the commit gate"
+    );
+    release_tx.send(()).expect("release seal");
+    let decision = delivery.join().expect("delivery thread");
+    seal.join().expect("seal thread");
+    assert!(matches!(
+        decision,
+        Some(seatloom_core::RouteDecision::Dropped(
+            seatloom_core::DropReason::Sealed
+        ))
+    ));
+    assert!(
+        next_input_event(&client, Duration::from_millis(200)).is_none(),
+        "sealed input must not reach the producer"
+    );
+}
+
+fn next_input_event(client: &Client, timeout: Duration) -> Option<EventKind> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match client.next_event(Some(remaining)) {
+            Ok(event) if matches!(event.kind, EventKind::Input { .. }) => return Some(event.kind),
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
     }
 }
 

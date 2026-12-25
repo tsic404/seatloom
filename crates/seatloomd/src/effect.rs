@@ -30,7 +30,7 @@ use crate::display_manager::{
 use crate::revocation::{
     AttemptHandle, BeginAuthTransaction, FormView, ResumeTargetCandidate, RevocationAuthority,
 };
-use crate::starter::StartGate;
+use crate::starter::{GateState, StartGate};
 
 /// Generations a plan was bound to when the work was queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -517,6 +517,19 @@ pub enum AuthorityKind {
     GpuReset,
     CompositorLost,
     ControlPlaneLost { safe_state_proven: bool },
+}
+
+/// Terminal result of one cooperative platform pause. `terminal_at` is the
+/// monotonic instant at which the Paused state was published or isolation was
+/// concluded, never the deadline that was passed in. A late or unproven
+/// result is not stop-scan evidence even though the platform answer is still
+/// attempted once within the original budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PauseReport {
+    pub device_generation: u64,
+    pub pause_generation: u64,
+    pub proven: bool,
+    pub terminal_at: Instant,
 }
 
 pub struct SeatEffectCommitter {
@@ -2398,10 +2411,17 @@ impl SeatEffectCommitter {
         process_start_time: u64,
     ) -> CommitOutcome<Vec<u8>> {
         let mut engine = self.engine.lock().expect("engine lock");
-        if self.gate.effect_latch_sealed() {
+        if self.gate.effect_latch_sealed() || self.gate.force_sealed() {
             return CommitOutcome::Deferred;
         }
         let jobs = self.jobs.lock().expect("job registry");
+        // A seal may set the lock-free latch while this call waited for the
+        // job registry lock. Re-read the terminal gate with both locks held so
+        // a credential can never be signed for a job the seal already
+        // withdrew.
+        if self.gate.effect_latch_sealed() || self.gate.force_sealed() {
+            return CommitOutcome::Deferred;
+        }
         match jobs.issue_credential(
             job_id,
             &mut engine,
@@ -2735,6 +2755,163 @@ impl SeatEffectCommitter {
         CommitOutcome::Committed(())
     }
 
+    /// Drive one cooperative platform pause to a terminal conclusion inside
+    /// the signal's single absolute deadline. The lock-free terminal latch is
+    /// sealed before any lock is attempted; the gate, segment, Engine and job
+    /// locks are then acquired only while the deadline allows. With those
+    /// locks held the current effects and jobs are sealed and the pause
+    /// generation advanced. A proven scanout stop and session disable publish
+    /// `Paused`; any lock, stop or disable that cannot finish before the
+    /// deadline quarantines the Seat instead. `terminal_at` is measured when
+    /// the conclusion is actually reached, never copied from the deadline.
+    pub fn commit_cooperative_pause(&mut self, deadline: Instant) -> PauseReport {
+        let gate = self.gate.clone();
+        let segments = self.segments.clone();
+        let engine_arc = self.engine.clone();
+        let jobs_arc = self.jobs.clone();
+        gate.seal_effect_latch();
+        let Some(mut gate_guard) = lock_gate_before(&gate, deadline) else {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation: 0,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        };
+        let Some(_segments) = lock_before(&segments, deadline) else {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation: 0,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        };
+        let Some(mut engine) = lock_before(&engine_arc, deadline) else {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation: 0,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        };
+        let Some(mut jobs) = lock_before(&jobs_arc, deadline) else {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation: 0,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        };
+        let pre_pause_locked = engine.system().state() == SeatState::Locked;
+        let state_before = engine.system().state();
+        let pause_generation = engine.seal_effects();
+        jobs.seal();
+        gate.mark_sealed(&mut gate_guard, pause_generation);
+        let targets: Vec<(u64, u32)> = engine
+            .output_ids()
+            .into_iter()
+            .filter_map(|output_id| {
+                engine
+                    .output_generation(output_id)
+                    .map(|output_generation| (output_id, output_generation))
+            })
+            .collect();
+        let backend = engine.backend_handle();
+        let epoch = engine.session_enable_epoch();
+        drop(jobs);
+        drop(engine);
+        drop(_segments);
+        drop(gate_guard);
+        self.pre_pause_locked = pre_pause_locked;
+        if state_before == SeatState::Paused {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: true,
+                terminal_at: Instant::now(),
+            };
+        }
+
+        let mut stop_failed = false;
+        for (output_id, output_generation) in &targets {
+            let Some(mut guard) = lock_before(&backend, deadline) else {
+                stop_failed = true;
+                break;
+            };
+            if guard.stop_scanout(*output_id, *output_generation).is_err() {
+                stop_failed = true;
+                break;
+            }
+        }
+        let disabled = if !stop_failed && Instant::now() < deadline {
+            let transition = match lock_before(&engine_arc, deadline) {
+                Some(mut engine) => engine.claim_session_disable(epoch),
+                None => None,
+            };
+            match transition {
+                Some(transition) => transition.run(&backend).is_ok(),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if stop_failed || !disabled || Instant::now() >= deadline {
+            if let Some(mut engine) = lock_before(&engine_arc, deadline) {
+                quarantine_pause_locked(&mut engine);
+            }
+            return PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        }
+        let Some(mut engine) = lock_before(&engine_arc, deadline) else {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        };
+        if engine.system().state() == SeatState::Quarantined {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: false,
+                terminal_at: Instant::now(),
+            };
+        }
+        for (output_id, _) in &targets {
+            engine.settle_scanout_stop(*output_id);
+        }
+        if engine.system().state() == SeatState::Paused {
+            return PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: true,
+                terminal_at: Instant::now(),
+            };
+        }
+        let step = engine.system_mut().suspend();
+        if step.state == SeatState::Paused {
+            PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: true,
+                terminal_at: Instant::now(),
+            }
+        } else {
+            quarantine_pause_locked(&mut engine);
+            PauseReport {
+                device_generation: 0,
+                pause_generation,
+                proven: false,
+                terminal_at: Instant::now(),
+            }
+        }
+    }
+
     pub fn commit_hotplug(&mut self, layout_generation: u32) -> CommitOutcome<()> {
         let mut engine = match self.engine.try_lock() {
             Ok(engine) => engine,
@@ -2914,6 +3091,46 @@ fn revoke_domain_locked(engine: &mut Engine, active: &mut Option<ActiveLogin>) {
     }
     let _ = engine.revoke_domain(login.domain, seatloom_protocol::Reason::Unavailable);
     login.domain_revoked = true;
+}
+
+fn lock_before<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        }
+    }
+}
+
+fn lock_gate_before(
+    gate: &StartGate,
+    deadline: Instant,
+) -> Option<std::sync::MutexGuard<'_, GateState>> {
+    loop {
+        match gate.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        }
+    }
+}
+
+fn quarantine_pause_locked(engine: &mut Engine) {
+    engine.system_mut().quarantine();
+    for output_id in engine.output_ids() {
+        engine.quarantine_output(output_id, seatloom_core::QuarantineReason::StopScanUnproven);
+    }
 }
 
 fn coverage_proven(engine: &Engine, outputs: &[DisplayOutput]) -> bool {
