@@ -6,7 +6,7 @@
 //! Seat-visible device identity and input kind; the daemon routes them through
 //! the same generation/trusted-challenge gate as any other input source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::Path;
@@ -108,6 +108,14 @@ pub trait InputSource: Send {
     fn device_count(&self) -> usize {
         0
     }
+
+    /// Close every open device while keeping the context so a managed fd
+    /// replacement can reopen devices through the same `DeviceOpener`.
+    fn suspend(&mut self) {}
+
+    /// Reopen devices after `suspend`, going back through `DeviceOpener` so a
+    /// queued `ResumeDevice` fd is consumed by the real open boundary.
+    fn resume(&mut self) {}
 }
 
 #[repr(C)]
@@ -118,7 +126,44 @@ struct LibInputInterface {
 
 struct InputUserData {
     opener: Option<Arc<dyn DeviceOpener>>,
-    device_ids: Mutex<HashMap<c_int, c_int>>,
+    state: Mutex<InputState>,
+}
+
+struct InputState {
+    next_token: u64,
+    /// Incremented before each libinput entry point that can synchronously
+    /// open or close a device. A close in the opening entry point can only be
+    /// an initialization failure because libinput posts DEVICE_ADDED before
+    /// returning from a successful open.
+    dispatch_epoch: u64,
+    /// Open instances keyed by the raw descriptor libinput holds.
+    open_instances: HashMap<c_int, OpenInstance>,
+    /// Ordered open tokens per sysname waiting for their libinput device
+    /// object's first `DEVICE_ADDED` event.
+    pending_opens: HashMap<String, VecDeque<PendingOpen>>,
+    /// Bind each libinput device object to the open token that produced it.
+    /// A closed token stays recorded so queued old events are dropped instead
+    /// of being re-signed under a newer same-sysname open.
+    device_bindings: HashMap<usize, DeviceBinding>,
+}
+
+struct OpenInstance {
+    sysname: String,
+    token: u64,
+    device_id: c_int,
+    opened_epoch: u64,
+}
+
+struct PendingOpen {
+    token: u64,
+    device_id: c_int,
+    closed: bool,
+}
+
+struct DeviceBinding {
+    token: u64,
+    device_id: c_int,
+    closed: bool,
 }
 
 unsafe extern "C" fn open_restricted(
@@ -136,10 +181,34 @@ unsafe extern "C" fn open_restricted(
         return match opener.open_device_with_id(Path::new(path.as_ref())) {
             Ok((fd, device_id)) => {
                 let raw = fd.into_raw_fd();
-                data.device_ids
-                    .lock()
-                    .expect("libseat device ids")
-                    .insert(raw, device_id);
+                let sysname = Path::new(path.as_ref())
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut state = data.state.lock().expect("libseat device ids");
+                let token = state.next_token;
+                state.next_token += 1;
+                let opened_epoch = state.dispatch_epoch;
+                state.open_instances.insert(
+                    raw,
+                    OpenInstance {
+                        sysname: sysname.clone(),
+                        token,
+                        device_id,
+                        opened_epoch,
+                    },
+                );
+                if !sysname.is_empty() {
+                    state
+                        .pending_opens
+                        .entry(sysname)
+                        .or_default()
+                        .push_back(PendingOpen {
+                            token,
+                            device_id,
+                            closed: false,
+                        });
+                }
                 raw
             }
             Err(_) => -nix::libc::EACCES,
@@ -168,19 +237,71 @@ unsafe extern "C" fn close_restricted(fd: c_int, user_data: *mut c_void) {
         // SAFETY: libinput passes back the user_data supplied at creation.
         let data = unsafe { &*(user_data as *const InputUserData) };
         if let Some(opener) = &data.opener {
-            let device_id = data
-                .device_ids
-                .lock()
-                .expect("libseat device ids")
-                .remove(&fd);
-            if let Some(device_id) = device_id {
-                let _ = opener.close_device(device_id);
+            let instance = data.state.lock().ok().and_then(|mut state| {
+                let instance = state.open_instances.remove(&fd)?;
+                let mut bound = false;
+                for binding in state.device_bindings.values_mut() {
+                    if binding.token == instance.token {
+                        binding.closed = true;
+                        bound = true;
+                    }
+                }
+                // libinput closes a failed device in the same entry point
+                // that opened it, before posting DEVICE_ADDED. Drop that
+                // unbound token so it cannot shadow the next same-sysname
+                // object. A token closed in a later entry point may still
+                // have a queued DEVICE_ADDED, so it stays as a tombstone.
+                let failed_before_added = !bound && instance.opened_epoch == state.dispatch_epoch;
+                if let Some(pending) = state.pending_opens.get_mut(&instance.sysname) {
+                    if failed_before_added {
+                        if let Some(index) =
+                            pending.iter().position(|open| open.token == instance.token)
+                        {
+                            pending.remove(index);
+                        }
+                    } else if let Some(open) =
+                        pending.iter_mut().find(|open| open.token == instance.token)
+                    {
+                        open.closed = true;
+                    }
+                }
+                if state
+                    .pending_opens
+                    .get(&instance.sysname)
+                    .is_some_and(VecDeque::is_empty)
+                {
+                    state.pending_opens.remove(&instance.sysname);
+                }
+                Some(instance)
+            });
+            if let Some(instance) = instance {
+                // Close the actual descriptor before settling the open share:
+                // revoking the binding is not proof the old fd is closed.
+                // SAFETY: libinput transfers this descriptor back for closing.
+                unsafe { nix::libc::close(fd) };
+                let _ = opener.close_device(instance.device_id);
                 return;
             }
+            // SAFETY: no managed instance matched; libinput still expects this
+            // descriptor to be closed.
+            unsafe { nix::libc::close(fd) };
+            return;
         }
     }
     // SAFETY: libinput transfers ownership of this fd back for closing.
     unsafe { nix::libc::close(fd) };
+}
+
+fn begin_libinput_epoch(user_data: *mut InputUserData) {
+    if user_data.is_null() {
+        return;
+    }
+    // SAFETY: the adapter owns user_data for the lifetime of the context and
+    // updates the epoch while libinput callbacks may read it.
+    let data = unsafe { &*user_data };
+    if let Ok(mut state) = data.state.lock() {
+        state.dispatch_epoch = state.dispatch_epoch.wrapping_add(1);
+    }
 }
 
 type FnUdevNew = unsafe extern "C" fn() -> *mut c_void;
@@ -200,6 +321,7 @@ type FnGetKey = unsafe extern "C" fn(*mut c_void) -> u32;
 type FnGetState = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnGetCoord = unsafe extern "C" fn(*mut c_void) -> f64;
 type FnGetSlot = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnSuspend = unsafe extern "C" fn(*mut c_void);
 
 struct LibInputApi {
     _libinput: DynLib,
@@ -227,6 +349,8 @@ struct LibInputApi {
     touch_get_x: FnGetCoord,
     touch_get_y: FnGetCoord,
     touch_get_slot: FnGetSlot,
+    suspend: FnSuspend,
+    resume: FnSuspend,
 }
 
 impl LibInputApi {
@@ -264,6 +388,8 @@ impl LibInputApi {
                 touch_get_x: libinput.sym("libinput_event_touch_get_x")?,
                 touch_get_y: libinput.sym("libinput_event_touch_get_y")?,
                 touch_get_slot: libinput.sym("libinput_event_touch_get_slot")?,
+                suspend: libinput.sym("libinput_suspend")?,
+                resume: libinput.sym("libinput_resume")?,
                 _libinput: libinput,
                 _libudev: libudev,
             })
@@ -314,12 +440,19 @@ impl LibInputSource {
         }
         let user_data = Box::into_raw(Box::new(InputUserData {
             opener,
-            device_ids: Mutex::new(HashMap::new()),
+            state: Mutex::new(InputState {
+                next_token: 1,
+                dispatch_epoch: 0,
+                open_instances: HashMap::new(),
+                pending_opens: HashMap::new(),
+                device_bindings: HashMap::new(),
+            }),
         }));
         let interface = Box::into_raw(Box::new(LibInputInterface {
             open_restricted,
             close_restricted,
         }));
+        begin_libinput_epoch(user_data);
         let libinput =
             unsafe { (api.udev_create_context)(interface, user_data as *mut c_void, udev) };
         if libinput.is_null() {
@@ -334,6 +467,7 @@ impl LibInputSource {
         }
         let seat = CString::new(seat_name)
             .map_err(|_| BackendError::Unavailable("invalid seat name".to_string()))?;
+        begin_libinput_epoch(user_data);
         let rc = unsafe { (api.assign_seat)(libinput, seat.as_ptr()) };
         if rc != 0 {
             unsafe {
@@ -378,7 +512,7 @@ impl LibInputSource {
         Ok(source)
     }
 
-    fn device_id(&mut self, device: *mut c_void) -> u64 {
+    fn device_id(&mut self, device: *mut c_void, event_type: c_int) -> Option<u64> {
         let name = if device.is_null() {
             String::new()
         } else {
@@ -391,13 +525,64 @@ impl LibInputSource {
                     .into_owned()
             }
         };
+        if unsafe { &*self.user_data }.opener.is_some() {
+            let data = unsafe { &*self.user_data };
+            let key = device as usize;
+            let Ok(mut state) = data.state.lock() else {
+                return None;
+            };
+            return match event_type {
+                LIBINPUT_EVENT_DEVICE_ADDED => {
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let pending = match state.pending_opens.get_mut(&name) {
+                        Some(queue) => queue.pop_front(),
+                        None => None,
+                    }?;
+                    if state
+                        .pending_opens
+                        .get(&name)
+                        .is_some_and(VecDeque::is_empty)
+                    {
+                        state.pending_opens.remove(&name);
+                    }
+                    if pending.closed {
+                        // This device object belonged to an already-closed open.
+                        // Drop its announcement and any later events instead
+                        // of re-signing them under the newer same-name open.
+                        state.device_bindings.remove(&key);
+                        return None;
+                    }
+                    state.device_bindings.insert(
+                        key,
+                        DeviceBinding {
+                            token: pending.token,
+                            device_id: pending.device_id,
+                            closed: false,
+                        },
+                    );
+                    Some(pending.device_id as u64)
+                }
+                LIBINPUT_EVENT_DEVICE_REMOVED => {
+                    let binding = state.device_bindings.remove(&key)?;
+                    Some(binding.device_id as u64)
+                }
+                _ => {
+                    let binding = state.device_bindings.get(&key)?;
+                    (!binding.closed).then_some(binding.device_id as u64)
+                }
+            };
+        }
+        // Without a managed opener there is no open-instance fd to bind to;
+        // keep the stable per-sysname identity.
         if let Some(id) = self.devices.get(&name) {
-            return *id;
+            return Some(*id);
         }
         let id = self.next_device_id;
         self.next_device_id += 1;
         self.devices.insert(name, id);
-        id
+        Some(id)
     }
 
     /// Number of devices libinput currently holds open for this seat.
@@ -412,6 +597,7 @@ impl LibInputSource {
     pub fn probe_devices(&mut self, timeout: Duration) -> Result<usize, BackendError> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            begin_libinput_epoch(self.user_data);
             let rc = unsafe { (self.api.dispatch)(self.libinput) };
             if rc < 0 {
                 return Err(BackendError::Io("libinput_dispatch failed".to_string()));
@@ -452,7 +638,10 @@ impl LibInputSource {
             }
             let event_type = unsafe { (self.api.event_get_type)(event) };
             let device = unsafe { (self.api.event_get_device)(event) };
-            let device_id = self.device_id(device);
+            let Some(device_id) = self.device_id(device, event_type) else {
+                unsafe { (self.api.event_destroy)(event) };
+                continue;
+            };
             match event_type {
                 LIBINPUT_EVENT_DEVICE_ADDED => {
                     self.devices_open += 1;
@@ -547,6 +736,7 @@ impl InputSource for LibInputSource {
         if ready == 0 {
             return Ok(Vec::new());
         }
+        begin_libinput_epoch(self.user_data);
         let rc = unsafe { (self.api.dispatch)(self.libinput) };
         if rc < 0 {
             // The context can no longer be driven. The cached device count is
@@ -565,10 +755,28 @@ impl InputSource for LibInputSource {
             self.devices_open
         }
     }
+
+    fn suspend(&mut self) {
+        begin_libinput_epoch(self.user_data);
+        unsafe { (self.api.suspend)(self.libinput) };
+        self.devices_open = 0;
+        self.faulted = false;
+    }
+
+    fn resume(&mut self) {
+        begin_libinput_epoch(self.user_data);
+        unsafe { (self.api.resume)(self.libinput) };
+        self.devices_open = 0;
+        if self.probe_devices(Duration::from_millis(100)).is_err() {
+            self.faulted = true;
+            self.devices_open = 0;
+        }
+    }
 }
 
 impl Drop for LibInputSource {
     fn drop(&mut self) {
+        begin_libinput_epoch(self.user_data);
         unsafe {
             (self.api.unref)(self.libinput);
             (self.api.udev_unref)(self.udev);
@@ -581,6 +789,7 @@ impl Drop for LibInputSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[repr(C)]
@@ -637,7 +846,31 @@ mod tests {
         ty: LIBINPUT_EVENT_DEVICE_ADDED,
         slot: 0,
     }];
+    static SAME_SYSNAME_EVENTS: [FakeEvent; 5] = [
+        FakeEvent {
+            ty: LIBINPUT_EVENT_DEVICE_ADDED,
+            slot: 0,
+        },
+        FakeEvent {
+            ty: LIBINPUT_EVENT_KEYBOARD_KEY,
+            slot: 0,
+        },
+        FakeEvent {
+            ty: LIBINPUT_EVENT_DEVICE_REMOVED,
+            slot: 0,
+        },
+        FakeEvent {
+            ty: LIBINPUT_EVENT_DEVICE_ADDED,
+            slot: 1,
+        },
+        FakeEvent {
+            ty: LIBINPUT_EVENT_KEYBOARD_KEY,
+            slot: 1,
+        },
+    ];
     static ADDED_INDEX: AtomicUsize = AtomicUsize::new(0);
+    static SAME_SYSNAME_INDEX: AtomicUsize = AtomicUsize::new(0);
+    static SAME_SYSNAME_STOP: AtomicUsize = AtomicUsize::new(0);
     static DISPATCH_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn added_only_get_event(_li: *mut c_void) -> *mut c_void {
@@ -665,6 +898,21 @@ mod tests {
     }
     unsafe extern "C" fn fake_event_device(_event: *mut c_void) -> *mut c_void {
         std::ptr::dangling_mut::<c_void>()
+    }
+    unsafe extern "C" fn same_sysname_get_event(_li: *mut c_void) -> *mut c_void {
+        let index = SAME_SYSNAME_INDEX.fetch_add(1, Ordering::SeqCst);
+        if index >= SAME_SYSNAME_STOP.load(Ordering::SeqCst) {
+            std::ptr::null_mut()
+        } else {
+            &SAME_SYSNAME_EVENTS[index] as *const FakeEvent as *mut c_void
+        }
+    }
+    unsafe extern "C" fn same_sysname_event_device(event: *mut c_void) -> *mut c_void {
+        let slot = unsafe { (*(event as *const FakeEvent)).slot };
+        (if slot == 0 { 0x1000usize } else { 0x2000usize }) as *mut c_void
+    }
+    unsafe extern "C" fn same_sysname_device_sysname(_device: *mut c_void) -> *const c_char {
+        c"event3".as_ptr()
     }
     unsafe extern "C" fn fake_device_sysname(_device: *mut c_void) -> *const c_char {
         c"event3".as_ptr()
@@ -721,6 +969,8 @@ mod tests {
     unsafe extern "C" fn fake_touch_y(_event: *mut c_void) -> f64 {
         120.5
     }
+    unsafe extern "C" fn fake_suspend(_context: *mut c_void) {}
+    unsafe extern "C" fn fake_resume(_context: *mut c_void) {}
 
     fn fake_api() -> LibInputApi {
         LibInputApi {
@@ -743,6 +993,8 @@ mod tests {
             touch_get_x: fake_touch_x,
             touch_get_y: fake_touch_y,
             touch_get_slot: fake_event_slot,
+            suspend: fake_suspend,
+            resume: fake_resume,
             get_event: fake_get_event,
             event_get_type: fake_event_type,
             event_get_device: fake_event_device,
@@ -753,9 +1005,23 @@ mod tests {
     }
 
     fn test_source(api: LibInputApi, fd: c_int) -> LibInputSource {
+        test_source_with_opener(api, None, fd)
+    }
+
+    fn test_source_with_opener(
+        api: LibInputApi,
+        opener: Option<Arc<dyn DeviceOpener>>,
+        fd: c_int,
+    ) -> LibInputSource {
         let user_data = Box::into_raw(Box::new(InputUserData {
-            opener: None,
-            device_ids: Mutex::new(HashMap::new()),
+            opener,
+            state: Mutex::new(InputState {
+                next_token: 1,
+                dispatch_epoch: 0,
+                open_instances: HashMap::new(),
+                pending_opens: HashMap::new(),
+                device_bindings: HashMap::new(),
+            }),
         }));
         let interface = Box::into_raw(Box::new(LibInputInterface {
             open_restricted,
@@ -776,9 +1042,224 @@ mod tests {
         }
     }
 
-    /// A faulted libinput context cannot prove that any device still routes
-    /// input. The cached open-device count must be withdrawn while it is
-    /// faulted and restored on the next successful dispatch.
+    struct TestOpener {
+        next: Mutex<std::collections::VecDeque<(OwnedFd, c_int)>>,
+        closed: Mutex<Vec<c_int>>,
+    }
+
+    impl TestOpener {
+        fn new(fds: Vec<(OwnedFd, c_int)>) -> Self {
+            Self {
+                next: Mutex::new(fds.into()),
+                closed: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl DeviceOpener for TestOpener {
+        fn open_device_with_id(&self, _path: &Path) -> Result<(OwnedFd, c_int), BackendError> {
+            self.next
+                .lock()
+                .expect("test opener")
+                .pop_front()
+                .ok_or_else(|| BackendError::Unavailable("no test fd".to_string()))
+        }
+
+        fn close_device(&self, device_id: c_int) -> Result<(), BackendError> {
+            self.closed.lock().expect("test opener").push(device_id);
+            Ok(())
+        }
+    }
+
+    fn null_fd() -> OwnedFd {
+        let file = std::fs::File::open("/dev/null").expect("dev null");
+        // Parallel tests share the process descriptor table and reuse the
+        // lowest free descriptors, so keep this one far above their churn to
+        // make the EBADF closure check unambiguous.
+        let fd = unsafe { nix::libc::fcntl(file.as_raw_fd(), nix::libc::F_DUPFD_CLOEXEC, 512) };
+        assert!(fd >= 0, "reserve isolated test descriptor");
+        // SAFETY: F_DUPFD_CLOEXEC returned a fresh descriptor owned here.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    #[test]
+    fn reopened_same_sysname_device_drops_old_events_and_keeps_new_events() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        SAME_SYSNAME_INDEX.store(0, Ordering::SeqCst);
+        SAME_SYSNAME_STOP.store(1, Ordering::SeqCst);
+        let opener = Arc::new(TestOpener::new(vec![(null_fd(), 1), (null_fd(), 2)]));
+        let mut api = fake_api();
+        api.get_event = same_sysname_get_event;
+        api.event_get_device = same_sysname_event_device;
+        api.device_get_sysname = same_sysname_device_sysname;
+        let mut source =
+            test_source_with_opener(api, Some(opener.clone() as Arc<dyn DeviceOpener>), 0);
+        let path = c"/dev/input/event3";
+
+        // Open the old instance and announce its libinput device object.
+        let old_fd = unsafe { open_restricted(path.as_ptr(), 0, source.user_data as *mut c_void) };
+        assert!(old_fd >= 0);
+        assert!(matches!(
+            source.drain_events().as_slice(),
+            [DeviceEvent::Added { device_id: 1 }]
+        ));
+
+        // Suspend closes the old instance through libinput's callback. The
+        // physical descriptor must be closed, not only the binding revoked.
+        unsafe { close_restricted(old_fd, source.user_data as *mut c_void) };
+        assert_eq!(opener.closed.lock().expect("test opener").as_slice(), &[1]);
+        assert!(matches!(
+            nix::fcntl::fcntl(old_fd, nix::fcntl::F_GETFD),
+            Err(nix::errno::Errno::EBADF)
+        ));
+
+        // Reopen the same sysname. The old instance's queued key event and
+        // removal are decoded after the new open overwrote the sysname map.
+        let new_fd = unsafe { open_restricted(path.as_ptr(), 0, source.user_data as *mut c_void) };
+        assert!(new_fd >= 0);
+        SAME_SYSNAME_INDEX.store(1, Ordering::SeqCst);
+        SAME_SYSNAME_STOP.store(SAME_SYSNAME_EVENTS.len(), Ordering::SeqCst);
+        let events = source.drain_events();
+        assert_eq!(
+            events.len(),
+            3,
+            "old queued input must be dropped: {events:?}"
+        );
+        assert!(matches!(events[0], DeviceEvent::Removed { device_id: 1 }));
+        assert!(matches!(events[1], DeviceEvent::Added { device_id: 2 }));
+        assert!(matches!(
+            events[2],
+            DeviceEvent::Input {
+                device_id: 2,
+                kind: InputKind::Keyboard,
+                payload: Some(InputPayload::Key {
+                    code: 77,
+                    pressed: true
+                }),
+            }
+        ));
+        assert_eq!(source.device_count(), 1);
+        unsafe { nix::libc::close(new_fd) };
+    }
+
+    #[test]
+    fn undrained_old_device_added_does_not_bind_the_new_open_instance() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        SAME_SYSNAME_INDEX.store(0, Ordering::SeqCst);
+        SAME_SYSNAME_STOP.store(0, Ordering::SeqCst);
+        let opener = Arc::new(TestOpener::new(vec![(null_fd(), 1), (null_fd(), 2)]));
+        let mut api = fake_api();
+        api.get_event = same_sysname_get_event;
+        api.event_get_device = same_sysname_event_device;
+        api.device_get_sysname = same_sysname_device_sysname;
+        let mut source =
+            test_source_with_opener(api, Some(opener.clone() as Arc<dyn DeviceOpener>), 0);
+        let path = c"/dev/input/event3";
+
+        // The old open is closed before its Added event is drained, so its
+        // open token is already closed when the stale event is decoded after
+        // the same-sysname device has been reopened.
+        begin_libinput_epoch(source.user_data);
+        let old_fd = unsafe { open_restricted(path.as_ptr(), 0, source.user_data as *mut c_void) };
+        assert!(old_fd >= 0);
+        // A later libinput entry point (suspend or udev remove) closes the
+        // successfully created device after its Added event was posted.
+        begin_libinput_epoch(source.user_data);
+        unsafe { close_restricted(old_fd, source.user_data as *mut c_void) };
+        assert_eq!(opener.closed.lock().expect("test opener").as_slice(), &[1]);
+        assert!(matches!(
+            nix::fcntl::fcntl(old_fd, nix::fcntl::F_GETFD),
+            Err(nix::errno::Errno::EBADF)
+        ));
+        begin_libinput_epoch(source.user_data);
+        let new_fd = unsafe { open_restricted(path.as_ptr(), 0, source.user_data as *mut c_void) };
+        assert!(new_fd >= 0);
+
+        SAME_SYSNAME_STOP.store(SAME_SYSNAME_EVENTS.len(), Ordering::SeqCst);
+        let events = source.drain_events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the undrained old Added and its events must be dropped: {events:?}"
+        );
+        assert!(matches!(events[0], DeviceEvent::Added { device_id: 2 }));
+        assert!(matches!(
+            events[1],
+            DeviceEvent::Input {
+                device_id: 2,
+                kind: InputKind::Keyboard,
+                payload: Some(InputPayload::Key {
+                    code: 77,
+                    pressed: true
+                }),
+            }
+        ));
+        assert_eq!(source.device_count(), 1);
+        unsafe { nix::libc::close(new_fd) };
+    }
+
+    #[test]
+    fn failed_open_without_added_does_not_shadow_the_next_same_sysname_device() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        SAME_SYSNAME_INDEX.store(3, Ordering::SeqCst);
+        SAME_SYSNAME_STOP.store(SAME_SYSNAME_EVENTS.len(), Ordering::SeqCst);
+        let opener = Arc::new(TestOpener::new(vec![(null_fd(), 1), (null_fd(), 2)]));
+        let mut api = fake_api();
+        api.get_event = same_sysname_get_event;
+        api.event_get_device = same_sysname_event_device;
+        api.device_get_sysname = same_sysname_device_sysname;
+        let mut source =
+            test_source_with_opener(api, Some(opener.clone() as Arc<dyn DeviceOpener>), 0);
+        let path = c"/dev/input/event3";
+
+        // libinput opens the device and then closes it inside the same entry
+        // point when initialization fails; it never posts DEVICE_ADDED for
+        // that object.
+        begin_libinput_epoch(source.user_data);
+        let failed_fd =
+            unsafe { open_restricted(path.as_ptr(), 0, source.user_data as *mut c_void) };
+        assert!(failed_fd >= 0);
+        unsafe { close_restricted(failed_fd, source.user_data as *mut c_void) };
+        assert_eq!(opener.closed.lock().expect("test opener").as_slice(), &[1]);
+        assert!(matches!(
+            nix::fcntl::fcntl(failed_fd, nix::fcntl::F_GETFD),
+            Err(nix::errno::Errno::EBADF)
+        ));
+
+        // The next same-sysname open succeeds in a later dispatch. The failed
+        // token must not consume its Added event and leave its token queued.
+        begin_libinput_epoch(source.user_data);
+        let new_fd = unsafe { open_restricted(path.as_ptr(), 0, source.user_data as *mut c_void) };
+        assert!(new_fd >= 0);
+        let events = source.drain_events();
+        assert_eq!(
+            events.len(),
+            2,
+            "only the new device must be delivered: {events:?}"
+        );
+        assert!(matches!(events[0], DeviceEvent::Added { device_id: 2 }));
+        assert!(matches!(
+            events[1],
+            DeviceEvent::Input {
+                device_id: 2,
+                kind: InputKind::Keyboard,
+                payload: Some(InputPayload::Key {
+                    code: 77,
+                    pressed: true
+                }),
+            }
+        ));
+        assert_eq!(source.device_count(), 1);
+        let state = unsafe { &*source.user_data }
+            .state
+            .lock()
+            .expect("input state");
+        assert!(state.pending_opens.is_empty());
+        assert_eq!(state.device_bindings.len(), 1);
+        drop(state);
+        unsafe { nix::libc::close(new_fd) };
+    }
+
     #[test]
     fn dispatch_failure_withdraws_the_cached_device_count_and_recovers() {
         let _guard = TEST_LOCK.lock().expect("test lock");

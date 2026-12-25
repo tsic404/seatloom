@@ -150,8 +150,8 @@ cannot substitute another file. Required keys:
 | `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card` |
 | `release_tier`, `avatar_authority`, `avatar_formats`, `avatar_max_bytes`, `avatar_max_pixels` | release tier and avatar profile bounds |
 
-This narrowed entry does not enable VT allocation, per-Seat trusted input
-shares or retirement isolation. A deployment config that still carries `vt_allocation`,
+This narrowed entry does not enable VT allocation or retirement isolation. A
+deployment config that still carries `vt_allocation`,
 `vt_timeout_ms`, `pause_timeout_ms` or a per-seat `vt` is rejected as
 `unconfigured` instead of silently ignoring the request.
 
@@ -172,6 +172,16 @@ answers `PauseDeviceComplete` once within the signal's single deadline; a
 `force`, `gone`, owner change or stream loss isolates the Seat instead. A
 `ResumeDevice` installs only a newly proven device fd, and a failed or
 unproven pause leaves the Seat isolated.
+
+Each proven Seat also opens trusted input devices through its controlled
+logind Session (`TakeDevice`) and a managed libinput opener. A cooperative
+input `PauseDevice` suspends the old open instance and answers
+`PauseDeviceComplete` once within the signal deadline; `force` or `gone`
+withdraws readiness and gets no cooperative answer. `ResumeDevice` only
+queues the replacement fd, and the opener activates it only after re-proving
+authority and the returned device identity. Events captured from an older
+open instance are rejected per `device_id`, so stale input can neither be
+delivered nor restore readiness.
 
 #### Per-seat supervision unit
 
@@ -554,9 +564,10 @@ The unit tests in this repository cover this narrowed entry (effective-unit
 binding, trusted-record reconciliation and PAM acceptance) on an isolated
 D-Bus test bus with a controlled logind authority (T evidence). They do not
 prove real PAM/logind, two physical device chains and screens, a declared VT
-or an independent rescue path. Per-Seat input shares, retirement
-isolation and VT handoff are not enabled in this entry and belong to separate
-work. The listed D/U fixtures remain release
+or an independent rescue path. Per-Seat trusted input shares are
+enabled through the managed opener; retirement isolation and VT handoff are
+not enabled in this entry and belong to separate work. The listed D/U
+fixtures remain release
 prerequisites: without them the managed tier is not reported ready and
 acceptance is not claimed.
 
@@ -779,6 +790,6 @@ not claimed:
   entry);
 - a release-designated independent rescue entry that does not depend on
   Seatloom or the old desktop processes;
-- the per-Seat trusted-input production path, which this narrowed entry does
-  not enable; there is no managed input worker in this build, so the Greeter
-  surface is not reported ready.
+- real physical input devices and a real logind `PauseDevice`/`ResumeDevice`
+  authority for the managed input worker; the T evidence uses a controlled bus
+  and scripted source, so end-to-end trusted input is not reported ready yet.
