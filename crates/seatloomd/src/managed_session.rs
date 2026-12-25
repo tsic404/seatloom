@@ -8,11 +8,11 @@
 //! ResumeDevice, activity change or owner change is bound to that same
 //! connection and device generation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::anchor::AcceptedAnchor;
 use crate::logind::{
     ActiveSession, LogindClient, LogindError, LogindEvent, LogindSession, PauseKind, TakeDevice,
 };
+use crate::server::InputAdmission;
 
 pub type ControlBarrier<'a> = &'a mut dyn FnMut(&str, Option<&str>) -> Result<(), String>;
 
@@ -357,6 +358,24 @@ pub enum ManagedEvent {
         minor: u32,
         generation: u64,
     },
+    InputCooperativePause {
+        major: u32,
+        minor: u32,
+        generation: u64,
+        timeout_ms: u64,
+        received_at: Instant,
+    },
+    InputRevoked {
+        major: u32,
+        minor: u32,
+        generation: u64,
+        kind: PauseKind,
+    },
+    InputResumed {
+        major: u32,
+        minor: u32,
+        generation: u64,
+    },
 }
 
 struct PendingPause {
@@ -365,6 +384,217 @@ struct PendingPause {
     generation: u64,
     deadline: Instant,
     completed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputShare {
+    device_generation: u64,
+    /// Unique open-instance token for this share. Zero while no instance may
+    /// deliver input (paused, detached for a managed suspend or revoked).
+    source_share: u64,
+    paused: bool,
+    detached: bool,
+}
+
+/// Lock-free input admission shared by a managed Session and its input worker.
+/// `bindings` ties each libinput `device_id` to the open share that produced
+/// it; `live_sources` is the set of currently eligible open instances. Both are
+/// updated under the Session mutex, while the admission checks read them under
+/// the Engine lock without taking the Session mutex.
+#[derive(Default)]
+pub struct ManagedInputState {
+    bindings: Mutex<BTreeMap<u64, (u32, u32, u64)>>,
+    live_sources: Mutex<BTreeMap<(u32, u32), u64>>,
+    ready: Arc<AtomicBool>,
+    suspend_requested: AtomicBool,
+    resume_requested: AtomicBool,
+    suspended: AtomicBool,
+    force_lost: AtomicBool,
+}
+
+impl ManagedInputState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind_device(&self, device_id: u64, major: u32, minor: u32, source: u64) {
+        self.bindings
+            .lock()
+            .expect("input bindings")
+            .insert(device_id, (major, minor, source));
+    }
+
+    pub fn unbind_device(&self, device_id: u64) {
+        self.bindings
+            .lock()
+            .expect("input bindings")
+            .remove(&device_id);
+    }
+
+    pub fn device_binding(&self, device_id: u64) -> Option<(u32, u32, u64)> {
+        self.bindings
+            .lock()
+            .expect("input bindings")
+            .get(&device_id)
+            .copied()
+    }
+
+    pub fn ready_flag(&self) -> Arc<AtomicBool> {
+        self.ready.clone()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    pub fn request_suspend(&self) {
+        self.suspend_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_suspend_request(&self) -> bool {
+        self.suspend_requested.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn request_resume(&self) {
+        self.resume_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_resume_request(&self) -> bool {
+        self.resume_requested.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn mark_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::SeqCst);
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::SeqCst)
+    }
+
+    pub fn note_force_lost(&self) {
+        self.force_lost.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_force_lost(&self) {
+        self.force_lost.store(false, Ordering::SeqCst);
+    }
+
+    fn is_force_lost(&self) -> bool {
+        self.force_lost.load(Ordering::SeqCst)
+    }
+
+    fn set_live_sources(&self, live: BTreeMap<(u32, u32), u64>, ready: bool) {
+        *self.live_sources.lock().expect("input live sources") = live;
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    fn source_for_device(&self, device_id: u64) -> Option<u64> {
+        let (major, minor, source) = *self.bindings.lock().ok()?.get(&device_id)?;
+        if source == 0 {
+            return None;
+        }
+        let live = self.live_sources.lock().ok()?.get(&(major, minor)).copied();
+        (live == Some(source)).then_some(source)
+    }
+
+    fn source_snapshot(&self) -> BTreeMap<u64, u64> {
+        let bindings = self.bindings.lock().expect("input bindings");
+        let live = self.live_sources.lock().expect("input live sources");
+        bindings
+            .iter()
+            .filter_map(|(device_id, (major, minor, source))| {
+                (*source != 0 && live.get(&(*major, *minor)) == Some(source))
+                    .then_some((*device_id, *source))
+            })
+            .collect()
+    }
+
+    fn delivery_allowed(&self, device_id: u64, source: u64) -> bool {
+        self.source_for_device(device_id) == Some(source)
+    }
+
+    fn readiness_allowed(&self, devices: usize, sources: &BTreeMap<u64, u64>) -> bool {
+        if devices == 0 || sources.is_empty() || !self.is_ready() {
+            return false;
+        }
+        let bindings = self.bindings.lock().expect("input bindings");
+        let live = self.live_sources.lock().expect("input live sources");
+        sources.iter().all(|(device_id, source)| {
+            let Some((major, minor, current)) = bindings.get(device_id) else {
+                return false;
+            };
+            current == source && live.get(&(*major, *minor)) == Some(source)
+        })
+    }
+}
+
+struct ManagedInputAdmission {
+    state: Arc<ManagedInputState>,
+}
+
+impl InputAdmission for ManagedInputAdmission {
+    fn source_for_device(&self, device_id: u64) -> Option<u64> {
+        self.state.source_for_device(device_id)
+    }
+
+    fn source_snapshot(&self) -> BTreeMap<u64, u64> {
+        self.state.source_snapshot()
+    }
+
+    fn delivery_allowed(&self, device_id: u64, source: u64) -> bool {
+        self.state.delivery_allowed(device_id, source)
+    }
+
+    fn readiness_allowed(&self, devices: usize, sources: &BTreeMap<u64, u64>) -> bool {
+        self.state.readiness_allowed(devices, sources)
+    }
+}
+
+/// Lock-free observer for the cooperative input-pause proof so a waiting
+/// authority handler never contends on the Session mutex the input worker
+/// needs in order to suspend the old open instance.
+#[derive(Clone)]
+pub struct InputWaitHandle {
+    state: Arc<ManagedInputState>,
+}
+
+impl InputWaitHandle {
+    pub fn is_suspended(&self) -> bool {
+        self.state.is_suspended()
+    }
+}
+
+#[derive(Clone)]
+pub struct InputPauseAnswerHandle {
+    authority: Arc<dyn LogindAuthority>,
+    owner: String,
+    session_path: String,
+    answered: Arc<Mutex<BTreeSet<(u64, u32, u32)>>>,
+}
+
+impl InputPauseAnswerHandle {
+    pub fn answer_once(
+        &self,
+        generation: u64,
+        major: u32,
+        minor: u32,
+        deadline: Instant,
+    ) -> PauseCompletion {
+        let key = (generation, major, minor);
+        if !self.answered.lock().expect("answered pauses").insert(key) {
+            return PauseCompletion::AlreadyAnswered;
+        }
+        match self.authority.pause_device_complete(
+            &self.owner,
+            &self.session_path,
+            major,
+            minor,
+            deadline,
+        ) {
+            Ok(()) => PauseCompletion::Completed,
+            Err(_) => PauseCompletion::Isolated,
+        }
+    }
 }
 
 /// Escape hatch for the bounded platform-answer path when the session mutex
@@ -570,6 +800,12 @@ pub struct ManagedSeatSession {
     device_state: Option<ActiveDevice>,
     pending_pause: Option<PendingPause>,
     answered_pauses: Arc<Mutex<BTreeSet<(u64, u32, u32)>>>,
+    input_shares: BTreeMap<(u32, u32), InputShare>,
+    pending_input_pauses: BTreeMap<(u32, u32), Instant>,
+    answered_input_pauses: Arc<Mutex<BTreeSet<(u64, u32, u32)>>>,
+    resumed_input_fds: BTreeMap<(u32, u32), VecDeque<OwnedFd>>,
+    input_state: Arc<ManagedInputState>,
+    next_source_share: u64,
     device_generation: u64,
     shared_generation: Arc<AtomicU64>,
     isolated: bool,
@@ -749,6 +985,12 @@ impl ManagedSeatSession {
             }),
             pending_pause: None,
             answered_pauses: Arc::new(Mutex::new(BTreeSet::new())),
+            input_shares: BTreeMap::new(),
+            pending_input_pauses: BTreeMap::new(),
+            answered_input_pauses: Arc::new(Mutex::new(BTreeSet::new())),
+            resumed_input_fds: BTreeMap::new(),
+            input_state: Arc::new(ManagedInputState::new()),
+            next_source_share: 1,
             device_generation: 1,
             shared_generation: Arc::new(AtomicU64::new(1)),
             isolated: false,
@@ -867,6 +1109,349 @@ impl ManagedSeatSession {
         self.pause_timeout_ms
     }
 
+    /// Shared lock-free readiness flag read by the display manager's input
+    /// probe and by the input worker's admission checks.
+    pub fn input_ready_flag(&self) -> Arc<AtomicBool> {
+        self.input_state.ready_flag()
+    }
+
+    pub fn input_admission(&self) -> Arc<dyn InputAdmission> {
+        Arc::new(ManagedInputAdmission {
+            state: self.input_state.clone(),
+        })
+    }
+
+    pub fn input_state(&self) -> Arc<ManagedInputState> {
+        self.input_state.clone()
+    }
+
+    pub fn take_input_suspend_request(&self) -> bool {
+        self.input_state.take_suspend_request()
+    }
+
+    pub fn take_input_resume_request(&self) -> bool {
+        self.input_state.take_resume_request()
+    }
+
+    pub fn pending_input_pause_deadline(&self, major: u32, minor: u32) -> Option<Instant> {
+        self.pending_input_pauses.get(&(major, minor)).copied()
+    }
+
+    pub fn input_pause_answer_handle(&self) -> InputPauseAnswerHandle {
+        InputPauseAnswerHandle {
+            authority: self.authority.clone(),
+            owner: self.owner.clone(),
+            session_path: self.session_path.clone(),
+            answered: self.answered_input_pauses.clone(),
+        }
+    }
+
+    /// True only while every taken input share is active for the current
+    /// device generation and no share is paused, detached or revoked.
+    pub fn input_shares_live(&self) -> bool {
+        self.input_state.is_ready()
+    }
+
+    pub fn input_suspended(&self) -> bool {
+        self.input_state.is_suspended()
+    }
+
+    pub fn input_wait_handle(&self) -> InputWaitHandle {
+        InputWaitHandle {
+            state: self.input_state.clone(),
+        }
+    }
+
+    pub fn mark_input_suspended(&self, suspended: bool) {
+        self.input_state.mark_suspended(suspended);
+    }
+
+    pub fn input_share_binding(&self, device_id: u64) -> Option<(u32, u32, u64)> {
+        self.input_state.device_binding(device_id)
+    }
+
+    /// Publish the currently eligible open instances and the seat-level
+    /// readiness derived from all shares. Called under the Session mutex, so
+    /// admission readers never need the Session lock.
+    fn publish_input_state(&mut self) {
+        let mut live = BTreeMap::new();
+        let mut all_live = !self.input_shares.is_empty();
+        for ((major, minor), share) in &self.input_shares {
+            let eligible = share.device_generation == self.device_generation
+                && !share.paused
+                && !share.detached
+                && share.source_share != 0;
+            if eligible {
+                live.insert((*major, *minor), share.source_share);
+            } else {
+                all_live = false;
+            }
+        }
+        let ready = all_live
+            && !self.closed
+            && !self.isolated
+            && !self.revoked
+            && !self.input_state.is_force_lost();
+        self.input_state.set_live_sources(live, ready);
+    }
+
+    /// Rotate every active share token when the Seat's device generation
+    /// advances so an event captured before the resume cannot be re-signed as
+    /// current. Paused shares stay paused awaiting their own ResumeDevice.
+    fn rebase_input_shares(&mut self) {
+        let generation = self.device_generation;
+        let mut next = self.next_source_share;
+        for share in self.input_shares.values_mut() {
+            share.device_generation = generation;
+            if !share.paused && !share.detached && share.source_share != 0 {
+                share.source_share = next;
+                next += 1;
+            }
+        }
+        self.next_source_share = next;
+        self.publish_input_state();
+    }
+
+    fn clear_input_shares(&mut self, release: bool) {
+        let shares: Vec<(u32, u32)> = self.input_shares.keys().copied().collect();
+        self.input_shares.clear();
+        self.pending_input_pauses.clear();
+        self.resumed_input_fds.clear();
+        for (major, minor) in &shares {
+            if release {
+                let _ =
+                    self.authority
+                        .release_device(&self.owner, &self.session_path, *major, *minor);
+            }
+        }
+        self.publish_input_state();
+        if !shares.is_empty() {
+            self.input_state.request_suspend();
+        }
+    }
+
+    /// Take one input device through this Seat's controlled logind Session.
+    /// A queued ResumeDevice fd is consumed only after its actual device
+    /// identity and the live authority are re-proved; a still-held share can
+    /// never be silently re-opened to bypass a pause.
+    pub fn take_input_device(
+        &mut self,
+        path: &Path,
+    ) -> Result<(OwnedFd, u32, u32, u64), ManagedError> {
+        if self.isolated || self.revoked || self.closed {
+            return Err(ManagedError::InactiveDevice);
+        }
+        self.revalidate()?;
+        let metadata = std::fs::metadata(path).map_err(|err| ManagedError::InvalidDevice {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.file_type().is_char_device() {
+            return Err(ManagedError::InvalidDevice {
+                path: path.to_path_buf(),
+                reason: "not a character device".to_string(),
+            });
+        }
+        let rdev = metadata.rdev();
+        let major = u32::try_from(nix::sys::stat::major(rdev)).map_err(|_| {
+            ManagedError::InvalidDevice {
+                path: path.to_path_buf(),
+                reason: "major out of range".to_string(),
+            }
+        })?;
+        let minor = u32::try_from(nix::sys::stat::minor(rdev)).map_err(|_| {
+            ManagedError::InvalidDevice {
+                path: path.to_path_buf(),
+                reason: "minor out of range".to_string(),
+            }
+        })?;
+        let key = (major, minor);
+
+        // 1. A pending ResumeDevice receipt supplies the replacement open
+        // instance; the share stays paused until this consumption proves it.
+        if let Some(raw) = self
+            .resumed_input_fds
+            .get(&key)
+            .and_then(|queue| queue.front())
+            .map(|fd| fd.as_raw_fd())
+        {
+            if !input_fd_matches(major, minor, raw) {
+                return Err(ManagedError::DeviceMismatch);
+            }
+            let Some(share) = self.input_shares.get(&key).copied() else {
+                return Err(ManagedError::InactiveDevice);
+            };
+            if share.device_generation != self.device_generation
+                || !share.paused
+                || self.pending_input_pauses.contains_key(&key)
+            {
+                return Err(ManagedError::InactiveDevice);
+            }
+            self.revalidate()?;
+            let fd = self
+                .resumed_input_fds
+                .get_mut(&key)
+                .and_then(|queue| queue.pop_front())
+                .expect("queued resume fd");
+            let source = self.next_source_share;
+            self.next_source_share += 1;
+            if let Some(entry) = self.input_shares.get_mut(&key) {
+                entry.paused = false;
+                entry.detached = false;
+                entry.source_share = source;
+            }
+            self.publish_input_state();
+            return Ok((fd, major, minor, source));
+        }
+
+        // 2. An existing share may only be re-opened when an internal managed
+        // suspend detached its fd; a paused share needs its ResumeDevice fd.
+        if let Some(share) = self.input_shares.get(&key).copied() {
+            if share.device_generation != self.device_generation || share.paused {
+                return Err(ManagedError::InactiveDevice);
+            }
+            if !share.detached {
+                return Err(ManagedError::InactiveDevice);
+            }
+            self.revalidate()?;
+            let taken = self
+                .authority
+                .take_device(&self.owner, &self.session_path, major, minor)
+                .map_err(authority_error)?;
+            if taken.paused || !input_fd_matches(major, minor, taken.fd.as_raw_fd()) {
+                let _ =
+                    self.authority
+                        .release_device(&self.owner, &self.session_path, major, minor);
+                return Err(ManagedError::InactiveDevice);
+            }
+            if let Err(err) = self.revalidate() {
+                let _ =
+                    self.authority
+                        .release_device(&self.owner, &self.session_path, major, minor);
+                return Err(err);
+            }
+            let source = self.next_source_share;
+            self.next_source_share += 1;
+            if let Some(entry) = self.input_shares.get_mut(&key) {
+                entry.detached = false;
+                entry.source_share = source;
+            }
+            self.publish_input_state();
+            return Ok((taken.fd, major, minor, source));
+        }
+
+        // 3. A fresh input device is taken only after authority proof and is
+        // accepted only when the returned fd is the requested device.
+        let taken = self
+            .authority
+            .take_device(&self.owner, &self.session_path, major, minor)
+            .map_err(authority_error)?;
+        if taken.paused {
+            let _ = self
+                .authority
+                .release_device(&self.owner, &self.session_path, major, minor);
+            return Err(ManagedError::InactiveDevice);
+        }
+        if !input_fd_matches(major, minor, taken.fd.as_raw_fd()) {
+            let _ = self
+                .authority
+                .release_device(&self.owner, &self.session_path, major, minor);
+            return Err(ManagedError::DeviceMismatch);
+        }
+        if let Err(err) = self.revalidate() {
+            let _ = self
+                .authority
+                .release_device(&self.owner, &self.session_path, major, minor);
+            return Err(err);
+        }
+        let source = self.next_source_share;
+        self.next_source_share += 1;
+        self.input_state.clear_force_lost();
+        self.input_shares.insert(
+            key,
+            InputShare {
+                device_generation: self.device_generation,
+                source_share: source,
+                paused: false,
+                detached: false,
+            },
+        );
+        self.publish_input_state();
+        Ok((taken.fd, major, minor, source))
+    }
+
+    /// Mark one share detached by an internal libinput suspend. The authority
+    /// share is retained so a later resume can install the new open instance.
+    pub fn detach_input_device(&mut self, major: u32, minor: u32) {
+        if let Some(share) = self.input_shares.get_mut(&(major, minor)) {
+            share.detached = true;
+            share.source_share = 0;
+            self.publish_input_state();
+        }
+    }
+
+    pub fn release_input_device(&mut self, major: u32, minor: u32) {
+        if self.closed {
+            return;
+        }
+        let existed = self.input_shares.remove(&(major, minor)).is_some();
+        self.pending_input_pauses.remove(&(major, minor));
+        self.resumed_input_fds.remove(&(major, minor));
+        self.publish_input_state();
+        if existed {
+            let _ = self
+                .authority
+                .release_device(&self.owner, &self.session_path, major, minor);
+        }
+    }
+
+    /// Answer one cooperative input pause at most once within its original
+    /// signal deadline. Callers pass `proved` only after the input worker has
+    /// suspended the old open instance; without that proof the Seat is
+    /// isolated first and the platform answer is still returned on time.
+    pub fn complete_input_pause(
+        &mut self,
+        major: u32,
+        minor: u32,
+        deadline: Instant,
+        proved: bool,
+    ) -> PauseCompletion {
+        let Some(_pending_deadline) = self.pending_input_pauses.remove(&(major, minor)) else {
+            return PauseCompletion::NotPending;
+        };
+        let generation = self.device_generation;
+        let proved = proved && Instant::now() < deadline;
+        if !proved {
+            self.isolate("input pause could not be proven in time");
+        }
+        let key = (generation, major, minor);
+        if !self
+            .answered_input_pauses
+            .lock()
+            .expect("answered input pauses")
+            .insert(key)
+        {
+            return PauseCompletion::AlreadyAnswered;
+        }
+        let result = self.authority.pause_device_complete(
+            &self.owner,
+            &self.session_path,
+            major,
+            minor,
+            deadline,
+        );
+        if result.is_err() {
+            self.isolate("input PauseDeviceComplete failed");
+            return PauseCompletion::Isolated;
+        }
+        if !proved {
+            return PauseCompletion::Isolated;
+        }
+        self.publish_input_state();
+        PauseCompletion::Completed
+    }
+
     pub fn has_drm_master(&self) -> bool {
         self.is_device_active()
             && self
@@ -921,7 +1506,7 @@ impl ManagedSeatSession {
                     return ManagedEvent::Ignored(StaleReason::ForeignSession);
                 }
                 if major != self.device.major || minor != self.device.minor {
-                    return ManagedEvent::Ignored(StaleReason::ForeignDevice);
+                    return self.ingest_input_pause(major, minor, kind, received_at);
                 }
                 if self.isolated || self.revoked {
                     return ManagedEvent::Ignored(StaleReason::Isolated);
@@ -981,7 +1566,7 @@ impl ManagedSeatSession {
                     return ManagedEvent::Ignored(StaleReason::ForeignSession);
                 }
                 if major != self.device.major || minor != self.device.minor {
-                    return ManagedEvent::Ignored(StaleReason::ForeignDevice);
+                    return self.ingest_input_resume(major, minor, fd);
                 }
                 if self.isolated || self.revoked {
                     return ManagedEvent::Ignored(StaleReason::Isolated);
@@ -1019,6 +1604,7 @@ impl ManagedSeatSession {
                 self.shared_generation
                     .store(self.device_generation, Ordering::SeqCst);
                 let generation = self.device_generation;
+                self.rebase_input_shares();
                 self.device_state = Some(ActiveDevice {
                     fd,
                     active: true,
@@ -1100,6 +1686,102 @@ impl ManagedSeatSession {
                 self.revoke("logind event stream ended");
                 ManagedEvent::SessionRevoked("stream_ended")
             }
+        }
+    }
+
+    fn ingest_input_pause(
+        &mut self,
+        major: u32,
+        minor: u32,
+        kind: PauseKind,
+        received_at: Instant,
+    ) -> ManagedEvent {
+        if self.isolated || self.revoked {
+            return ManagedEvent::Ignored(StaleReason::Isolated);
+        }
+        let Some(share) = self.input_shares.get(&(major, minor)).copied() else {
+            return ManagedEvent::Ignored(StaleReason::ForeignDevice);
+        };
+        if share.device_generation != self.device_generation {
+            return ManagedEvent::Ignored(StaleReason::Duplicate);
+        }
+        let generation = self.device_generation;
+        match kind {
+            PauseKind::Force | PauseKind::Gone => {
+                self.input_shares.remove(&(major, minor));
+                self.pending_input_pauses.remove(&(major, minor));
+                self.resumed_input_fds.remove(&(major, minor));
+                self.input_state.note_force_lost();
+                self.publish_input_state();
+                self.input_state.request_suspend();
+                ManagedEvent::InputRevoked {
+                    major,
+                    minor,
+                    generation,
+                    kind,
+                }
+            }
+            PauseKind::Pause => {
+                if share.paused || self.pending_input_pauses.contains_key(&(major, minor)) {
+                    return ManagedEvent::Ignored(StaleReason::Duplicate);
+                }
+                if let Some(entry) = self.input_shares.get_mut(&(major, minor)) {
+                    entry.paused = true;
+                    entry.source_share = 0;
+                }
+                self.pending_input_pauses.insert(
+                    (major, minor),
+                    received_at + Duration::from_millis(self.pause_timeout_ms),
+                );
+                self.publish_input_state();
+                self.input_state.request_suspend();
+                ManagedEvent::InputCooperativePause {
+                    major,
+                    minor,
+                    generation,
+                    timeout_ms: self.pause_timeout_ms,
+                    received_at,
+                }
+            }
+        }
+    }
+
+    fn ingest_input_resume(&mut self, major: u32, minor: u32, fd: Option<OwnedFd>) -> ManagedEvent {
+        if self.isolated || self.revoked {
+            return ManagedEvent::Ignored(StaleReason::Isolated);
+        }
+        let Some(share) = self.input_shares.get(&(major, minor)).copied() else {
+            return ManagedEvent::Ignored(StaleReason::ForeignDevice);
+        };
+        if share.device_generation != self.device_generation {
+            return ManagedEvent::Ignored(StaleReason::Duplicate);
+        }
+        // A cooperative pause must be answered before its replacement open
+        // instance may be queued; only the opener consuming that exact fd
+        // activates the share again.
+        if !share.paused || self.pending_input_pauses.contains_key(&(major, minor)) {
+            return ManagedEvent::Ignored(StaleReason::NotPending);
+        }
+        let Some(fd) = fd else {
+            return ManagedEvent::Ignored(StaleReason::ForeignDevice);
+        };
+        if !input_fd_matches(major, minor, fd.as_raw_fd()) {
+            return ManagedEvent::Ignored(StaleReason::ForeignDevice);
+        }
+        let generation = self.device_generation;
+        if let Some(entry) = self.input_shares.get_mut(&(major, minor)) {
+            entry.source_share = 0;
+        }
+        self.resumed_input_fds
+            .entry((major, minor))
+            .or_default()
+            .push_back(fd);
+        self.publish_input_state();
+        self.input_state.request_resume();
+        ManagedEvent::InputResumed {
+            major,
+            minor,
+            generation,
         }
     }
 
@@ -1265,8 +1947,10 @@ impl ManagedSeatSession {
         if self.closed {
             return;
         }
-        self.release_device_and_control();
         self.closed = true;
+        self.clear_input_shares(true);
+        self.release_device_and_control();
+        self.publish_input_state();
     }
 
     fn release_device_and_control(&mut self) {
@@ -1294,6 +1978,7 @@ impl ManagedSeatSession {
         self.revoked = true;
         self.current_owner_verified = false;
         self.pending_pause = None;
+        self.clear_input_shares(true);
         self.release_device_and_control();
     }
 
@@ -1305,9 +1990,21 @@ impl ManagedSeatSession {
         self.revoked = true;
         self.current_owner_verified = false;
         self.pending_pause = None;
+        self.clear_input_shares(true);
         self.release_device_and_control();
         self.device_state = None;
     }
+}
+
+fn input_fd_matches(device_major: u32, device_minor: u32, fd: RawFd) -> bool {
+    let Ok(stat) = fstat(fd) else {
+        return false;
+    };
+    if !SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFCHR) {
+        return false;
+    }
+    u32::try_from(nix::sys::stat::major(stat.st_rdev)).ok() == Some(device_major)
+        && u32::try_from(nix::sys::stat::minor(stat.st_rdev)).ok() == Some(device_minor)
 }
 
 /// Re-read the live logind view of one Session and its Seat. Before control is
@@ -1506,6 +2203,7 @@ pub(crate) mod tests {
         session_by_pid: Option<String>,
         pause_deadline: Option<Instant>,
         fail_owner_after_take_control: bool,
+        device_paths: HashMap<(u32, u32), PathBuf>,
     }
 
     #[derive(Clone)]
@@ -1537,6 +2235,14 @@ pub(crate) mod tests {
 
         pub(crate) fn calls(&self) -> Vec<String> {
             self.state.lock().unwrap().calls.clone()
+        }
+
+        pub(crate) fn set_device_path(&self, major: u32, minor: u32, path: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .device_paths
+                .insert((major, minor), PathBuf::from(path));
         }
     }
 
@@ -1673,10 +2379,14 @@ pub(crate) mod tests {
             let mut state = self.state.lock().unwrap();
             state.calls.push(format!("TakeDevice({major},{minor})"));
             let paused = state.paused_take_device;
+            let path = state.device_paths.get(&(major, minor)).cloned();
             let fd = if let Some(fd) = state.force_take_device.take() {
                 fd
             } else if state.wrong_device_fd {
                 let file = std::fs::File::open("/dev/zero").expect("open /dev/zero");
+                file.into()
+            } else if let Some(path) = path {
+                let file = std::fs::File::open(path).expect("open fake device");
                 file.into()
             } else {
                 device_fd()
@@ -2471,7 +3181,7 @@ pub(crate) mod tests {
             "seat0",
             "/org/freedesktop/login1/seat/seat0",
         );
-        let b = open_session(
+        let mut b = open_session(
             &authority_b,
             "c2",
             "seat1",
@@ -2479,6 +3189,16 @@ pub(crate) mod tests {
         );
         assert!(a.is_device_active());
         assert!(b.is_device_active());
+        authority_a.set_device_path(1, 5, "/dev/zero");
+        authority_b.set_device_path(1, 5, "/dev/zero");
+        let _ = a
+            .take_input_device(Path::new("/dev/zero"))
+            .expect("seat A input share");
+        let _ = b
+            .take_input_device(Path::new("/dev/zero"))
+            .expect("seat B input share");
+        assert!(a.input_shares_live());
+        assert!(b.input_shares_live());
         assert!(matches!(
             a.ingest(LogindEvent::PauseDevice {
                 sender: Some(":1.7".to_string()),
@@ -2492,11 +3212,20 @@ pub(crate) mod tests {
             ManagedEvent::ForcedPause { .. }
         ));
         assert!(a.is_isolated());
+        assert!(!a.input_shares_live());
+        assert!(
+            b.input_shares_live(),
+            "seat B input share must stay live when seat A is revoked"
+        );
         assert!(
             b.is_device_active(),
             "seat B must stay active when seat A is revoked"
         );
         assert!(!authority_b.calls().iter().any(|c| c == "ReleaseControl()"));
+        assert!(!authority_b
+            .calls()
+            .iter()
+            .any(|c| c == "ReleaseDevice(1,5)" || c == "PauseDeviceComplete(1,5)"));
     }
 
     #[test]
@@ -2832,5 +3561,254 @@ pub(crate) mod tests {
             authority.state.lock().unwrap().pause_deadline,
             Some(received_at + Duration::from_millis(plan().pause_timeout_ms))
         );
+    }
+
+    #[test]
+    fn input_share_requires_the_verified_open_and_cannot_bypass_a_pause() {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
+        let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
+        authority.set_device_path(1, 5, "/dev/zero");
+        let mut opened = open_session(
+            &authority,
+            "c1",
+            "seat0",
+            "/org/freedesktop/login1/seat/seat0",
+        );
+        let (_fd, major, minor, source) = opened
+            .take_input_device(Path::new("/dev/zero"))
+            .expect("take input through the controlled session");
+        assert_eq!((major, minor), (1, 5));
+        assert!(opened.input_shares_live());
+        opened.input_state().bind_device(42, major, minor, source);
+        let admission = opened.input_admission();
+        assert!(admission.delivery_allowed(42, source));
+        assert_eq!(admission.source_snapshot().get(&42), Some(&source));
+        // A still-held share cannot be re-opened to bypass its pause.
+        assert!(matches!(
+            opened.take_input_device(Path::new("/dev/zero")),
+            Err(ManagedError::InactiveDevice)
+        ));
+
+        let received_at = Instant::now();
+        assert!(matches!(
+            opened.ingest(LogindEvent::PauseDevice {
+                sender: Some(":1.7".to_string()),
+                session_id: "c1".to_string(),
+                session_path: "/org/freedesktop/login1/session/c1".to_string(),
+                major: 1,
+                minor: 5,
+                kind: PauseKind::Pause,
+                received_at,
+            }),
+            ManagedEvent::InputCooperativePause {
+                major: 1,
+                minor: 5,
+                ..
+            }
+        ));
+        assert!(!opened.input_shares_live());
+        assert!(admission.source_snapshot().is_empty());
+        assert!(!admission.delivery_allowed(42, source));
+        let deadline = opened
+            .pending_input_pause_deadline(1, 5)
+            .expect("input pause deadline");
+        assert_eq!(
+            opened.complete_input_pause(1, 5, deadline, true),
+            PauseCompletion::Completed
+        );
+        assert_eq!(
+            authority
+                .calls()
+                .iter()
+                .filter(|call| *call == "PauseDeviceComplete(1,5)")
+                .count(),
+            1
+        );
+
+        // A replacement fd for the wrong device is refused and not queued.
+        let wrong: OwnedFd = std::fs::File::open("/dev/null")
+            .expect("open /dev/null")
+            .into();
+        assert!(matches!(
+            opened.ingest(LogindEvent::ResumeDevice {
+                sender: Some(":1.7".to_string()),
+                session_id: "c1".to_string(),
+                session_path: "/org/freedesktop/login1/session/c1".to_string(),
+                major: 1,
+                minor: 5,
+                fd: Some(wrong),
+                paused: true,
+            }),
+            ManagedEvent::Ignored(StaleReason::ForeignDevice)
+        ));
+        assert!(!opened.input_shares_live());
+
+        let replacement = std::fs::File::open("/dev/zero").expect("open /dev/zero");
+        let replacement_raw = replacement.as_raw_fd();
+        assert!(matches!(
+            opened.ingest(LogindEvent::ResumeDevice {
+                sender: Some(":1.7".to_string()),
+                session_id: "c1".to_string(),
+                session_path: "/org/freedesktop/login1/session/c1".to_string(),
+                major: 1,
+                minor: 5,
+                fd: Some(replacement.into()),
+                paused: true,
+            }),
+            ManagedEvent::InputResumed {
+                major: 1,
+                minor: 5,
+                ..
+            }
+        ));
+        assert!(
+            !opened.input_shares_live(),
+            "a ResumeDevice receipt alone must not reopen the share"
+        );
+        let (resumed, _, _, new_source) = opened
+            .take_input_device(Path::new("/dev/zero"))
+            .expect("consume the queued resume fd");
+        assert_eq!(resumed.as_raw_fd(), replacement_raw);
+        assert_ne!(new_source, source);
+        assert!(opened.input_shares_live());
+        opened.input_state().bind_device(42, 1, 5, new_source);
+        assert!(admission.delivery_allowed(42, new_source));
+        assert!(
+            !admission.delivery_allowed(42, source),
+            "events captured under the old open instance must stay rejected"
+        );
+    }
+
+    #[test]
+    fn input_force_and_gone_revoke_without_a_cooperative_answer() {
+        for kind in [PauseKind::Force, PauseKind::Gone] {
+            let uid = nix::unistd::Uid::effective().as_raw();
+            let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
+            let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
+            authority.set_device_path(1, 5, "/dev/zero");
+            let mut opened = open_session(
+                &authority,
+                "c1",
+                "seat0",
+                "/org/freedesktop/login1/seat/seat0",
+            );
+            let _ = opened
+                .take_input_device(Path::new("/dev/zero"))
+                .expect("take input");
+            assert!(matches!(
+                opened.ingest(LogindEvent::PauseDevice {
+                    sender: Some(":1.7".to_string()),
+                    session_id: "c1".to_string(),
+                    session_path: "/org/freedesktop/login1/session/c1".to_string(),
+                    major: 1,
+                    minor: 5,
+                    kind,
+                    received_at: Instant::now(),
+                }),
+                ManagedEvent::InputRevoked {
+                    major: 1,
+                    minor: 5,
+                    ..
+                }
+            ));
+            assert!(!opened.input_shares_live());
+            assert!(
+                !authority
+                    .calls()
+                    .iter()
+                    .any(|call| call.starts_with("PauseDeviceComplete")),
+                "force/gone must never answer a cooperative pause: {:?}",
+                authority.calls()
+            );
+            let replacement: OwnedFd = std::fs::File::open("/dev/zero")
+                .expect("open /dev/zero")
+                .into();
+            assert!(matches!(
+                opened.ingest(LogindEvent::ResumeDevice {
+                    sender: Some(":1.7".to_string()),
+                    session_id: "c1".to_string(),
+                    session_path: "/org/freedesktop/login1/session/c1".to_string(),
+                    major: 1,
+                    minor: 5,
+                    fd: Some(replacement),
+                    paused: true,
+                }),
+                ManagedEvent::Ignored(StaleReason::ForeignDevice)
+            ));
+        }
+    }
+
+    #[test]
+    fn input_pause_without_worker_proof_isolates_and_answers_once() {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
+        let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
+        authority.set_device_path(1, 5, "/dev/zero");
+        let mut opened = open_session(
+            &authority,
+            "c1",
+            "seat0",
+            "/org/freedesktop/login1/seat/seat0",
+        );
+        let _ = opened
+            .take_input_device(Path::new("/dev/zero"))
+            .expect("take input");
+        assert!(matches!(
+            opened.ingest(LogindEvent::PauseDevice {
+                sender: Some(":1.7".to_string()),
+                session_id: "c1".to_string(),
+                session_path: "/org/freedesktop/login1/session/c1".to_string(),
+                major: 1,
+                minor: 5,
+                kind: PauseKind::Pause,
+                received_at: Instant::now(),
+            }),
+            ManagedEvent::InputCooperativePause { .. }
+        ));
+        let deadline = opened
+            .pending_input_pause_deadline(1, 5)
+            .expect("input pause deadline");
+        assert_eq!(
+            opened.complete_input_pause(1, 5, deadline, false),
+            PauseCompletion::Isolated
+        );
+        assert!(opened.is_isolated());
+        assert_eq!(
+            authority
+                .calls()
+                .iter()
+                .filter(|call| *call == "PauseDeviceComplete(1,5)")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn input_take_refuses_a_foreign_fd_and_releases_the_requested_device() {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
+        let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
+        authority.set_device_path(1, 5, "/dev/zero");
+        let mut opened = open_session(
+            &authority,
+            "c1",
+            "seat0",
+            "/org/freedesktop/login1/seat/seat0",
+        );
+        authority.state.lock().unwrap().force_take_device = Some(
+            std::fs::File::open("/dev/null")
+                .expect("open /dev/null")
+                .into(),
+        );
+        assert!(matches!(
+            opened.take_input_device(Path::new("/dev/zero")),
+            Err(ManagedError::DeviceMismatch)
+        ));
+        assert!(!opened.input_shares_live());
+        assert!(authority
+            .calls()
+            .iter()
+            .any(|call| call == "ReleaseDevice(1,5)"));
     }
 }
