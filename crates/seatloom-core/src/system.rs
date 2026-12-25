@@ -466,6 +466,21 @@ impl SystemSeat {
         self.apply(step, RouteFacts::none())
     }
 
+    /// Rotate the Greeter's form input challenge without entering
+    /// `Authenticating` or modifying the authentication attempt generation.
+    pub fn rotate_greeter_challenge(
+        &mut self,
+        expected_seat_generation: u32,
+        expected_challenge: (u64, u32),
+    ) -> LifecycleStep {
+        let current =
+            self.router.active_trusted_challenge(self.seat_id) == Some(expected_challenge);
+        let step = self
+            .lifecycle
+            .rotate_greeter_challenge(expected_seat_generation, current);
+        self.apply(step, RouteFacts::none())
+    }
+
     pub fn auth_indeterminate(&mut self) -> LifecycleStep {
         let step = self.lifecycle.auth_indeterminate();
         self.apply(step, RouteFacts::none())

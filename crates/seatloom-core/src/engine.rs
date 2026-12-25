@@ -1204,6 +1204,47 @@ impl Engine {
         output_id: u64,
         rendered: &[(u64, crate::render::OwnedSurface)],
     ) -> Result<crate::backend::FlipCompletion, crate::backend::BackendError> {
+        self.present_system_frame_admitted(output_id, rendered, || true)
+    }
+
+    /// Present a system-owned trusted frame only when `admit` accepts it at
+    /// the synchronous backend commit point.
+    ///
+    /// Layer collection, geometry checks, pixel copies and acquiring the
+    /// backend guard all happen before `admit` runs. `admit` is invoked while
+    /// the backend guard is held and before `submit_system`, so a caller can
+    /// perform its final bounded check and reject stale pixels without
+    /// handing them to the backend or recording a flip. The guard is released
+    /// by the backend call, never around a ledger lock.
+    pub fn present_system_frame_admitted<F>(
+        &mut self,
+        output_id: u64,
+        rendered: &[(u64, crate::render::OwnedSurface)],
+        admit: F,
+    ) -> Result<crate::backend::FlipCompletion, crate::backend::BackendError>
+    where
+        F: FnOnce() -> bool,
+    {
+        let (generation, layers, layer_ids) = self.prepare_system_frame(output_id, rendered)?;
+        let backend = self.backend.clone();
+        let decision = {
+            let mut backend = backend.lock().expect("backend lock");
+            if !admit() {
+                return Err(crate::backend::BackendError::Unsupported(
+                    "system frame was rejected before commit".to_string(),
+                ));
+            }
+            backend.submit_system(output_id, generation, &layers)
+        };
+        self.finish_system_frame(output_id, generation, &layer_ids, decision)
+    }
+
+    fn prepare_system_frame(
+        &self,
+        output_id: u64,
+        rendered: &[(u64, crate::render::OwnedSurface)],
+    ) -> Result<(u32, Vec<crate::backend::SystemLayer>, Vec<u64>), crate::backend::BackendError>
+    {
         let Some(output) = self
             .seat
             .outputs
@@ -1261,11 +1302,16 @@ impl Engine {
             });
         }
         let layer_ids: Vec<u64> = active.iter().map(|layer| layer.layer_id).collect();
-        let decision = self
-            .backend
-            .lock()
-            .expect("backend lock")
-            .submit_system(output_id, generation, &layers);
+        Ok((generation, layers, layer_ids))
+    }
+
+    fn finish_system_frame(
+        &mut self,
+        output_id: u64,
+        generation: u32,
+        layer_ids: &[u64],
+        decision: crate::backend::BackendDecision,
+    ) -> Result<crate::backend::FlipCompletion, crate::backend::BackendError> {
         match decision {
             BackendDecision::Presented(crate::backend::FlipEvidence::FlipConfirmed {
                 output_frame_id,
@@ -1274,10 +1320,10 @@ impl Engine {
                 submission_sequence,
                 ..
             }) => {
-                if presented != layer_ids
+                if presented.as_slice() != layer_ids
                     || !self
                         .system
-                        .confirm_trusted_displayed(output_id, generation, &layer_ids)
+                        .confirm_trusted_displayed(output_id, generation, layer_ids)
                 {
                     self.system.quarantine_output(
                         output_id,

@@ -6,18 +6,24 @@
 //! the service manager to grant logins, issue one-time credentials and revoke
 //! domains.
 
+pub mod cleanup;
 pub mod composition;
 pub mod control;
 pub mod deployment;
+pub mod display_manager;
+pub mod effect;
 pub mod logind;
 pub mod package;
 pub mod proc;
+pub mod revocation;
 pub mod server;
+pub mod starter;
 pub mod support_info;
 
 pub use composition::{apply_composition_mode, DEFAULT_COMPOSITION_MODE};
 pub use control::{ControlRequest, ControlResponse};
 pub use server::{
     apply_input_startup, input_startup_for_devices, input_startup_policy, pump_input, start,
-    start_with_backend, DaemonConfig, DaemonHandle, DeviceInputSink, InputStartup,
+    start_with_backend, start_with_backend_mode, DaemonConfig, DaemonHandle, DeviceInputSink,
+    InputStartup,
 };
