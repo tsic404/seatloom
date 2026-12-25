@@ -1,16 +1,16 @@
 use std::collections::HashMap;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nix::unistd::{pipe, write};
 use seatloom_core::credential::CredentialSigner;
 use seatloom_core::{
     BackendDecision, BackendFrame, DeviceEvent, DeviceResumeProof, Engine, EngineConfig,
-    EvidenceBackend, FlipEvidence, HandleOutcome, HeadlessBackend, Inbound, InputEvent, InputKind,
-    InputTrust, IssueRequest, LoginGrant, ManualClock, OutputConfig, PeerIdentity,
-    PresentationBackend, QueuedBackend, ResumeTarget, RouteDecision, RouteTarget,
-    ScanoutStopEvidence, SeatConfig, SeatState, StaticProcessVerifier, TransitionProof,
-    TrustedLayerKind, FOURCC_XR24,
+    EvidenceBackend, FlipEvidence, HandleOutcome, HeadlessBackend, HostRecoveryError,
+    HostWindowBinding, Inbound, InputEvent, InputKind, InputTrust, IssueRequest, LoginGrant,
+    ManualClock, OutputConfig, PeerIdentity, PresentationBackend, QueuedBackend, ResumeTarget,
+    RouteDecision, RouteTarget, ScanoutStopEvidence, SeatConfig, SeatState, StaticProcessVerifier,
+    TransitionProof, TrustedLayerKind, FOURCC_XR24,
 };
 use seatloom_protocol::{
     BufferDescriptor, BufferRegistered, DiscardReason, Message, PlaneDesc, Reason, Rect,
@@ -22,6 +22,10 @@ const LOGIN: u64 = 42;
 const DOMAIN: u64 = 7;
 const PID: u32 = 100;
 const START: u64 = 555;
+const PID2: u32 = 101;
+const START2: u64 = 556;
+const PID3: u32 = 102;
+const START3: u64 = 557;
 const UID: u32 = 1000;
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
@@ -45,6 +49,15 @@ fn peer() -> PeerIdentity {
     }
 }
 
+fn peer_instance(pid: u32, start_time: u64) -> PeerIdentity {
+    PeerIdentity {
+        pid,
+        uid: UID,
+        gid: UID,
+        start_time: Some(start_time),
+    }
+}
+
 fn ready_fence() -> OwnedFd {
     let (read, write_end) = pipe().expect("pipe");
     write(write_end.as_fd(), b"x").expect("signal fence");
@@ -54,8 +67,18 @@ fn ready_fence() -> OwnedFd {
 
 struct Harness {
     engine: Engine,
+    clock: Arc<ManualClock>,
     requests: HashMap<u64, u64>,
     conn: u64,
+}
+
+#[derive(Clone, Copy)]
+struct HostFrameIdentity {
+    host_generation: [u8; 16],
+    launch_id: [u8; 16],
+    window: u64,
+    view: u64,
+    host_hit_revision: u64,
 }
 
 impl Harness {
@@ -63,34 +86,7 @@ impl Harness {
         configure: impl FnOnce(&mut OutputConfig),
         backend: Box<dyn PresentationBackend>,
     ) -> Self {
-        let clock = Arc::new(ManualClock::new(1_000_000_000));
-        let verifier = Arc::new(StaticProcessVerifier::new());
-        verifier.add(PID, START, UID);
-        let mut engine = Engine::new(
-            EngineConfig::new(output(configure)),
-            clock,
-            verifier,
-            CredentialSigner::new([7u8; 32], 3),
-            backend,
-        )
-        .expect("engine");
-        engine
-            .grant_login(LoginGrant {
-                login_instance: LOGIN,
-                login_generation: 1,
-                domain: DOMAIN,
-                seat: SEAT,
-                uid: UID,
-                authorized_outputs: None,
-            })
-            .expect("grant");
-        let conn = engine.open_connection(peer());
-        let mut harness = Harness {
-            engine,
-            requests: HashMap::new(),
-            conn,
-        };
-        harness.hello();
+        let mut harness = Self::base(configure, backend);
         let credential = harness
             .engine
             .issue_credential(IssueRequest {
@@ -111,16 +107,54 @@ impl Harness {
         harness
     }
 
-    fn next_request(&mut self) -> u64 {
-        let entry = self.requests.entry(self.conn).or_insert(0);
+    fn base(
+        configure: impl FnOnce(&mut OutputConfig),
+        backend: Box<dyn PresentationBackend>,
+    ) -> Self {
+        let clock = Arc::new(ManualClock::new(1_000_000_000));
+        let verifier = Arc::new(StaticProcessVerifier::new());
+        verifier.add(PID, START, UID);
+        verifier.add(PID2, START2, UID);
+        verifier.add(PID3, START3, UID);
+        let mut engine = Engine::new(
+            EngineConfig::new(output(configure)),
+            clock.clone(),
+            verifier,
+            CredentialSigner::new([7u8; 32], 3),
+            backend,
+        )
+        .expect("engine");
+        engine
+            .grant_login(LoginGrant {
+                login_instance: LOGIN,
+                login_generation: 1,
+                domain: DOMAIN,
+                seat: SEAT,
+                uid: UID,
+                authorized_outputs: None,
+            })
+            .expect("grant");
+        let conn = engine.open_connection(peer());
+        let mut harness = Harness {
+            engine,
+            clock,
+            requests: HashMap::new(),
+            conn,
+        };
+        harness.hello();
+        harness
+    }
+
+    fn next_request_on(&mut self, connection: u64) -> u64 {
+        let entry = self.requests.entry(connection).or_insert(0);
         *entry += 1;
         *entry
     }
 
-    fn send_with(&mut self, message: Message, fds: Vec<OwnedFd>) -> HandleOutcome {
-        let request_id = self.next_request();
+    fn send_on(&mut self, connection: u64, message: Message, fds: Vec<OwnedFd>) -> HandleOutcome {
+        let request_id = self.next_request_on(connection);
         self.engine.handle(
-            self.conn,
+            connection,
             Inbound {
                 message,
                 request_id,
@@ -128,6 +162,10 @@ impl Harness {
                 fds,
             },
         )
+    }
+
+    fn send_with(&mut self, message: Message, fds: Vec<OwnedFd>) -> HandleOutcome {
+        self.send_on(self.conn, message, fds)
     }
 
     fn send(&mut self, message: Message) -> HandleOutcome {
@@ -172,10 +210,15 @@ impl Harness {
     }
 
     fn register_buffer(&mut self) -> (u64, u32) {
+        self.register_buffer_on(self.conn)
+    }
+
+    fn register_buffer_on(&mut self, connection: u64) -> (u64, u32) {
         let file = tempfile::tempfile().expect("temp file");
         file.set_len((STRIDE as u64) * (HEIGHT as u64))
             .expect("size");
-        let outcome = self.send_with(
+        let outcome = self.send_on(
+            connection,
             Message::RegisterBuffer(BufferDescriptor {
                 width: WIDTH,
                 height: HEIGHT,
@@ -207,7 +250,27 @@ impl Harness {
         output_generation: u32,
         capability_generation: u32,
     ) -> HandleOutcome {
-        self.send_with(
+        self.submit_on(
+            self.conn,
+            frame_id,
+            buffer_id,
+            buffer_generation,
+            output_generation,
+            capability_generation,
+        )
+    }
+
+    fn submit_on(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        buffer_id: u64,
+        buffer_generation: u32,
+        output_generation: u32,
+        capability_generation: u32,
+    ) -> HandleOutcome {
+        self.send_on(
+            connection,
             Message::SubmitBuffer(SubmitBuffer {
                 frame_id,
                 output_id: 1,
@@ -227,6 +290,119 @@ impl Harness {
                 color_space: Some("srgb".to_string()),
                 transfer_function: Some("srgb".to_string()),
                 transform: Some(0),
+                host_generation: None,
+                launch_id: None,
+                window: None,
+                view: None,
+                host_hit_revision: None,
+            }),
+            vec![ready_fence()],
+        )
+    }
+
+    /// Open a new connection for a distinct, verified renderer instance and
+    /// activate it with a fresh credential.
+    fn connect_producer_instance(&mut self, pid: u32, start_time: u64) -> u64 {
+        let credential = self
+            .engine
+            .issue_credential(IssueRequest {
+                login_instance: LOGIN,
+                login_generation: 1,
+                process_pid: pid,
+                process_start_time: start_time,
+                role: 1,
+                purpose: 1,
+                domain: DOMAIN,
+                seat: SEAT,
+            })
+            .expect("replacement credential");
+        self.connect_producer_with_credential(pid, start_time, credential)
+    }
+
+    fn connect_producer_with_credential(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        credential: Vec<u8>,
+    ) -> u64 {
+        let (connection, outcome) = self.activate_with_credential(pid, start_time, credential);
+        assert!(matches!(outcome.out[0].message, Message::ProducerActive(_)));
+        connection
+    }
+
+    fn activate_with_credential(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        credential: Vec<u8>,
+    ) -> (u64, HandleOutcome) {
+        let connection = self.engine.open_connection(peer_instance(pid, start_time));
+        let hello = self.engine.handle(
+            connection,
+            Inbound {
+                message: Message::Hello(seatloom_protocol::Hello {
+                    versions: vec![seatloom_protocol::VersionRange {
+                        major: 1,
+                        minor_min: 0,
+                        minor_max: 2,
+                    }],
+                    required: vec!["buffer.v1".to_string()],
+                    optional: Vec::new(),
+                }),
+                request_id: 1,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        assert!(matches!(hello.out[0].message, Message::Welcome(_)));
+        let outcome = self.engine.handle(
+            connection,
+            Inbound {
+                message: Message::ActivateProducer(seatloom_protocol::ActivateProducer {
+                    credential,
+                }),
+                request_id: 2,
+                generation: 0,
+                fds: Vec::new(),
+            },
+        );
+        (connection, outcome)
+    }
+
+    fn submit_with_host_identity(
+        &mut self,
+        connection: u64,
+        frame_id: u64,
+        buffer_id: u64,
+        buffer_generation: u32,
+        identity: HostFrameIdentity,
+    ) -> HandleOutcome {
+        self.send_on(
+            connection,
+            Message::SubmitBuffer(SubmitBuffer {
+                frame_id,
+                output_id: 1,
+                output_generation: 1,
+                capability_generation: 1,
+                buffer_id,
+                buffer_generation,
+                content_revision: frame_id,
+                damage: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    width: WIDTH as i32,
+                    height: HEIGHT as i32,
+                }],
+                desired_present_time_ns: None,
+                acquire_fence_slot: 0,
+                color_space: Some("srgb".to_string()),
+                transfer_function: Some("srgb".to_string()),
+                transform: Some(0),
+                host_generation: Some(identity.host_generation),
+                launch_id: Some(identity.launch_id),
+                window: Some(identity.window),
+                view: Some(identity.view),
+                host_hit_revision: Some(identity.host_hit_revision),
             }),
             vec![ready_fence()],
         )
@@ -641,6 +817,181 @@ impl PresentationBackend for FullCompositionBackend {
             submission_sequence: frame.snapshot_id,
         })
     }
+}
+
+#[test]
+fn late_flip_of_a_pre_replacement_frame_cannot_prove_the_new_renderer_generation() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    let old_connection = h.conn;
+    let (first_buffer, first_generation) = h.register_buffer();
+    let (second_buffer, second_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit(1, first_buffer, first_generation, 1, 1)),
+        vec!["accepted"]
+    );
+    let first_presented = h.engine.present_queued_frame(old_connection, 1, 900, 1000);
+    assert!(first_presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    let before = h.engine.last_presentation(DOMAIN).expect("gen 1 receipt");
+    assert_eq!(before.renderer_generation, 1);
+    assert_eq!(before.frame_id, 1);
+
+    // Accept the next frame under renderer generation 1, then replace the
+    // renderer before its flip is confirmed.
+    assert_eq!(
+        kinds(&h.submit(2, second_buffer, second_generation, 1, 1)),
+        vec!["accepted"]
+    );
+    h.engine.renderer_lost(DOMAIN, 2);
+    assert!(h.engine.last_presentation(DOMAIN).is_none());
+    // The old instance cannot submit again into the replacement's recovery
+    // gate: it is bound to generation 1 and has been withdrawn.
+    let old_buffer = h.register_buffer();
+    let old_after_loss = h.submit(3, old_buffer.0, old_buffer.1, 1, 1);
+    assert_eq!(error_reason(&old_after_loss), Some(Reason::Unavailable));
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), None);
+    let stale = h.engine.present_queued_frame(old_connection, 2, 901, 2000);
+    assert!(
+        stale
+            .iter()
+            .all(|event| !matches!(event.message, Message::Presented(_))),
+        "a flip of the old renderer generation must not be presented as current"
+    );
+    assert!(
+        h.engine.last_presentation(DOMAIN).is_none(),
+        "a late flip must not become evidence for the replacement renderer"
+    );
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), None);
+    assert!(!h.engine.can_reopen_after_renderer_recovery(DOMAIN, 2, 3, 3));
+
+    // A distinct replacement instance is activated with its own verified
+    // process identity and bound to generation 2 at activation; only its
+    // current full frame proves recovery.
+    let replacement = h.connect_producer_instance(PID2, START2);
+    let (third_buffer, third_generation) = h.register_buffer_on(replacement);
+    assert_eq!(
+        kinds(&h.submit_on(replacement, 3, third_buffer, third_generation, 1, 1)),
+        vec!["accepted"]
+    );
+    let second_presented = h.engine.present_queued_frame(replacement, 3, 902, 3000);
+    assert!(second_presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    let after = h.engine.last_presentation(DOMAIN).expect("gen 2 receipt");
+    assert_eq!(after.renderer_generation, 2);
+    assert_eq!(after.frame_id, 3);
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), Some(2));
+}
+
+#[test]
+fn recovery_reopens_only_after_a_current_full_frame_and_stays_closed_when_locked() {
+    let mut h = Harness::new(
+        |_| {},
+        Box::new(HeadlessBackend::new(Arc::new(ManualClock::new(0)))),
+    );
+    let old_connection = h.conn;
+    let (buffer_id, buffer_generation) = h.register_buffer();
+    let outcome = h.submit(1, buffer_id, buffer_generation, 1, 1);
+    assert!(kinds(&outcome).contains(&"presented"));
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+    let old_producer_id = h.engine.active_producer(DOMAIN).expect("active producer");
+
+    h.engine.renderer_lost(DOMAIN, 2);
+    assert_eq!(h.engine.renderer_recovery_pending(DOMAIN), Some(2));
+    assert!(!h.engine.reopen_after_renderer_recovery(DOMAIN, 2, 3, 3));
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+
+    // The old instance is rejected at the submission entry after the loss.
+    let (old_buffer, old_generation) = h.register_buffer();
+    let old_submit = h.submit(2, old_buffer, old_generation, 1, 1);
+    assert_eq!(error_reason(&old_submit), Some(Reason::Unavailable));
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), None);
+
+    // A partial frame from the replacement instance cannot pass the recovery
+    // admission, so it cannot prove recovery either.
+    let replacement = h.connect_producer_instance(PID2, START2);
+    let (partial_buffer, partial_generation) = h.register_buffer_on(replacement);
+    let partial = h.send_on(
+        replacement,
+        Message::SubmitBuffer(SubmitBuffer {
+            frame_id: 2,
+            output_id: 1,
+            output_generation: 1,
+            capability_generation: 1,
+            buffer_id: partial_buffer,
+            buffer_generation: partial_generation,
+            content_revision: 2,
+            damage: vec![Rect {
+                x: 0,
+                y: 0,
+                width: WIDTH as i32 / 2,
+                height: HEIGHT as i32,
+            }],
+            desired_present_time_ns: None,
+            acquire_fence_slot: 0,
+            color_space: Some("srgb".to_string()),
+            transfer_function: Some("srgb".to_string()),
+            transform: Some(0),
+            host_generation: None,
+            launch_id: None,
+            window: None,
+            view: None,
+            host_hit_revision: None,
+        }),
+        vec![ready_fence()],
+    );
+    assert_eq!(error_reason(&partial), Some(Reason::ResyncRequired));
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), None);
+    assert_eq!(h.engine.renderer_recovery_pending(DOMAIN), Some(2));
+
+    // The replacement's current full frame is admitted and presented, then
+    // the host geometry proof can reopen the ordinary gate.
+    let (full_buffer, full_generation) = h.register_buffer_on(replacement);
+    let outcome = h.submit_on(replacement, 3, full_buffer, full_generation, 1, 1);
+    assert!(kinds(&outcome).contains(&"presented"));
+    let receipt = h
+        .engine
+        .last_presentation(DOMAIN)
+        .expect("replacement receipt");
+    assert_eq!(receipt.renderer_generation, 2);
+    assert_ne!(
+        h.engine.active_producer(DOMAIN),
+        Some(old_producer_id),
+        "recovery runs on the replacement instance, not the lost one"
+    );
+    let new_producer_id = h
+        .engine
+        .active_producer(DOMAIN)
+        .expect("replacement producer");
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), Some(2));
+    assert!(!h.engine.can_reopen_after_renderer_recovery(DOMAIN, 2, 3, 4));
+    assert!(h.engine.reopen_after_renderer_recovery(DOMAIN, 2, 3, 3));
+    assert!(h.engine.system().candidate_rights_open(DOMAIN));
+    assert!(h.engine.input_gate(DOMAIN).ordinary_input_open);
+    assert_eq!(
+        h.engine.system().active_route_producer(),
+        Some((DOMAIN, new_producer_id))
+    );
+    // The old instance still cannot present or submit after recovery.
+    let old_again = h.submit_on(old_connection, 4, old_buffer, old_generation, 1, 1);
+    assert_eq!(error_reason(&old_again), Some(Reason::Unavailable));
+
+    // The same recovery for a locked seat stays closed: admission and
+    // reopening both refuse.
+    h.engine.renderer_lost(DOMAIN, 3);
+    h.engine
+        .system_mut()
+        .lock(seatloom_core::TransitionProof::complete(true, true));
+    assert_eq!(h.engine.system().state(), SeatState::Locked);
+    let locked_instance = h.connect_producer_instance(PID3, START3);
+    let (locked_buffer, locked_generation) = h.register_buffer_on(locked_instance);
+    let locked = h.submit_on(locked_instance, 4, locked_buffer, locked_generation, 1, 1);
+    assert_eq!(error_reason(&locked), Some(Reason::Unavailable));
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+    assert!(!h.engine.reopen_after_renderer_recovery(DOMAIN, 3, 3, 3));
+    assert_eq!(h.engine.renderer_recovery_pending(DOMAIN), Some(3));
 }
 
 struct DeferredCopyBackend;
@@ -1094,6 +1445,11 @@ fn frame_color_and_transform_come_from_frame_metadata() {
                 color_space: color.map(str::to_string),
                 transfer_function: transfer.map(str::to_string),
                 transform,
+                host_generation: None,
+                launch_id: None,
+                window: None,
+                view: None,
+                host_hit_revision: None,
             }
         };
 
@@ -1464,4 +1820,880 @@ fn uncertain_commit_quarantines_output_and_blocks_same_generation_until_reprobe(
     assert_eq!(error_reason(&admitted), None);
     assert_eq!(*calls.lock().expect("calls"), 2, "new generation admitted");
     assert!(kinds(&admitted).contains(&"accepted"));
+}
+
+#[test]
+fn presentation_receipt_carries_the_host_reported_window_identity() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    let host_generation = [7u8; 16];
+    let launch_id = [9u8; 16];
+    h.engine.record_host_window_fact(
+        DOMAIN,
+        HostWindowBinding {
+            host_generation,
+            launch_id,
+            window: 77,
+            view: 88,
+            revision: 5,
+            content_revision: 1,
+            width: WIDTH,
+            height: HEIGHT,
+        },
+    );
+    let (buffer, generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit_with_host_identity(
+            h.conn,
+            1,
+            buffer,
+            generation,
+            HostFrameIdentity {
+                host_generation,
+                launch_id,
+                window: 77,
+                view: 88,
+                host_hit_revision: 5,
+            },
+        )),
+        vec!["accepted"]
+    );
+    let presented = h.engine.present_queued_frame(h.conn, 1, 900, 1_000);
+    assert!(presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    let receipt = h.engine.last_presentation(DOMAIN).expect("receipt");
+    assert_eq!(receipt.host_generation, host_generation);
+    assert_eq!(receipt.launch_id, launch_id);
+    assert_eq!(receipt.window, 77);
+    assert_eq!(receipt.view, 88);
+    assert_eq!(receipt.host_hit_revision, 5);
+    assert_eq!(receipt.layout_generation, h.engine.layout_generation());
+}
+
+#[test]
+fn host_identity_without_a_recorded_host_window_fact_is_refused() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    let (buffer, generation) = h.register_buffer();
+    let identity = HostFrameIdentity {
+        host_generation: [7u8; 16],
+        launch_id: [9u8; 16],
+        window: 77,
+        view: 88,
+        host_hit_revision: 5,
+    };
+    let outcome = h.submit_with_host_identity(h.conn, 1, buffer, generation, identity);
+    assert_eq!(error_reason(&outcome), Some(Reason::Invalid));
+    assert!(h.engine.tickets_for_frame(h.conn, 1).is_empty());
+    assert!(h.engine.last_presentation(DOMAIN).is_none());
+
+    // A recorded fact for one window cannot authorise a different window or
+    // revision that claims the same host generation and launch.
+    h.engine.record_host_window_fact(
+        DOMAIN,
+        HostWindowBinding {
+            host_generation: [7u8; 16],
+            launch_id: [9u8; 16],
+            window: 77,
+            view: 88,
+            revision: 5,
+            content_revision: 1,
+            width: WIDTH,
+            height: HEIGHT,
+        },
+    );
+    let (other_buffer, other_generation) = h.register_buffer();
+    let other = h.submit_with_host_identity(
+        h.conn,
+        1,
+        other_buffer,
+        other_generation,
+        HostFrameIdentity {
+            window: 99,
+            ..identity
+        },
+    );
+    assert_eq!(error_reason(&other), Some(Reason::Invalid));
+    assert!(h.engine.tickets_for_frame(h.conn, 1).is_empty());
+    assert!(h.engine.last_presentation(DOMAIN).is_none());
+}
+
+#[test]
+fn host_replacement_reopens_only_after_its_current_full_frame_and_stays_closed_when_locked() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    let old_host_generation = [1u8; 16];
+    let new_host_generation = [2u8; 16];
+    let launch_id = [9u8; 16];
+    h.engine.record_host_window_fact(
+        DOMAIN,
+        HostWindowBinding {
+            host_generation: old_host_generation,
+            launch_id,
+            window: 77,
+            view: 88,
+            revision: 5,
+            content_revision: 1,
+            width: WIDTH,
+            height: HEIGHT,
+        },
+    );
+    let (first_buffer, first_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit_with_host_identity(
+            h.conn,
+            1,
+            first_buffer,
+            first_generation,
+            HostFrameIdentity {
+                host_generation: old_host_generation,
+                launch_id,
+                window: 77,
+                view: 88,
+                host_hit_revision: 5,
+            },
+        )),
+        vec!["accepted"]
+    );
+    let first_presented = h.engine.present_queued_frame(h.conn, 1, 900, 1_000);
+    assert!(first_presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+
+    // C-R9 host loss seals candidates and the route; the old host generation
+    // is withdrawn and only a replacement generation can enter recovery.
+    let old_connection = h.conn;
+    h.engine.host_lost(DOMAIN);
+    assert_eq!(h.engine.host_recovery_pending(DOMAIN), Some([0u8; 16]));
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+    assert!(!h.engine.input_gate(DOMAIN).ordinary_input_open);
+    assert!(h.engine.last_presentation(DOMAIN).is_none());
+    h.engine
+        .host_replacement_started(DOMAIN, new_host_generation);
+    assert_eq!(
+        h.engine.host_recovery_pending(DOMAIN),
+        Some(new_host_generation)
+    );
+
+    let replacement = h.connect_producer_instance(PID2, START2);
+    h.engine.record_host_window_fact(
+        DOMAIN,
+        HostWindowBinding {
+            host_generation: new_host_generation,
+            launch_id,
+            window: 77,
+            view: 88,
+            revision: 5,
+            content_revision: 2,
+            width: WIDTH,
+            height: HEIGHT,
+        },
+    );
+
+    // The old producer and a frame without the replacement host's own marker
+    // cannot enter recovery admission.
+    let old_submit = h.submit_on(old_connection, 2, first_buffer, first_generation, 1, 1);
+    assert_eq!(error_reason(&old_submit), Some(Reason::Unavailable));
+    let (unbound_buffer, unbound_generation) = h.register_buffer_on(replacement);
+    let unbound = h.submit_on(replacement, 1, unbound_buffer, unbound_generation, 1, 1);
+    assert_eq!(error_reason(&unbound), Some(Reason::Unavailable));
+    assert!(!h
+        .engine
+        .can_reopen_after_host_recovery(DOMAIN, new_host_generation, 5, 5));
+
+    // The replacement host generation's own full frame is admitted and
+    // presented, and only then may the ordinary route reopen.
+    let (buffer, generation) = h.register_buffer_on(replacement);
+    let outcome = h.submit_with_host_identity(
+        replacement,
+        2,
+        buffer,
+        generation,
+        HostFrameIdentity {
+            host_generation: new_host_generation,
+            launch_id,
+            window: 77,
+            view: 88,
+            host_hit_revision: 5,
+        },
+    );
+    assert!(
+        kinds(&outcome).contains(&"accepted"),
+        "outcome: {outcome:?}"
+    );
+    let presented = h.engine.present_queued_frame(replacement, 2, 901, 2_000);
+    assert!(presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    let receipt = h
+        .engine
+        .last_presentation(DOMAIN)
+        .expect("replacement receipt");
+    assert_eq!(receipt.host_generation, new_host_generation);
+    assert_eq!(receipt.host_hit_revision, 5);
+    assert!(!h
+        .engine
+        .can_reopen_after_host_recovery(DOMAIN, new_host_generation, 5, 6));
+    assert!(!h
+        .engine
+        .can_reopen_after_host_recovery(DOMAIN, old_host_generation, 5, 5));
+    assert!(h
+        .engine
+        .can_reopen_after_host_recovery(DOMAIN, new_host_generation, 5, 5));
+    assert!(h
+        .engine
+        .reopen_after_host_recovery(DOMAIN, new_host_generation, 5, 5));
+    assert!(h.engine.system().candidate_rights_open(DOMAIN));
+    assert!(h.engine.input_gate(DOMAIN).ordinary_input_open);
+    assert_eq!(h.engine.host_recovery_pending(DOMAIN), None);
+    assert_eq!(
+        h.engine.system().active_route_producer(),
+        Some((DOMAIN, h.engine.active_producer(DOMAIN).expect("producer")))
+    );
+
+    // A locked seat never admits or reopens a replacement host's frame.
+    h.engine.host_lost(DOMAIN);
+    h.engine.host_replacement_started(DOMAIN, [3u8; 16]);
+    h.engine
+        .system_mut()
+        .lock(seatloom_core::TransitionProof::complete(true, true));
+    assert_eq!(h.engine.system().state(), SeatState::Locked);
+    let locked = h.connect_producer_instance(PID3, START3);
+    h.engine.record_host_window_fact(
+        DOMAIN,
+        HostWindowBinding {
+            host_generation: [3u8; 16],
+            launch_id,
+            window: 77,
+            view: 88,
+            revision: 5,
+            content_revision: 1,
+            width: WIDTH,
+            height: HEIGHT,
+        },
+    );
+    let (locked_buffer, locked_generation) = h.register_buffer_on(locked);
+    let locked_submit = h.submit_with_host_identity(
+        locked,
+        1,
+        locked_buffer,
+        locked_generation,
+        HostFrameIdentity {
+            host_generation: [3u8; 16],
+            launch_id,
+            window: 77,
+            view: 88,
+            host_hit_revision: 5,
+        },
+    );
+    assert_eq!(error_reason(&locked_submit), Some(Reason::Unavailable));
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+    assert!(!h
+        .engine
+        .can_reopen_after_host_recovery(DOMAIN, [3u8; 16], 5, 5));
+}
+
+#[test]
+fn unconsumed_old_renderer_credential_cannot_prove_the_replacement() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    let (first_buffer, first_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit(1, first_buffer, first_generation, 1, 1)),
+        vec!["accepted"]
+    );
+    let first_presented = h.engine.present_queued_frame(h.conn, 1, 900, 1_000);
+    assert!(first_presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+
+    // A replacement credential is issued through the real issuance path for
+    // generation 2 but never activated; a second loss moves the domain to
+    // generation 3 before that credential is consumed.
+    h.engine.renderer_lost(DOMAIN, 2);
+    let old_credential = h
+        .engine
+        .issue_credential(IssueRequest {
+            login_instance: LOGIN,
+            login_generation: 1,
+            process_pid: PID2,
+            process_start_time: START2,
+            role: 1,
+            purpose: 1,
+            domain: DOMAIN,
+            seat: SEAT,
+        })
+        .expect("generation-2 credential");
+    h.engine.renderer_lost(DOMAIN, 3);
+    assert_eq!(h.engine.renderer_recovery_pending(DOMAIN), Some(3));
+    let (_connection, outcome) = h.activate_with_credential(PID2, START2, old_credential);
+    assert_eq!(error_reason(&outcome), Some(Reason::Unavailable));
+    assert_eq!(
+        h.engine.active_producer(DOMAIN),
+        None,
+        "a refused old credential must not occupy the producer slot"
+    );
+
+    // The legitimate replacement can still be issued and activated, then
+    // prove recovery by presenting a current full frame.
+    let replacement = h.connect_producer_instance(PID2, START2);
+    let (buffer, generation) = h.register_buffer_on(replacement);
+    assert_eq!(
+        kinds(&h.submit_on(replacement, 1, buffer, generation, 1, 1)),
+        vec!["accepted"]
+    );
+    let flipped = h.engine.present_queued_frame(replacement, 1, 900, 2_000);
+    assert!(flipped
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    let receipt = h.engine.last_presentation(DOMAIN).expect("receipt");
+    assert_eq!(receipt.renderer_generation, 3);
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), Some(3));
+}
+
+#[test]
+fn credential_without_a_renderer_binding_cannot_prove_recovery() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    let (first_buffer, first_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit(1, first_buffer, first_generation, 1, 1)),
+        vec!["accepted"]
+    );
+    let first_presented = h.engine.present_queued_frame(h.conn, 1, 900, 1_000);
+    assert!(first_presented
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+
+    // No renderer generation is bound while the credential is issued through
+    // the real issuance path; the domain then moves to generation 2.
+    h.engine.renderer_lost(DOMAIN, 0);
+    let unbound = h
+        .engine
+        .issue_credential(IssueRequest {
+            login_instance: LOGIN,
+            login_generation: 1,
+            process_pid: PID2,
+            process_start_time: START2,
+            role: 1,
+            purpose: 1,
+            domain: DOMAIN,
+            seat: SEAT,
+        })
+        .expect("unbound credential");
+    h.engine.renderer_lost(DOMAIN, 2);
+    let (_connection, outcome) = h.activate_with_credential(PID2, START2, unbound);
+    assert_eq!(error_reason(&outcome), Some(Reason::Unavailable));
+    assert_eq!(
+        h.engine.active_producer(DOMAIN),
+        None,
+        "a credential without a renderer binding must not occupy the slot"
+    );
+
+    let replacement = h.connect_producer_instance(PID2, START2);
+    let (buffer, generation) = h.register_buffer_on(replacement);
+    assert_eq!(
+        kinds(&h.submit_on(replacement, 1, buffer, generation, 1, 1)),
+        vec!["accepted"]
+    );
+    let flipped = h.engine.present_queued_frame(replacement, 1, 900, 2_000);
+    assert!(flipped
+        .iter()
+        .any(|event| matches!(event.message, Message::Presented(_))));
+    let receipt = h.engine.last_presentation(DOMAIN).expect("receipt");
+    assert_eq!(receipt.renderer_generation, 2);
+    assert_eq!(h.engine.proven_recovery_generation(DOMAIN), Some(2));
+}
+
+struct RecoveryProbeBackend {
+    scanout_complete: bool,
+    copy_complete: bool,
+    stop: Option<ScanoutStopEvidence>,
+}
+
+impl PresentationBackend for RecoveryProbeBackend {
+    fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: frame.path,
+            output_frame_id: frame.snapshot_id,
+            monotonic_time_ns: frame.snapshot_id,
+            scanout_complete: self.scanout_complete,
+            copy_complete: self.copy_complete,
+            layer_ids: frame.trusted_layer_ids.clone(),
+            submission_sequence: frame.snapshot_id,
+        })
+    }
+
+    fn stop_scanout(
+        &mut self,
+        _output_id: u64,
+        _output_generation: u32,
+    ) -> Result<ScanoutStopEvidence, seatloom_core::BackendError> {
+        self.stop.clone().ok_or_else(|| {
+            seatloom_core::BackendError::Unsupported("stop scanout unavailable".to_string())
+        })
+    }
+}
+
+fn stopped_scanout_evidence() -> ScanoutStopEvidence {
+    ScanoutStopEvidence {
+        output_id: 1,
+        output_generation: 1,
+        crtc_id: 37,
+        crtc_active: false,
+        planes: Vec::new(),
+        observed_at_ns: 10,
+    }
+}
+
+#[test]
+fn host_recovery_refuses_unproven_media_and_late_copy_only_settles_the_old_account() {
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = false;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(RecoveryProbeBackend {
+            scanout_complete: true,
+            copy_complete: false,
+            stop: Some(stopped_scanout_evidence()),
+        }),
+    );
+    let (buffer_id, buffer_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit(1, buffer_id, buffer_generation, 1, 1)),
+        vec!["accepted", "presented"]
+    );
+    let copy_ticket = h
+        .engine
+        .tickets_for_frame(h.conn, 1)
+        .into_iter()
+        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Copy)
+        .map(|(id, _)| id)
+        .expect("copy reader ticket");
+
+    h.engine.host_lost(DOMAIN);
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::MediaUnsettled),
+        "an open media reader must refuse host rebuild even when scanout stop is proven"
+    );
+    assert_eq!(h.engine.host_recovery_pending(DOMAIN), Some([0u8; 16]));
+    assert!(!h.engine.input_gate(DOMAIN).ordinary_input_open);
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+
+    // The late completion settles only the old frame's account. Its storage
+    // remains isolated, so it never emits a reusable event.
+    let late = h.engine.complete_ticket(copy_ticket);
+    assert!(
+        late.is_empty(),
+        "late media must not become reusable: {late:?}"
+    );
+    let proof = h
+        .engine
+        .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID)
+        .expect("after the old media reader settles, the gate can prove recovery");
+    assert_eq!(proof.renderer_generation, 1);
+}
+
+#[test]
+fn host_recovery_refuses_unproven_scanout_stop_and_accepts_actual_trusted_replacement() {
+    let mut refused = Harness::new(
+        |output| {
+            output.direct_scanout = true;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(RecoveryProbeBackend {
+            scanout_complete: true,
+            copy_complete: true,
+            stop: None,
+        }),
+    );
+    let (buffer_id, buffer_generation) = refused.register_buffer();
+    assert_eq!(
+        kinds(&refused.submit(1, buffer_id, buffer_generation, 1, 1)),
+        vec!["accepted", "presented", "reusable"]
+    );
+    refused.engine.host_lost(DOMAIN);
+    assert_eq!(
+        refused
+            .engine
+            .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::ScanoutStopUnproven)
+    );
+
+    // A trusted layer that was actually presented proves replacement, even
+    // when the backend cannot report a scanout stop.
+    let mut replaced = Harness::new(
+        |output| {
+            output.direct_scanout = false;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(RecoveryProbeBackend {
+            scanout_complete: true,
+            copy_complete: true,
+            stop: None,
+        }),
+    );
+    let (buffer_id, buffer_generation) = replaced.register_buffer();
+    replaced
+        .engine
+        .show_trusted_layer(1, TrustedLayerKind::LockScreen, 1, true, true)
+        .expect("lock layer");
+    assert_eq!(
+        kinds(&replaced.submit(1, buffer_id, buffer_generation, 1, 1)),
+        vec!["accepted", "presented", "reusable"]
+    );
+    assert!(replaced.engine.system().trusted_coverage_proven(1, 1));
+    replaced.engine.host_lost(DOMAIN);
+    let proof = replaced
+        .engine
+        .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID)
+        .expect("actual trusted replacement proves recovery");
+    assert_eq!(proof.renderer_generation, 1);
+}
+
+#[test]
+fn host_recovery_refuses_when_the_current_attachment_or_authorization_is_gone() {
+    let mut h = Harness::new(|_| {}, Box::new(QueuedBackend));
+    h.engine.host_lost(DOMAIN);
+    let proof = h
+        .engine
+        .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID)
+        .expect("baseline attachment is current");
+    assert_eq!(proof.renderer_generation, 1);
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 2, SEAT, UID),
+        Err(HostRecoveryError::NotAttached)
+    );
+    assert_eq!(
+        h.engine
+            .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID + 1),
+        Err(HostRecoveryError::NotAttached)
+    );
+    assert_eq!(
+        h.engine
+            .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT + 1, UID),
+        Err(HostRecoveryError::NotAttached)
+    );
+    h.engine.set_authorization_deadline(DOMAIN, 0);
+    h.clock.advance(1);
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::NotAttached)
+    );
+    h.engine.system_mut().withdraw_authorization();
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::NotAttached)
+    );
+}
+
+struct WithheldScanoutBackend {
+    stop: Arc<Mutex<Option<ScanoutStopEvidence>>>,
+}
+
+impl PresentationBackend for WithheldScanoutBackend {
+    fn submit(&mut self, _frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        BackendDecision::Queued
+    }
+
+    fn stop_scanout(
+        &mut self,
+        _output_id: u64,
+        _output_generation: u32,
+    ) -> Result<ScanoutStopEvidence, seatloom_core::BackendError> {
+        self.stop
+            .lock()
+            .expect("stop evidence")
+            .clone()
+            .ok_or_else(|| {
+                seatloom_core::BackendError::Unsupported("stop scanout unavailable".to_string())
+            })
+    }
+}
+
+#[test]
+fn host_recovery_refuses_disconnected_producer_until_the_old_copy_settles() {
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = false;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(RecoveryProbeBackend {
+            scanout_complete: true,
+            copy_complete: false,
+            stop: Some(stopped_scanout_evidence()),
+        }),
+    );
+    let (buffer_id, buffer_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit(1, buffer_id, buffer_generation, 1, 1)),
+        vec!["accepted", "presented"]
+    );
+    let copy_ticket = h
+        .engine
+        .tickets_for_frame(h.conn, 1)
+        .into_iter()
+        .find(|(_, kind)| *kind == seatloom_core::ConsumerKind::Copy)
+        .map(|(id, _)| id)
+        .expect("copy reader ticket");
+
+    // The producer connection ends before the host is lost. The old copy
+    // obligation must survive the disconnect and still block the rebuild.
+    h.engine.disconnect(h.conn);
+    h.engine.host_lost(DOMAIN);
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::MediaUnsettled),
+        "a copy reader left open by a disconnected producer still blocks rebuild"
+    );
+    assert!(h.engine.complete_ticket(copy_ticket).is_empty());
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::MediaUnsettled)
+    );
+    assert!(
+        h.engine.last_presentation(DOMAIN).is_none(),
+        "a late old-frame completion or loss must not leave a new receipt"
+    );
+}
+
+#[test]
+fn host_recovery_refuses_withheld_scanout_flip_until_evidence_and_rejects_a_late_receipt() {
+    let stop = Arc::new(Mutex::new(None));
+    let mut h = Harness::new(
+        |output| {
+            output.direct_scanout = true;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(WithheldScanoutBackend { stop: stop.clone() }),
+    );
+    let (buffer_id, buffer_generation) = h.register_buffer();
+    assert_eq!(
+        kinds(&h.submit(1, buffer_id, buffer_generation, 1, 1)),
+        vec!["accepted"]
+    );
+    assert!(h.engine.last_presentation(DOMAIN).is_none());
+
+    // The direct-scanout frame was submitted to the backend but its flip was
+    // never returned, so the old receipt is absent; the actual submission
+    // target must still require scanout stop evidence.
+    h.engine.host_lost(DOMAIN);
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::ScanoutStopUnproven)
+    );
+    let late = h.engine.present_queued_frame(h.conn, 1, 900, 1_000);
+    assert!(
+        !late
+            .iter()
+            .any(|wire| matches!(wire.message, Message::Presented(_))),
+        "a late flip of the old frame must not become a receipt: {late:?}"
+    );
+    assert!(h.engine.last_presentation(DOMAIN).is_none());
+
+    *stop.lock().expect("stop evidence") = Some(stopped_scanout_evidence());
+    let proof = h
+        .engine
+        .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID)
+        .expect("actual scanout stop evidence proves recovery");
+    assert_eq!(proof.renderer_generation, 1);
+}
+
+#[test]
+fn host_recovery_refuses_while_effects_are_sealed_and_when_detached_before_install() {
+    let mut h = Harness::new(
+        |_| {},
+        Box::new(HeadlessBackend::new(Arc::new(ManualClock::new(0)))),
+    );
+    let (buffer_id, buffer_generation) = h.register_buffer();
+    assert!(kinds(&h.submit(1, buffer_id, buffer_generation, 1, 1)).contains(&"presented"));
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+
+    // Effects were sealed without publishing Paused: the old attachment is
+    // no longer a current proof, for preparation and for installation.
+    h.engine.host_lost(DOMAIN);
+    let proof = h
+        .engine
+        .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID)
+        .expect("proof before the seal");
+    h.engine.system_mut().seal_effects();
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+    assert_eq!(
+        h.engine.prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::EffectsSealed)
+    );
+    assert_eq!(
+        h.engine.confirm_host_recovery_install(DOMAIN, &proof),
+        Err(HostRecoveryError::EffectsSealed)
+    );
+
+    // A detach after the proof was obtained but before the install must
+    // refuse the installation under the old authorization.
+    let mut detached = Harness::new(
+        |_| {},
+        Box::new(HeadlessBackend::new(Arc::new(ManualClock::new(0)))),
+    );
+    let (buffer_id, buffer_generation) = detached.register_buffer();
+    assert!(kinds(&detached.submit(1, buffer_id, buffer_generation, 1, 1)).contains(&"presented"));
+    detached.engine.host_lost(DOMAIN);
+    let proof = detached
+        .engine
+        .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID)
+        .expect("proof before the detach");
+    assert!(detached
+        .engine
+        .revoke_domain(DOMAIN, Reason::Unavailable)
+        .is_ok());
+    assert_eq!(
+        detached
+            .engine
+            .confirm_host_recovery_install(DOMAIN, &proof),
+        Err(HostRecoveryError::NotRecovering)
+    );
+    assert_eq!(
+        detached
+            .engine
+            .prepare_host_recovery(DOMAIN, LOGIN, 1, SEAT, UID),
+        Err(HostRecoveryError::NotRecovering)
+    );
+}
+
+#[test]
+fn other_domain_keeps_its_output_and_input_route_while_a_host_recovers() {
+    const LOGIN_B: u64 = LOGIN + 100;
+    const DOMAIN_B: u64 = DOMAIN + 100;
+
+    struct DeferredFlipBackend;
+    impl PresentationBackend for DeferredFlipBackend {
+        fn submit(&mut self, frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+            BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                path: frame.path,
+                output_frame_id: frame.snapshot_id,
+                monotonic_time_ns: frame.snapshot_id,
+                scanout_complete: false,
+                copy_complete: false,
+                layer_ids: frame.trusted_layer_ids.clone(),
+                submission_sequence: frame.snapshot_id,
+            })
+        }
+    }
+
+    let mut h = Harness::base(
+        |output| {
+            output.direct_scanout = false;
+            output.plane_composition = false;
+            output.full_system_composition = true;
+        },
+        Box::new(DeferredFlipBackend),
+    );
+    h.engine
+        .grant_login(LoginGrant {
+            login_instance: LOGIN_B,
+            login_generation: 1,
+            domain: DOMAIN_B,
+            seat: SEAT,
+            uid: UID,
+            authorized_outputs: None,
+        })
+        .expect("grant B");
+    let credential_b = h
+        .engine
+        .issue_credential(IssueRequest {
+            login_instance: LOGIN_B,
+            login_generation: 1,
+            process_pid: PID2,
+            process_start_time: START2,
+            role: 1,
+            purpose: 1,
+            domain: DOMAIN_B,
+            seat: SEAT,
+        })
+        .expect("credential B");
+    let (conn_b, activated) = h.activate_with_credential(PID2, START2, credential_b);
+    assert!(matches!(
+        activated.out[0].message,
+        Message::ProducerActive(_)
+    ));
+    let (buffer_b, generation_b) = h.register_buffer_on(conn_b);
+    let first_b = h.submit_on(conn_b, 1, buffer_b, generation_b, 1, 1);
+    assert!(
+        kinds(&first_b).contains(&"presented"),
+        "B's first frame must present: {first_b:?}"
+    );
+    assert_eq!(h.engine.system().state(), SeatState::Desktop);
+    let producer_b = h.engine.active_producer(DOMAIN_B).expect("B producer");
+    assert_eq!(
+        h.engine.system().active_route_producer(),
+        Some((DOMAIN_B, producer_b))
+    );
+    assert!(h.engine.input_gate(DOMAIN_B).ordinary_input_open);
+    let sequence_b = h
+        .engine
+        .last_presentation(DOMAIN_B)
+        .expect("B receipt")
+        .presentation_sequence;
+
+    // A loses its host. B's output receipt and input route must stay live.
+    h.engine.host_lost(DOMAIN);
+    assert_eq!(h.engine.host_recovery_pending(DOMAIN), Some([0u8; 16]));
+    assert!(!h.engine.system().candidate_rights_open(DOMAIN));
+    assert!(h.engine.system().candidate_rights_open(DOMAIN_B));
+    assert_eq!(
+        h.engine.system().active_route_producer(),
+        Some((DOMAIN_B, producer_b))
+    );
+    assert!(h.engine.input_gate(DOMAIN_B).ordinary_input_open);
+    assert_eq!(
+        h.engine
+            .last_presentation(DOMAIN_B)
+            .expect("B receipt")
+            .presentation_sequence,
+        sequence_b
+    );
+
+    let (second_buffer_b, second_generation_b) = h.register_buffer_on(conn_b);
+    let second_b = h.submit_on(conn_b, 2, second_buffer_b, second_generation_b, 1, 1);
+    assert!(
+        kinds(&second_b).contains(&"presented"),
+        "B must still present while A recovers: {second_b:?}"
+    );
+    assert!(
+        h.engine
+            .last_presentation(DOMAIN_B)
+            .expect("B receipt updated")
+            .presentation_sequence
+            > sequence_b
+    );
+
+    assert!(h
+        .engine
+        .route_device_event(SEAT, &DeviceEvent::Added { device_id: 77 })
+        .is_none());
+    match h.engine.route_device_event(
+        SEAT,
+        &DeviceEvent::Input {
+            device_id: 77,
+            kind: InputKind::Keyboard,
+            payload: Some(seatloom_core::InputPayload::Key {
+                code: 30,
+                pressed: true,
+            }),
+        },
+    ) {
+        Some(RouteDecision::Routed(RouteTarget::DomainProducer {
+            domain,
+            producer_id,
+            ..
+        })) => {
+            assert_eq!(domain, DOMAIN_B);
+            assert_eq!(producer_id, producer_b);
+        }
+        other => panic!("B's input route must stay open while A recovers, got {other:?}"),
+    }
 }

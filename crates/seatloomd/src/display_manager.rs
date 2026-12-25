@@ -530,6 +530,12 @@ impl DisplayManager {
         self.vt_commit = Some(commit);
     }
 
+    /// Attach the managed domain-host ledger so accepted logins register their
+    /// Host scope and logout retires it.
+    pub fn set_domain_hosts(&mut self, hosts: crate::domain::SharedDomainHosts) {
+        self.committer.set_domain_hosts(hosts);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_on_acceptance_revoked(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         self.on_acceptance_revoked = Some(Arc::new(hook));
@@ -6124,6 +6130,188 @@ mod tests {
     }
 
     #[test]
+    fn logout_and_host_channel_eof_interleave_without_lock_inversion_or_rebuild() {
+        use seatloom_domain_host::{ControlChannel, ControlPeer, HostScope, ProcessIdentity};
+
+        use crate::domain;
+        use crate::domain_supervision::DomainHostLaunch;
+        use crate::proc::{process_group, process_start_time};
+        use std::process;
+
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth);
+        enter_desktop(&mut fixture);
+
+        let dir = tempfile::tempdir().expect("supervision dir");
+        let marker = dir.path().join("host-spawn-attempted");
+        let script = dir.path().join("forbidden-rebuild.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .expect("write rebuild marker script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let engine = fixture.engine.clone();
+        let hosts = domain::new_service_with_supervision(
+            Some(domain::self_binding()),
+            Some(DomainHostLaunch {
+                executable: script,
+                display_min: 41_000,
+                display_max: 41_010,
+                attach_timeout: Duration::from_millis(200),
+                stop_timeout: Duration::from_millis(200),
+            }),
+            dir.path().join("host.sock"),
+            Some(engine.clone()),
+        );
+        let pid = process::id();
+        let host_uid = nix::unistd::getuid().as_raw();
+        let start_time = process_start_time(pid).expect("host start time");
+        let group = process_group(pid).expect("host group");
+        let scope = HostScope {
+            login_instance: 1,
+            login_generation: 1,
+            domain: 1,
+            seat: 1,
+            uid: host_uid,
+        };
+        domain::register_login(&hosts, scope).expect("register login scope");
+        let generation = {
+            let mut guard = hosts.lock().expect("domain host lock");
+            guard
+                .start_host_with_renderer(
+                    domain::self_peer(),
+                    1,
+                    ProcessIdentity {
+                        pid,
+                        start_time,
+                        uid: host_uid,
+                        supervised_instance: group,
+                    },
+                    1,
+                )
+                .expect("install current host")
+                .host_generation
+        };
+        let before_authority = hosts
+            .lock()
+            .expect("domain host lock")
+            .authority_view(1)
+            .authority_generation;
+        fixture.manager.set_domain_hosts(hosts.clone());
+
+        // Pause logout after it holds Engine and before it takes Hosts. Host
+        // EOF must then wait on Engine without holding Hosts; the old order
+        // would take Hosts first and deadlock against logout.
+        let logout_holds_engine = Arc::new(std::sync::Barrier::new(2));
+        let release_logout = Arc::new(std::sync::Barrier::new(2));
+        {
+            let held = logout_holds_engine.clone();
+            let release = release_logout.clone();
+            fixture
+                .manager
+                .committer()
+                .set_before_domain_revoke(move || {
+                    held.wait();
+                    release.wait();
+                });
+        }
+        let (logout_tx, logout_rx) = channel();
+        let logout_thread = thread::spawn(move || {
+            fixture.queue_logout();
+            fixture.manager.poll();
+            let _ = logout_tx.send(());
+            fixture
+        });
+        logout_holds_engine.wait();
+
+        let eof_hosts = hosts.clone();
+        let eof_engine = engine.clone();
+        let (eof_tx, eof_rx) = channel();
+        let eof_thread = thread::spawn(move || {
+            let peer = ControlPeer {
+                channel: ControlChannel::Host,
+                pid,
+                start_time,
+                uid: host_uid,
+            };
+            let result = crate::domain::settle_host_channel_eof(
+                &eof_hosts,
+                &eof_engine,
+                peer,
+                Some((1, generation)),
+            );
+            let _ = eof_tx.send(result);
+        });
+        let mut eof_holds_hosts = false;
+        let probe_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < probe_deadline {
+            match hosts.try_lock() {
+                Ok(guard) => {
+                    drop(guard);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    eof_holds_hosts = true;
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("host lock poisoned"),
+            }
+        }
+        release_logout.wait();
+        let eof_result = eof_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("host EOF must return boundedly");
+        logout_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("logout must return boundedly");
+        eof_thread.join().expect("host EOF thread");
+        let fixture = logout_thread.join().expect("logout thread");
+        assert!(
+            !eof_holds_hosts,
+            "Host EOF must wait on Engine before taking Hosts"
+        );
+        assert_eq!(
+            eof_result, None,
+            "after explicit retirement the same old generation must not settle twice"
+        );
+        {
+            let guard = hosts.lock().expect("domain host lock");
+            assert_eq!(
+                guard.authority_view(1).authority_generation,
+                before_authority + 1,
+                "the old generation settles exactly once"
+            );
+            assert!(guard.current_host(1).is_none());
+            assert!(guard.supervisor().scope(1).is_none());
+        }
+        {
+            let engine = fixture.engine.lock().expect("engine lock");
+            assert!(!engine.active_producer_for(1));
+            assert!(
+                matches!(
+                    engine.system().state(),
+                    SeatState::Greeter | SeatState::Retiring
+                ),
+                "logout must leave the Seat out of the revoked domain: {:?}",
+                engine.system().state()
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !marker.exists(),
+            "explicit retirement must not launch a replacement host"
+        );
+    }
+
+    #[test]
     fn paused_logout_keeps_the_active_session_and_authorization_consistent() {
         let auth = FakeAuth::new(vec![AuthDecision::Success {
             identity: identity("alice"),
@@ -6729,6 +6917,11 @@ mod tests {
                     color_space: None,
                     transfer_function: None,
                     transform: None,
+                    host_generation: None,
+                    launch_id: None,
+                    window: None,
+                    view: None,
+                    host_hit_revision: None,
                 }),
                 request_id: 9,
                 generation: 0,
@@ -7031,6 +7224,11 @@ mod tests {
                     color_space: None,
                     transfer_function: None,
                     transform: None,
+                    host_generation: None,
+                    launch_id: None,
+                    window: None,
+                    view: None,
+                    host_hit_revision: None,
                 }),
                 request_id: 9,
                 generation: 0,

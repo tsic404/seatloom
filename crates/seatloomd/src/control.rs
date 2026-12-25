@@ -2,6 +2,11 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use seatloom_domain_host::{
+    Endpoint, HostGeneration, HostWindowFact, LaunchId, LaunchRequest, LaunchSlot,
+    PresentationCommit, SessionBinding, X07,
+};
+
 /// Control-plane requests are local, length-prefixed JSON on a protected
 /// `SOCK_STREAM` socket. Only the configured authority UID may use it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +119,95 @@ pub enum ControlRequest {
     TraceDump,
     InputStatus,
     TrustedInputPoll,
+    /// System supervision reports the real host process it created for a
+    /// live domain. Seatloom verifies the identity before allocating a host
+    /// generation.
+    BindSupervisor {
+        generation: u64,
+    },
+    StartDomainHost {
+        domain: u64,
+        process_pid: u32,
+        process_start_time: u64,
+        process_uid: u32,
+        supervised_instance: u64,
+    },
+    /// Current host generation publishes its Wayland/X11 endpoints and X07
+    /// bridge admission input.
+    PublishDomainEndpoints {
+        domain: u64,
+        host_generation: HostGeneration,
+        endpoints: Vec<Endpoint>,
+        x07: X07,
+    },
+    /// The attached host process reads the generation the daemon allocated.
+    GetHostBinding {
+        domain: u64,
+    },
+    GetHostAppAccess {
+        domain: u64,
+        host_generation: HostGeneration,
+    },
+    ReportWindowFact {
+        fact: HostWindowFact,
+    },
+    DomainRendererLost {
+        domain: u64,
+        host_generation: HostGeneration,
+        renderer_generation: u64,
+    },
+    DomainHostLost {
+        domain: u64,
+        lost_generation: HostGeneration,
+    },
+    RetireDomain {
+        domain: u64,
+        reason: String,
+    },
+    BindSessionRole {
+        binding: SessionBinding,
+    },
+    GetEndpoints {
+        session_instance: u64,
+        login_instance: u64,
+        login_generation: u32,
+        domain: u64,
+    },
+    PrepareLaunch {
+        session_instance: u64,
+        request: LaunchRequest,
+    },
+    ConfirmLaunch {
+        slot: LaunchSlot,
+        process_pid: u32,
+        process_start_time: u64,
+        process_uid: u32,
+        supervised_instance: u64,
+    },
+    RecordPresented {
+        commit: PresentationCommit,
+    },
+    RecordInteractive {
+        launch_id: LaunchId,
+    },
+    GetLaunch {
+        session_instance: u64,
+        login_instance: u64,
+        login_generation: u32,
+        domain: u64,
+        launch_id: LaunchId,
+    },
+    FailLaunch {
+        launch_id: LaunchId,
+        reason: String,
+    },
+    MarkLaunchUnknown {
+        launch_id: LaunchId,
+    },
+    GetBridgeStatus {
+        domain: u64,
+        host_generation: HostGeneration,
+    },
 }
 
 /// One Seat in a batch status response. It carries only the opaque reference,
@@ -184,6 +278,15 @@ pub enum ControlResponse {
     },
     Input {
         enabled: bool,
+    },
+    Host {
+        json: String,
+    },
+    Endpoints {
+        json: String,
+    },
+    Launch {
+        json: String,
     },
     TrustedInput {
         events: Vec<TrustedInputEvent>,

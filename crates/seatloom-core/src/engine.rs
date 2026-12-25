@@ -8,7 +8,7 @@
 //! I/O, so the daemon stays a thin transport layer and these semantics are
 //! testable deterministically.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -49,6 +49,7 @@ pub const SERVER_CAPABILITY: &str = "buffer.v1";
 /// Capability that opts a producer connection into normalized input events.
 pub const INPUT_CAPABILITY: &str = "input.v1";
 pub const MAX_CREDENTIAL_LEN: usize = 4096;
+const MAX_HOST_WINDOW_FACTS: usize = 8;
 
 /// Per-connection plan for one effective-capability change: the outputs the
 /// connection may see and the generations its notification must carry.
@@ -98,16 +99,71 @@ enum FramePhase {
 struct FrameAccept {
     submit: SubmitBuffer,
     snapshot_id: u64,
+    domain: DomainId,
+    host_epoch: u64,
     path: PresentationPath,
     layout_generation: u32,
     device_generation: u32,
     trusted_layer_ids: Vec<u64>,
+    /// Renderer generation that was in force when this frame was accepted.
+    /// A later flip settles this frame's original tickets, but it never proves
+    /// a replacement renderer generation.
+    renderer_generation: u64,
+    /// Non-zero when the frame was admitted through the protected recovery
+    /// entry for this replacement renderer generation.
+    recovery_generation: u64,
+    width: u32,
+    height: u32,
+    /// Authoritative Host window fact this frame matched, if any. The receipt
+    /// carries this record rather than the renderer's submitted labels.
+    host_binding: Option<HostWindowBinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostFrameIdentity {
+    host_generation: [u8; 16],
+    launch_id: [u8; 16],
+    window: u64,
+    view: u64,
+    host_hit_revision: u64,
+}
+
+/// Parse the optional Host window identity a managed producer submits. All
+/// five fields must be present together; a partial identity is malformed.
+fn submitted_host_identity(submit: &SubmitBuffer) -> Result<Option<HostFrameIdentity>, ()> {
+    match (
+        submit.host_generation,
+        submit.launch_id,
+        submit.window,
+        submit.view,
+        submit.host_hit_revision,
+    ) {
+        (None, None, None, None, None) => Ok(None),
+        (
+            Some(host_generation),
+            Some(launch_id),
+            Some(window),
+            Some(view),
+            Some(host_hit_revision),
+        ) => Ok(Some(HostFrameIdentity {
+            host_generation,
+            launch_id,
+            window,
+            view,
+            host_hit_revision,
+        })),
+        _ => Err(()),
+    }
 }
 
 #[derive(Debug, Clone)]
 struct FrameState {
     frame_id: u64,
     snapshot_id: u64,
+    /// Domain and host recovery epoch this frame was accepted under. A late
+    /// flip from an older epoch can never become a new-generation receipt.
+    domain: DomainId,
+    host_epoch: u64,
     output_id: u64,
     output_generation: u32,
     layout_generation: u32,
@@ -122,6 +178,19 @@ struct FrameState {
     phase: FramePhase,
     trusted_layer_ids: Vec<u64>,
     flow: PresentationFlow,
+    renderer_generation: u64,
+    recovery_generation: u64,
+    content_revision: u64,
+    width: u32,
+    height: u32,
+    /// Host-verified window identity carried by the submitted frame. Zero
+    /// values mean the frame had no such binding and cannot prove a first
+    /// window.
+    host_generation: [u8; 16],
+    launch_id: [u8; 16],
+    window: u64,
+    view: u64,
+    host_hit_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +260,10 @@ struct ProducerState {
     connection: u64,
     revoked: bool,
     last_frame_id: u64,
+    /// Renderer instance generation bound to this producer when it activated.
+    /// Every submitted frame is fixed to this value at acceptance; it is never
+    /// re-read from the domain ledger for a later frame on the same instance.
+    renderer_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,7 +362,68 @@ struct RequestedPaths {
     full_system_composition: bool,
 }
 
+/// C-R9 host-replacement state for one domain. `host_generation` is zero
+/// until the replacement host is installed; `proven` becomes true only after
+/// a frame carrying that host generation actually flipped. The old frames
+/// and outputs recorded at loss keep their C-R9 scanout/media obligations
+/// attributable to this domain until the rebuild gate proves them settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostRecovery {
+    host_generation: [u8; 16],
+    proven: bool,
+    recovery_generation: u64,
+    /// Outputs with their actual submission generation that must prove a
+    /// stopped or trustedly replaced scanout before rebuilding.
+    affected_outputs: Vec<(u64, u32)>,
+    affected_snapshots: Vec<u64>,
+    /// Output generations whose old scanout has already been proven stopped
+    /// or replaced, so a later recovery attempt does not re-run the backend
+    /// stop for evidence that is still current.
+    scanout_proven: Vec<(u64, u32)>,
+}
+
+/// Persistent per-domain record of backend submission targets for the current
+/// host epoch. Connection disconnects, missing flips and isolation cannot
+/// erase these settlement obligations.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DomainSettlement {
+    epoch: u64,
+    outputs: BTreeSet<(u64, u32)>,
+    snapshots: BTreeSet<u64>,
+}
+
+/// Attachment and security generations captured when a recovery proof was
+/// admitted. Installation must re-verify the same proof against the current
+/// generations, so a detach, seal or new authorization cannot install a
+/// replacement under old evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRecoveryProof {
+    pub domain: DomainId,
+    pub login_instance: u64,
+    pub login_generation: u32,
+    pub seat: u64,
+    pub uid: u32,
+    pub renderer_generation: u64,
+    pub recovery_generation: u64,
+    pub authorization_generation: u32,
+    pub device_generation: u32,
+    pub pause_generation: u64,
+}
+
+/// Reason a lost domain is not yet safe to rebuild under C-R9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRecoveryError {
+    NotRecovering,
+    NotAttached,
+    InvalidState,
+    EffectsSealed,
+    ScanoutStopUnproven,
+    MediaUnsettled,
+}
+
 /// The Seatloom control plane.
+type FrameSelection = Result<(PresentationPath, Vec<u64>, u64), (Reason, &'static str, bool)>;
+
 pub struct Engine {
     cfg: EngineConfig,
     clock: std::sync::Arc<dyn crate::model::Clock>,
@@ -318,6 +452,27 @@ pub struct Engine {
     quarantined: Vec<QuarantinedBuffer>,
     ledger: TicketLedger,
     system: crate::system::SystemSeat,
+    last_presentation: HashMap<u64, EnginePresentationReceipt>,
+    renderer_generations: HashMap<u64, u64>,
+    renderer_recovery: HashMap<u64, u64>,
+    /// Replacement renderer generation proven by a real full-frame flip for
+    /// one domain. Cleared when the renderer changes again.
+    recovery_presented: HashMap<u64, u64>,
+    /// C-R9 host replacement in progress for a domain whose host was lost,
+    /// including the old frames whose scanout/media obligations must settle
+    /// before a replacement host may be created.
+    host_recovery: HashMap<u64, HostRecovery>,
+    /// Backend submission targets of the current host epoch per domain.
+    domain_settlements: HashMap<u64, DomainSettlement>,
+    /// Current host recovery epoch per domain, bumped when a host is lost so
+    /// old frames can never prove or settle the replacement generation.
+    host_epochs: HashMap<u64, u64>,
+    next_recovery_generation: u64,
+    /// Window facts the current Host observed on its real protocol peers.
+    /// Frames claiming a Host window identity are only bound when they match
+    /// one of these recorded facts.
+    host_window_facts: HashMap<u64, Vec<HostWindowBinding>>,
+    presentation_sequence: u64,
     device_input_deliveries: Vec<DeviceInputDelivery>,
     trusted_challenge_inputs: Vec<DeviceInputDelivery>,
     input_enabled: bool,
@@ -330,6 +485,65 @@ pub struct Engine {
     /// names outside the table). The map is bounded by the table size plus one
     /// bucket, so client-supplied strings cannot grow it.
     capability_refusals: std::collections::BTreeMap<String, u64>,
+}
+
+/// Actual system presentation receipt derived from a confirmed hardware flip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnginePresentationReceipt {
+    pub domain: u64,
+    pub producer_id: u64,
+    pub authorization_generation: u32,
+    pub renderer_generation: u64,
+    pub presentation_sequence: u64,
+    pub frame_id: u64,
+    pub output_id: u64,
+    pub output_generation: u32,
+    /// Layout generation the flipped frame was accepted under, which must
+    /// match the current seat layout at flip time.
+    pub layout_generation: u32,
+    pub presented_at_ns: u64,
+    pub route_generation: u32,
+    pub first_frame_proven: bool,
+    /// Content revision and geometry of the frame the backend actually
+    /// presented. Cross-checked against the host's window fact.
+    pub content_revision: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Host window identity from the frame that actually flipped. Together
+    /// with the geometry and content revision this binds the receipt to one
+    /// verified window rather than any window with similar numbers.
+    pub host_generation: [u8; 16],
+    pub launch_id: [u8; 16],
+    pub window: u64,
+    pub view: u64,
+    pub host_hit_revision: u64,
+}
+
+/// A window fact the Host observed on its real protocol peer. Only facts
+/// recorded from the protected host channel can bind a managed frame to a
+/// window; the renderer's own submission labels never create a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostWindowBinding {
+    pub host_generation: [u8; 16],
+    pub launch_id: [u8; 16],
+    pub window: u64,
+    pub view: u64,
+    pub revision: u64,
+    pub content_revision: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Current system input gate derived from the Seat router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineInputGate {
+    pub domain: Option<u64>,
+    pub producer_id: Option<u64>,
+    pub ordinary_input_open: bool,
+    pub route_generation: u32,
+    pub first_frame_proven: bool,
+    pub presented_frame_id: Option<u64>,
+    pub presentation_sequence: u64,
 }
 
 fn reader_evidence_kind(kind: ConsumerKind) -> EvidenceKind {
@@ -432,6 +646,16 @@ impl Engine {
             quarantined: Vec::new(),
             ledger: TicketLedger::new(),
             system,
+            last_presentation: HashMap::new(),
+            renderer_generations: HashMap::new(),
+            renderer_recovery: HashMap::new(),
+            recovery_presented: HashMap::new(),
+            host_recovery: HashMap::new(),
+            domain_settlements: HashMap::new(),
+            host_epochs: HashMap::new(),
+            next_recovery_generation: 1,
+            host_window_facts: HashMap::new(),
+            presentation_sequence: 0,
             device_input_deliveries: Vec::new(),
             trusted_challenge_inputs: Vec::new(),
             input_enabled: false,
@@ -687,6 +911,612 @@ impl Engine {
         self.session_enable_epoch
     }
 
+    /// The last frame the system actually confirmed from hardware flip
+    /// evidence for one domain. A caller cannot make this proof true by
+    /// reporting a boolean.
+    pub fn last_presentation(&self, domain: u64) -> Option<EnginePresentationReceipt> {
+        self.last_presentation.get(&domain).copied()
+    }
+
+    /// Current ordinary input gate read from the real Seat router for one
+    /// domain. The presented frame and sequence remain those of this domain.
+    pub fn input_gate(&self, domain: u64) -> EngineInputGate {
+        let active = self.system.active_route_producer();
+        let receipt = self.last_presentation.get(&domain).copied();
+        EngineInputGate {
+            domain: active.map(|(domain, _)| domain),
+            producer_id: active.map(|(_, producer)| producer),
+            ordinary_input_open: active.is_some_and(|(active_domain, _)| active_domain == domain),
+            route_generation: self.system.route_generation(),
+            first_frame_proven: self.system.first_frame_proven(),
+            presented_frame_id: receipt.map(|receipt| receipt.frame_id),
+            presentation_sequence: receipt.map_or(0, |receipt| receipt.presentation_sequence),
+        }
+    }
+
+    /// A renderer loss withdraws candidate rights and the ordinary route only
+    /// for the affected domain, after the system confirms the new renderer
+    /// generation. The host ledger keeps the same host generation and
+    /// endpoints; trusted layers and other domains stay untouched.
+    pub fn renderer_lost(&mut self, domain: DomainId, new_renderer_generation: u64) {
+        self.renderer_generations
+            .insert(domain, new_renderer_generation);
+        self.recovery_presented.remove(&domain);
+        if new_renderer_generation != 0 {
+            self.renderer_recovery
+                .insert(domain, new_renderer_generation);
+        }
+        // The lost renderer instance is separated from its replacement. Its
+        // already active producer connection can no longer submit frames or
+        // claim the replacement generation; a fresh instance must activate.
+        if let Some(state) = self.domains.get_mut(&domain) {
+            if let Some(producer_id) = state.active_producer.take() {
+                if let Some(producer) = self.producers.get_mut(&producer_id) {
+                    producer.revoked = true;
+                }
+            }
+        }
+        self.system.withdraw_candidates(domain);
+        self.system.seal_domain_route(domain);
+        self.last_presentation.remove(&domain);
+    }
+
+    /// A lost domain host is a C-R9 failure of its whole domain: the engine
+    /// withdraws candidate rights, seals the ordinary route and stops
+    /// admitting frames or new producer activations for that domain until a
+    /// replacement host generation, endpoint publication and launch are
+    /// proven again. Other domains stay live.
+    pub fn host_lost(&mut self, domain: DomainId) {
+        // Take the persistent per-domain submission ledger for this host
+        // epoch before clearing producer bindings. Connection disconnects,
+        // missing flips and isolation never erase these obligations.
+        let lost_epoch = self.current_host_epoch(domain);
+        let settlement = self
+            .domain_settlements
+            .remove(&domain)
+            .filter(|settlement| settlement.epoch == lost_epoch)
+            .unwrap_or_default();
+        let mut affected_snapshots: Vec<u64> = settlement.snapshots.iter().copied().collect();
+        let mut affected_outputs: Vec<(u64, u32)> = settlement.outputs.iter().copied().collect();
+        let domain_connections: Vec<u64> = self
+            .producers
+            .values()
+            .filter(|producer| producer.domain == domain)
+            .map(|producer| producer.connection)
+            .collect();
+        if let Some(receipt) = self.last_presentation.get(&domain) {
+            affected_outputs.push((receipt.output_id, receipt.output_generation));
+        }
+        for connection in domain_connections {
+            let frames: Vec<(u64, u64, u64, u32, FramePhase)> = self
+                .connections
+                .get(&connection)
+                .map(|conn| {
+                    conn.frames
+                        .values()
+                        .map(|frame| {
+                            (
+                                frame.frame_id,
+                                frame.snapshot_id,
+                                frame.output_id,
+                                frame.output_generation,
+                                frame.phase,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (frame_id, snapshot_id, output_id, output_generation, phase) in frames {
+                match phase {
+                    // A frame that never reached the backend has no media
+                    // obligation to wait for; discard it and release its
+                    // open tickets against the old account.
+                    FramePhase::Accepted => {
+                        let _ =
+                            self.discard_frame(connection, frame_id, DiscardReason::Revoked, None);
+                    }
+                    // Frames already handed to the backend keep their reader
+                    // tickets intact so a late completion can settle only the
+                    // original account, while the storage stays isolated and
+                    // can never become reusable or prove the replacement.
+                    FramePhase::Executing | FramePhase::Presented => {
+                        affected_snapshots.push(snapshot_id);
+                        affected_outputs.push((output_id, output_generation));
+                        let _ = self.ledger.isolate_frame(snapshot_id);
+                    }
+                }
+            }
+        }
+        for snapshot in &affected_snapshots {
+            let _ = self.ledger.isolate_frame(*snapshot);
+        }
+        affected_snapshots.sort_unstable();
+        affected_snapshots.dedup();
+        affected_outputs.sort_unstable();
+        affected_outputs.dedup();
+        // Start the next host epoch so no old frame can become a receipt for
+        // the replacement generation.
+        self.host_epochs.insert(domain, lost_epoch.wrapping_add(1));
+        self.system.withdraw_candidates(domain);
+        self.system.seal_domain_route(domain);
+        self.last_presentation.remove(&domain);
+        self.renderer_recovery.remove(&domain);
+        self.recovery_presented.remove(&domain);
+        self.host_window_facts.remove(&domain);
+        let recovery_generation = self.next_recovery_generation;
+        self.next_recovery_generation = self.next_recovery_generation.wrapping_add(1);
+        self.host_recovery.insert(
+            domain,
+            HostRecovery {
+                host_generation: [0u8; 16],
+                proven: false,
+                recovery_generation,
+                affected_outputs,
+                affected_snapshots,
+                scanout_proven: Vec::new(),
+            },
+        );
+        if let Some(state) = self.domains.get_mut(&domain) {
+            state.active_producer = None;
+        }
+        self.connection_producers_clear(domain);
+    }
+
+    /// Current Renderer generation the system binds into any newly created
+    /// host generation. A host installed after a Renderer replacement must
+    /// use this generation, not a fresh ledger-local counter.
+    pub fn renderer_generation_for(&self, domain: DomainId) -> u64 {
+        self.renderer_generations.get(&domain).copied().unwrap_or(1)
+    }
+
+    fn current_host_epoch(&self, domain: DomainId) -> u64 {
+        self.host_epochs.get(&domain).copied().unwrap_or(0)
+    }
+
+    fn note_backend_submission(
+        &mut self,
+        domain: DomainId,
+        snapshot_id: u64,
+        output_id: u64,
+        output_generation: u32,
+    ) {
+        let epoch = self.current_host_epoch(domain);
+        let settlement = self.domain_settlements.entry(domain).or_default();
+        if settlement.epoch != epoch {
+            *settlement = DomainSettlement {
+                epoch,
+                ..DomainSettlement::default()
+            };
+        }
+        settlement.outputs.insert((output_id, output_generation));
+        settlement.snapshots.insert(snapshot_id);
+    }
+
+    fn note_snapshot_settled(&mut self, snapshot_id: u64) {
+        for settlement in self.domain_settlements.values_mut() {
+            settlement.snapshots.remove(&snapshot_id);
+        }
+    }
+
+    fn host_recovery_attachment(
+        &self,
+        domain: DomainId,
+        login_instance: u64,
+        login_generation: u32,
+        seat: u64,
+        uid: u32,
+    ) -> Result<u32, HostRecoveryError> {
+        let Some(login) = self.logins.get(&login_instance) else {
+            return Err(HostRecoveryError::NotAttached);
+        };
+        if login.domain != domain
+            || login.login_generation != login_generation
+            || login.seat != seat
+            || login.uid != uid
+        {
+            return Err(HostRecoveryError::NotAttached);
+        }
+        let Some(domain_state) = self.domains.get(&domain) else {
+            return Err(HostRecoveryError::NotAttached);
+        };
+        if domain_state.login_instance != login_instance
+            || domain_state.seat != seat
+            || !self.login_is_authorized(login_instance, domain)
+            || self.authorization_deadline_expired(domain)
+        {
+            return Err(HostRecoveryError::NotAttached);
+        }
+        Ok(domain_state.authorization_generation)
+    }
+
+    /// C-R9 rebuild gate for a lost domain host. A replacement may only be
+    /// created while the login/seat is still current and attached, every
+    /// affected output has an actual scanout stop (or proven trusted
+    /// replacement) and the old domain's media obligations are settled.
+    /// Unsettled media keeps the old frames isolated and refuses the rebuild.
+    /// Returns the attachment and security proof the installation must
+    /// re-verify against the current generations.
+    pub fn prepare_host_recovery(
+        &mut self,
+        domain: DomainId,
+        login_instance: u64,
+        login_generation: u32,
+        seat: u64,
+        uid: u32,
+    ) -> Result<HostRecoveryProof, HostRecoveryError> {
+        let Some(recovery) = self.host_recovery.get(&domain).cloned() else {
+            return Err(HostRecoveryError::NotRecovering);
+        };
+        let authorization_generation =
+            self.host_recovery_attachment(domain, login_instance, login_generation, seat, uid)?;
+        if self.system.lifecycle().effects_sealed() {
+            return Err(HostRecoveryError::EffectsSealed);
+        }
+        if !matches!(
+            self.system.state(),
+            crate::lifecycle::SeatState::Preparing
+                | crate::lifecycle::SeatState::Desktop
+                | crate::lifecycle::SeatState::Recovering
+                | crate::lifecycle::SeatState::Locked
+        ) {
+            return Err(HostRecoveryError::InvalidState);
+        }
+        let affected = recovery.affected_snapshots.clone();
+        let mut proven_outputs = recovery.scanout_proven.clone();
+        for (output_id, output_generation) in &recovery.affected_outputs {
+            if !proven_outputs.contains(&(*output_id, *output_generation)) {
+                let trusted_replacement = self
+                    .system
+                    .trusted_coverage_proven(*output_id, *output_generation);
+                if !trusted_replacement {
+                    let evidence = self
+                        .stop_output_scanout_for_recovery(*output_id, *output_generation)
+                        .map_err(|_| HostRecoveryError::ScanoutStopUnproven)?;
+                    if evidence.output_id != *output_id
+                        || evidence.output_generation != *output_generation
+                        || evidence.crtc_active
+                    {
+                        return Err(HostRecoveryError::ScanoutStopUnproven);
+                    }
+                }
+                proven_outputs.push((*output_id, *output_generation));
+            }
+            // Scanout stop or trusted replacement settles the old scanout
+            // reader for snapshots on this output. Media readers remain for
+            // the separate closure check below.
+            for snapshot in &affected {
+                if self.ledger.frame(*snapshot).is_some_and(|frame| {
+                    frame.meta.output_id == *output_id
+                        && frame.meta.output_generation == *output_generation
+                }) {
+                    self.ledger.quarantine_scanout(*snapshot);
+                }
+            }
+        }
+        if let Some(stored) = self.host_recovery.get_mut(&domain) {
+            stored.scanout_proven = proven_outputs;
+        }
+        for snapshot in &recovery.affected_snapshots {
+            if let Some(frame) = self.ledger.frame(*snapshot) {
+                if frame.tickets.iter().any(|ticket| {
+                    ticket.consumer_kind != ConsumerKind::Scanout
+                        && ticket.status != TicketStatus::Released
+                }) {
+                    return Err(HostRecoveryError::MediaUnsettled);
+                }
+            }
+        }
+        let lifecycle = self.system.lifecycle();
+        Ok(HostRecoveryProof {
+            domain,
+            login_instance,
+            login_generation,
+            seat,
+            uid,
+            renderer_generation: self.renderer_generation_for(domain),
+            recovery_generation: recovery.recovery_generation,
+            authorization_generation,
+            device_generation: lifecycle.device_generation(),
+            pause_generation: lifecycle.pause_generation(),
+        })
+    }
+
+    /// Re-verify a recovery proof against the current attachment and
+    /// security-surface generations immediately before installing the
+    /// replacement host. A seal, detach, revocation or device generation
+    /// change after `prepare_host_recovery` refuses the installation.
+    pub fn confirm_host_recovery_install(
+        &self,
+        domain: DomainId,
+        proof: &HostRecoveryProof,
+    ) -> Result<(), HostRecoveryError> {
+        if proof.domain != domain {
+            return Err(HostRecoveryError::InvalidState);
+        }
+        let Some(recovery) = self.host_recovery.get(&domain) else {
+            return Err(HostRecoveryError::NotRecovering);
+        };
+        if recovery.recovery_generation != proof.recovery_generation
+            || recovery.host_generation != [0u8; 16]
+        {
+            return Err(HostRecoveryError::InvalidState);
+        }
+        let authorization_generation = self.host_recovery_attachment(
+            domain,
+            proof.login_instance,
+            proof.login_generation,
+            proof.seat,
+            proof.uid,
+        )?;
+        let lifecycle = self.system.lifecycle();
+        if lifecycle.effects_sealed() {
+            return Err(HostRecoveryError::EffectsSealed);
+        }
+        if !matches!(
+            self.system.state(),
+            crate::lifecycle::SeatState::Preparing
+                | crate::lifecycle::SeatState::Desktop
+                | crate::lifecycle::SeatState::Recovering
+                | crate::lifecycle::SeatState::Locked
+        ) {
+            return Err(HostRecoveryError::InvalidState);
+        }
+        if authorization_generation != proof.authorization_generation
+            || lifecycle.device_generation() != proof.device_generation
+            || lifecycle.pause_generation() != proof.pause_generation
+            || self.renderer_generation_for(domain) != proof.renderer_generation
+        {
+            return Err(HostRecoveryError::NotAttached);
+        }
+        Ok(())
+    }
+
+    fn stop_output_scanout_for_recovery(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+    ) -> Result<crate::backend::ScanoutStopEvidence, crate::backend::BackendError> {
+        self.backend
+            .lock()
+            .expect("backend lock")
+            .stop_scanout(output_id, output_generation)
+    }
+
+    /// Clear the producer bindings of a domain whose host retired. The
+    /// connections themselves are closed by the daemon; this only makes sure
+    /// an already disconnected host producer cannot keep an active route.
+    fn connection_producers_clear(&mut self, domain: DomainId) {
+        let revoked: Vec<u64> = self
+            .producers
+            .iter()
+            .filter(|(_, producer)| producer.domain == domain)
+            .map(|(producer_id, _)| *producer_id)
+            .collect();
+        for producer_id in revoked {
+            if let Some(producer) = self.producers.remove(&producer_id) {
+                if let Some(connection) = self.connections.get_mut(&producer.connection) {
+                    connection.producer_id = None;
+                    connection.phase = Phase::Revoked;
+                }
+            }
+        }
+    }
+
+    /// Whether a replacement renderer generation is still proving its first
+    /// full frame for this domain. Only a full-frame replay may pass the
+    /// protected recovery admission while ordinary candidates stay withdrawn.
+    pub fn renderer_recovery_pending(&self, domain: DomainId) -> Option<u64> {
+        let pending = *self.renderer_recovery.get(&domain)?;
+        (self.renderer_generations.get(&domain) == Some(&pending)).then_some(pending)
+    }
+
+    /// The replacement renderer generation proven by a real full-frame flip
+    /// for this domain, only while it is still the current generation.
+    pub fn proven_recovery_generation(&self, domain: DomainId) -> Option<u64> {
+        let presented = *self.recovery_presented.get(&domain)?;
+        (self.renderer_generations.get(&domain) == Some(&presented)
+            && self.renderer_recovery_pending(domain) == Some(presented))
+        .then_some(presented)
+    }
+
+    /// A replacement renderer proved a full frame matching the host hit
+    /// geometry: reopen the candidate gate and ordinary route for this
+    /// domain's current active producer only while the seat remains in the
+    /// ordinary desktop state.
+    pub fn reopen_after_renderer_recovery(
+        &mut self,
+        domain: DomainId,
+        renderer_generation: u64,
+        frame_revision: u64,
+        host_hit_revision: u64,
+    ) -> bool {
+        if !self.can_reopen_after_renderer_recovery(
+            domain,
+            renderer_generation,
+            frame_revision,
+            host_hit_revision,
+        ) {
+            return false;
+        }
+        let Some(state) = self.domains.get(&domain) else {
+            return false;
+        };
+        let Some(producer_id) = state.active_producer else {
+            return false;
+        };
+        let authorization_generation = state.authorization_generation;
+        self.renderer_recovery.remove(&domain);
+        self.recovery_presented.remove(&domain);
+        self.host_recovery.remove(&domain);
+        self.system.reopen_candidate_rights(domain);
+        self.system
+            .reopen_normal_route(domain, producer_id, authorization_generation);
+        true
+    }
+
+    /// A replacement host generation was installed for a domain whose host
+    /// was lost. Only that generation's own full frame may enter the C-R9
+    /// recovery admission while ordinary candidates remain withdrawn.
+    pub fn host_replacement_started(&mut self, domain: DomainId, host_generation: [u8; 16]) {
+        if host_generation == [0u8; 16] {
+            return;
+        }
+        if let Some(recovery) = self.host_recovery.get_mut(&domain) {
+            recovery.host_generation = host_generation;
+            recovery.proven = false;
+        }
+    }
+
+    /// Expected replacement host generation while the domain is in C-R9
+    /// recovery; zero means no replacement has been installed yet.
+    pub fn host_recovery_pending(&self, domain: DomainId) -> Option<[u8; 16]> {
+        self.host_recovery
+            .get(&domain)
+            .map(|recovery| recovery.host_generation)
+    }
+
+    /// Whether the replacement host's own frame has actually flipped and can
+    /// reopen the ordinary route for this domain.
+    pub fn can_reopen_after_host_recovery(
+        &self,
+        domain: DomainId,
+        host_generation: [u8; 16],
+        frame_revision: u64,
+        host_hit_revision: u64,
+    ) -> bool {
+        let Some(recovery) = self.host_recovery.get(&domain) else {
+            return false;
+        };
+        if !recovery.proven
+            || recovery.host_generation == [0u8; 16]
+            || recovery.host_generation != host_generation
+        {
+            return false;
+        }
+        if self.system.state() != crate::lifecycle::SeatState::Desktop {
+            return false;
+        }
+        if frame_revision == 0 || frame_revision != host_hit_revision {
+            return false;
+        }
+        let Some(last) = self.last_presentation.get(&domain) else {
+            return false;
+        };
+        if last.domain != domain
+            || last.host_generation != host_generation
+            || last.host_hit_revision != host_hit_revision
+            || last.renderer_generation != self.renderer_generation_for(domain)
+        {
+            return false;
+        }
+        self.renderer_recovery_pending(domain).is_none()
+    }
+
+    /// Reopen candidate rights and the ordinary route after the replacement
+    /// host generation's own frame was actually presented and matched the
+    /// host hit geometry. A locked seat stays closed.
+    pub fn reopen_after_host_recovery(
+        &mut self,
+        domain: DomainId,
+        host_generation: [u8; 16],
+        frame_revision: u64,
+        host_hit_revision: u64,
+    ) -> bool {
+        if !self.can_reopen_after_host_recovery(
+            domain,
+            host_generation,
+            frame_revision,
+            host_hit_revision,
+        ) {
+            return false;
+        }
+        let Some(state) = self.domains.get(&domain) else {
+            return false;
+        };
+        let Some(producer_id) = state.active_producer else {
+            return false;
+        };
+        let authorization_generation = state.authorization_generation;
+        self.host_recovery.remove(&domain);
+        self.system.reopen_candidate_rights(domain);
+        self.system
+            .reopen_normal_route(domain, producer_id, authorization_generation);
+        true
+    }
+
+    /// Same checks as recovery without changing the gates, so the host ledger
+    /// can be reopened only after both ledgers agree.
+    pub fn can_reopen_after_renderer_recovery(
+        &self,
+        domain: DomainId,
+        renderer_generation: u64,
+        frame_revision: u64,
+        host_hit_revision: u64,
+    ) -> bool {
+        if self.renderer_recovery_pending(domain) != Some(renderer_generation) {
+            return false;
+        }
+        if self.proven_recovery_generation(domain) != Some(renderer_generation) {
+            return false;
+        }
+        if self.renderer_generations.get(&domain).copied() != Some(renderer_generation) {
+            return false;
+        }
+        if self.system.state() != crate::lifecycle::SeatState::Desktop {
+            return false;
+        }
+        if frame_revision == 0 || frame_revision != host_hit_revision {
+            return false;
+        }
+        let Some(state) = self.domains.get(&domain) else {
+            return false;
+        };
+        let Some(producer_id) = state.active_producer else {
+            return false;
+        };
+        !self
+            .producers
+            .get(&producer_id)
+            .is_none_or(|producer| producer.revoked)
+    }
+
+    pub fn has_domain(&self, domain: DomainId) -> bool {
+        self.domains.contains_key(&domain)
+    }
+
+    /// Record a Host-observed window fact from the protected host channel.
+    /// Later facts for the same window replace the earlier revision; the
+    /// per-domain record is bounded by the number of live windows a first-window
+    /// proof can correlate with.
+    pub fn record_host_window_fact(&mut self, domain: DomainId, fact: HostWindowBinding) {
+        let facts = self.host_window_facts.entry(domain).or_default();
+        if let Some(existing) = facts.iter_mut().find(|existing| {
+            existing.launch_id == fact.launch_id
+                && existing.window == fact.window
+                && existing.view == fact.view
+        }) {
+            *existing = fact;
+        } else {
+            if facts.len() >= MAX_HOST_WINDOW_FACTS {
+                facts.remove(0);
+            }
+            facts.push(fact);
+        }
+    }
+
+    /// Window facts recorded for one domain, in arrival order.
+    pub fn host_window_facts(&self, domain: DomainId) -> &[HostWindowBinding] {
+        self.host_window_facts
+            .get(&domain)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Actual layout generation in force for the seat.
+    pub fn layout_generation(&self) -> u32 {
+        self.seat.layout_generation
+    }
+
     /// Record whether the daemon attached a working device input source.
     /// Control status exposes this so a degraded `--input auto` start is
     /// observable instead of living only in a log line.
@@ -881,7 +1711,7 @@ impl Engine {
             .map(|frame| frame.snapshot_id)
             .collect();
         for snapshot in snapshots {
-            self.ledger.quarantine_frame(snapshot);
+            self.ledger.quarantine_scanout(snapshot);
         }
     }
 
@@ -1592,6 +2422,12 @@ impl Engine {
                 authorization_generation: 1,
             },
         );
+        self.renderer_generations.insert(grant.domain, 1);
+        self.renderer_recovery.remove(&grant.domain);
+        self.recovery_presented.remove(&grant.domain);
+        self.host_window_facts.remove(&grant.domain);
+        self.last_presentation.remove(&grant.domain);
+        self.host_recovery.remove(&grant.domain);
         Ok(())
     }
 
@@ -1657,6 +2493,7 @@ impl Engine {
         let _ = self.revoke_domain(domain, seatloom_protocol::Reason::Unavailable);
         self.domains.remove(&domain);
         self.authorization_deadlines.remove(&domain);
+        self.host_recovery.remove(&domain);
         self.system.abandon_authorization();
     }
 
@@ -1680,6 +2517,7 @@ impl Engine {
         self.logins.remove(&login_instance);
         self.domains.remove(&domain);
         self.authorization_deadlines.remove(&domain);
+        self.host_recovery.remove(&domain);
     }
 
     /// A rejected credential returns to the Greeter with a fresh challenge.
@@ -1752,6 +2590,11 @@ impl Engine {
             issued_at_ns: issued_at,
             expires_at_ns: issued_at + ttl,
             nonce,
+            renderer_generation: self
+                .renderer_generations
+                .get(&request.domain)
+                .copied()
+                .unwrap_or(0),
         };
         self.signer
             .issue(&claims)
@@ -1766,6 +2609,9 @@ impl Engine {
         reason: Reason,
     ) -> Result<Vec<DeliveredEvents>, ControlError> {
         self.authorization_deadlines.remove(&domain);
+        self.host_recovery.remove(&domain);
+        self.domain_settlements.remove(&domain);
+        self.host_epochs.remove(&domain);
         let Some(domain_state) = self.domains.get_mut(&domain) else {
             return Err(ControlError::Unavailable);
         };
@@ -1776,6 +2622,9 @@ impl Engine {
         self.next_barrier_id += 1;
         // Revocation seals new ordinary input before any old ticket settles.
         self.system.seal_input();
+        self.system.withdraw_candidates(domain);
+        self.recovery_presented.remove(&domain);
+        self.host_window_facts.remove(&domain);
         let Some(producer_id) = producer_id else {
             return Ok(Vec::new());
         };
@@ -1946,6 +2795,11 @@ impl Engine {
         else {
             return Vec::new();
         };
+        if all_readers_released {
+            // No media obligation remains for this snapshot; the output
+            // target stays in the settlement ledger until the host epoch ends.
+            self.note_snapshot_settled(snapshot);
+        }
         let Some((connection, wire_frame_id)) = self.find_frame_by_snapshot(snapshot) else {
             return Vec::new();
         };
@@ -2293,6 +3147,20 @@ impl Engine {
         if !(peer_ok && login_ok && domain_ok && role_ok && proof_ok) {
             return self.unavailable_credential(connection);
         }
+        // A managed replacement must prove the current non-zero renderer
+        // generation before it may take the domain's producer slot. An old
+        // or unbound credential must not occupy the sole slot and block the
+        // legitimate replacement from activating.
+        let current_renderer_generation = self
+            .renderer_generations
+            .get(&claims.domain)
+            .copied()
+            .unwrap_or(0);
+        if claims.renderer_generation == 0
+            || claims.renderer_generation != current_renderer_generation
+        {
+            return self.unavailable_credential(connection);
+        }
         let authorization_generation = self
             .domains
             .get(&claims.domain)
@@ -2310,6 +3178,7 @@ impl Engine {
                 connection,
                 revoked: false,
                 last_frame_id: 0,
+                renderer_generation: claims.renderer_generation,
             },
         );
         if let Some(domain) = self.domains.get_mut(&claims.domain) {
@@ -2819,6 +3688,7 @@ impl Engine {
                 }
             }
         }
+        let mut host_binding: Option<HostWindowBinding> = None;
         let validated: Result<(), (Reason, &'static str)> = {
             let Some(conn) = self.connections.get(&connection) else {
                 return HandleOutcome {
@@ -2895,6 +3765,36 @@ impl Engine {
                 if conn.queue.len() >= self.cfg.frame_queue_limit {
                     return Err((Reason::Backpressure, "queue full"));
                 }
+                match submitted_host_identity(&submit) {
+                    Err(()) => {
+                        return Err((Reason::Invalid, "incomplete host window identity"));
+                    }
+                    Ok(None) => {}
+                    Ok(Some(identity)) => {
+                        let matched =
+                            self.host_window_facts
+                                .get(&producer.domain)
+                                .and_then(|facts| {
+                                    facts.iter().find(|fact| {
+                                        fact.host_generation == identity.host_generation
+                                            && fact.launch_id == identity.launch_id
+                                            && fact.window == identity.window
+                                            && fact.view == identity.view
+                                            && fact.revision == identity.host_hit_revision
+                                            && fact.content_revision == submit.content_revision
+                                            && fact.width == buffer.descriptor.width
+                                            && fact.height == buffer.descriptor.height
+                                    })
+                                });
+                        let Some(matched) = matched else {
+                            return Err((
+                                Reason::Invalid,
+                                "host window identity was not observed by the host",
+                            ));
+                        };
+                        host_binding = Some(*matched);
+                    }
+                }
                 Ok(())
             })()
         };
@@ -2909,12 +3809,13 @@ impl Engine {
                 .unwrap_or(0);
             // Path selection and the end-point write gate run for the current
             // output generation and frame before the backend sees anything.
-            let (path, trusted_layer_ids) = match self.select_frame_path(
+            let (path, trusted_layer_ids, recovery_generation) = match self.select_frame_path(
                 connection,
                 &submit,
                 descriptor_width,
                 descriptor_height,
                 acquire_ready,
+                host_binding,
             ) {
                 Ok(selected) => selected,
                 Err((reason, detail, isolate)) => {
@@ -2928,6 +3829,21 @@ impl Engine {
             self.next_snapshot_id += 1;
             let layout_generation = self.seat.layout_generation;
             let device_generation = self.system.device_generation();
+            let renderer_generation = self
+                .connections
+                .get(&connection)
+                .and_then(|conn| conn.producer_id)
+                .and_then(|producer_id| self.producers.get(&producer_id))
+                .map(|producer| producer.renderer_generation)
+                .unwrap_or(0);
+            let producer_domain = self
+                .connections
+                .get(&connection)
+                .and_then(|conn| conn.producer_id)
+                .and_then(|producer_id| self.producers.get(&producer_id))
+                .map(|producer| producer.domain)
+                .unwrap_or(0);
+            let host_epoch = self.current_host_epoch(producer_domain);
             let output_id = submit.output_id;
             let output_generation = submit.output_generation;
             let buffer_id = submit.buffer_id;
@@ -2965,10 +3881,17 @@ impl Engine {
                 FrameAccept {
                     submit,
                     snapshot_id,
+                    domain: producer_domain,
+                    host_epoch,
                     path,
                     layout_generation,
                     device_generation,
                     trusted_layer_ids: trusted_layer_ids.clone(),
+                    renderer_generation,
+                    recovery_generation,
+                    width: descriptor_width,
+                    height: descriptor_height,
+                    host_binding,
                 },
             );
             let mut actual_path = path;
@@ -2989,6 +3912,15 @@ impl Engine {
                 trusted_layer_ids,
                 trusted_layers,
             };
+            // The persistent settlement ledger records the real backend
+            // submission target before the backend can observe storage, so a
+            // missing flip or later producer disconnect cannot erase it.
+            self.note_backend_submission(
+                producer_domain,
+                snapshot_id,
+                output_id,
+                output_generation,
+            );
             let mut decision = match self.submit_to_backend(connection, buffer_id, &backend_frame) {
                 Some(decision) => decision,
                 None => {
@@ -3180,10 +4112,17 @@ impl Engine {
         let FrameAccept {
             submit,
             snapshot_id,
+            domain,
+            host_epoch,
             path,
             layout_generation,
             device_generation,
             trusted_layer_ids,
+            renderer_generation,
+            recovery_generation,
+            width,
+            height,
+            host_binding,
         } = accept;
         let producer_id = self
             .connections
@@ -3270,6 +4209,8 @@ impl Engine {
             FrameState {
                 frame_id: submit.frame_id,
                 snapshot_id,
+                domain,
+                host_epoch,
                 output_id: submit.output_id,
                 output_generation: submit.output_generation,
                 layout_generation,
@@ -3283,6 +4224,16 @@ impl Engine {
                 phase: FramePhase::Accepted,
                 trusted_layer_ids,
                 flow,
+                renderer_generation,
+                recovery_generation,
+                content_revision: submit.content_revision,
+                width,
+                height,
+                host_generation: host_binding.map_or([0u8; 16], |fact| fact.host_generation),
+                launch_id: host_binding.map_or([0u8; 16], |fact| fact.launch_id),
+                window: host_binding.map_or(0, |fact| fact.window),
+                view: host_binding.map_or(0, |fact| fact.view),
+                host_hit_revision: host_binding.map_or(0, |fact| fact.revision),
             },
         );
         conn.outstanding
@@ -3427,7 +4378,8 @@ impl Engine {
         width: u32,
         height: u32,
         acquire_ready: bool,
-    ) -> Result<(PresentationPath, Vec<u64>), (Reason, &'static str, bool)> {
+        host_binding: Option<HostWindowBinding>,
+    ) -> FrameSelection {
         let Some(conn) = self.connections.get(&connection) else {
             return Err((Reason::Unavailable, "connection gone", false));
         };
@@ -3465,6 +4417,7 @@ impl Engine {
         let producer = conn
             .producer_id
             .and_then(|id| self.producers.get(&id).map(|producer| (id, producer)));
+        let frame_domain = producer.map_or(0, |(_, producer)| producer.domain);
         let authorization_valid = conn.phase == Phase::Active
             && producer.is_some_and(|(id, producer)| {
                 !producer.revoked
@@ -3509,13 +4462,71 @@ impl Engine {
         };
         match select_path(&caps, formats, &candidate) {
             Ok(path) => {
-                if let Err(err) =
-                    self.system
-                        .admit_frame(submit.output_id, submit.output_generation, path)
-                {
+                let recovery_generation = self.renderer_recovery_pending(frame_domain);
+                let host_recovery_admission = recovery_generation.is_none()
+                    && self.host_recovery_pending(frame_domain).is_some();
+                let admission = match recovery_generation {
+                    Some(expected) => self.system.admit_recovery_frame(
+                        submit.output_id,
+                        submit.output_generation,
+                        path,
+                        &crate::system::RecoveryFrameFacts {
+                            expected_renderer_generation: expected,
+                            frame_renderer_generation: producer
+                                .map_or(0, |(_, producer)| producer.renderer_generation),
+                            source_authorized: authorization_valid,
+                            full_coverage: candidate.width == caps.width
+                                && candidate.height == caps.height
+                                && candidate.width > 0
+                                && crate::presentation::damage_covers_full_frame(
+                                    candidate.width,
+                                    candidate.height,
+                                    &candidate.damage,
+                                ),
+                        },
+                    ),
+                    None => {
+                        if let Some(expected_host_generation) =
+                            self.host_recovery_pending(frame_domain)
+                        {
+                            let full_coverage = candidate.width == caps.width
+                                && candidate.height == caps.height
+                                && candidate.width > 0
+                                && crate::presentation::damage_covers_full_frame(
+                                    candidate.width,
+                                    candidate.height,
+                                    &candidate.damage,
+                                );
+                            self.system.admit_host_recovery_frame(
+                                submit.output_id,
+                                submit.output_generation,
+                                path,
+                                &crate::system::HostRecoveryFrameFacts {
+                                    expected_host_generation,
+                                    frame_host_generation: host_binding
+                                        .map(|fact| fact.host_generation)
+                                        .unwrap_or([0u8; 16]),
+                                    source_authorized: authorization_valid,
+                                    full_coverage,
+                                },
+                            )
+                        } else {
+                            self.system.admit_frame(
+                                submit.output_id,
+                                submit.output_generation,
+                                path,
+                                frame_domain,
+                            )
+                        }
+                    }
+                };
+                if let Err(err) = admission {
                     let detail = match err {
                         crate::write_gate::WriteGateError::OutputQuarantined => {
                             "output generation is quarantined"
+                        }
+                        crate::write_gate::WriteGateError::CandidateRevoked => {
+                            "ordinary candidate gate is withdrawn"
                         }
                         crate::write_gate::WriteGateError::TrustedDirectScanout => {
                             "trusted UI requires composition"
@@ -3530,11 +4541,14 @@ impl Engine {
                             "trusted coverage unproven"
                         }
                     };
-                    let isolate =
-                        !matches!(err, crate::write_gate::WriteGateError::OutputQuarantined);
+                    // A frame that does not meet the C-R9 replacement-host
+                    // admission is refused without quarantining the output;
+                    // the replacement host's own full frame can still recover.
+                    let isolate = !host_recovery_admission
+                        && !matches!(err, crate::write_gate::WriteGateError::OutputQuarantined);
                     return Err((Reason::Unavailable, detail, isolate));
                 }
-                Ok((path, layer_ids))
+                Ok((path, layer_ids, recovery_generation.unwrap_or(0)))
             }
             Err(failure) => Err((
                 failure.reason(),
@@ -3622,12 +4636,36 @@ impl Engine {
         let layout_matches = frame.layout_generation == self.seat.layout_generation;
         let device_matches = frame.device_generation == self.system.device_generation();
         let trusted = self.system.trusted_requirement(frame.output_id);
+        let facts = self.route_facts(connection);
+        let current_host_epoch = self.current_host_epoch(frame.domain);
+        let current_renderer_generation = self
+            .renderer_generations
+            .get(&facts.domain)
+            .copied()
+            .unwrap_or(0);
+        let producer_renderer_generation = self
+            .connections
+            .get(&connection)
+            .and_then(|conn| conn.producer_id)
+            .and_then(|producer_id| self.producers.get(&producer_id))
+            .map(|producer| producer.renderer_generation)
+            .unwrap_or(0);
+        // A frame accepted before a renderer replacement cannot be presented
+        // by the new generation. Its late flip only settles the original
+        // tickets through the normal ledger paths; it must not emit
+        // PRESENTED or become current presentation evidence.
+        let renderer_current = frame.renderer_generation != 0
+            && frame.renderer_generation == producer_renderer_generation
+            && current_renderer_generation == frame.renderer_generation;
         // A flip that omits the approved trusted layers, or a frame from an
         // old layout/device/output epoch, cannot prove coverage.
         if frame.phase != FramePhase::Executing
+            || facts.domain != frame.domain
+            || frame.host_epoch != current_host_epoch
             || !generation_matches
             || !layout_matches
             || !device_matches
+            || !renderer_current
             || self
                 .system
                 .is_output_quarantined(frame.output_id, current_generation)
@@ -3676,7 +4714,6 @@ impl Engine {
                 .with_evidence(EvidenceKind::HardwareFlip);
                 let _ = self.system.record_event(event);
                 if self.system.state() == crate::lifecycle::SeatState::Preparing {
-                    let facts = self.route_facts(connection);
                     let (authorization_matches, producer_active) = self
                         .connections
                         .get(&connection)
@@ -3714,6 +4751,56 @@ impl Engine {
                         }
                     }
                 }
+                self.presentation_sequence = self.presentation_sequence.saturating_add(1);
+                // The receipt names the renderer generation that was in
+                // force when this frame was accepted, never the ledger's
+                // current value.
+                let renderer_generation = frame.renderer_generation;
+                if frame.recovery_generation != 0
+                    && frame.recovery_generation == renderer_generation
+                    && self.renderer_recovery_pending(facts.domain)
+                        == Some(frame.recovery_generation)
+                {
+                    self.recovery_presented
+                        .insert(facts.domain, frame.recovery_generation);
+                }
+                let renderer_recovery_pending = self.renderer_recovery_pending(facts.domain);
+                let current_renderer_generation = self.renderer_generation_for(facts.domain);
+                if let Some(recovery) = self.host_recovery.get_mut(&facts.domain) {
+                    if recovery.host_generation != [0u8; 16]
+                        && frame.host_generation == recovery.host_generation
+                        && frame.renderer_generation == current_renderer_generation
+                        && frame.host_hit_revision != 0
+                        && renderer_recovery_pending.is_none()
+                    {
+                        recovery.proven = true;
+                    }
+                }
+                self.last_presentation.insert(
+                    facts.domain,
+                    EnginePresentationReceipt {
+                        domain: facts.domain,
+                        producer_id: facts.producer_id,
+                        authorization_generation: facts.authorization_generation,
+                        renderer_generation,
+                        presentation_sequence: self.presentation_sequence,
+                        frame_id,
+                        output_id: frame.output_id,
+                        output_generation: frame.output_generation,
+                        layout_generation: frame.layout_generation,
+                        presented_at_ns: monotonic_time_ns,
+                        route_generation: self.system.route_generation(),
+                        first_frame_proven: self.system.first_frame_proven(),
+                        content_revision: frame.content_revision,
+                        width: frame.width,
+                        height: frame.height,
+                        host_generation: frame.host_generation,
+                        launch_id: frame.launch_id,
+                        window: frame.window,
+                        view: frame.view,
+                        host_hit_revision: frame.host_hit_revision,
+                    },
+                );
                 let mut events = vec![self.emit_presented(
                     connection,
                     frame_id,
@@ -3819,6 +4906,9 @@ impl Engine {
         else {
             return Vec::new();
         };
+        if all_readers_released {
+            self.note_snapshot_settled(frame.snapshot_id);
+        }
         let trace = TraceEvent::new(
             self.clock.mono_ns(),
             frame.trace_id,
@@ -4103,7 +5193,7 @@ mod tests {
     use super::*;
     use crate::backend::HeadlessBackend;
     use crate::credential::CredentialSigner;
-    use crate::lifecycle::FirstFrameProof;
+    use crate::lifecycle::{FirstFrameProof, TransitionProof};
     use crate::model::{
         EngineConfig, LoginGrant, ManualClock, OutputConfig, SeatConfig, StaticProcessVerifier,
     };
@@ -4177,6 +5267,144 @@ mod tests {
             other => panic!("expected active domain route, got {other:?}"),
         }
         assert_eq!(engine.take_device_input_deliveries().len(), 1);
+    }
+
+    fn desktop_engine_with_two_domains() -> Engine {
+        let mut engine = engine();
+        for domain in [1u64, 2u64] {
+            engine
+                .grant_login(LoginGrant {
+                    login_instance: domain,
+                    login_generation: 1,
+                    domain,
+                    seat: 1,
+                    uid: 1000,
+                    authorized_outputs: None,
+                })
+                .expect("grant");
+            engine
+                .domains
+                .get_mut(&domain)
+                .expect("domain")
+                .active_producer = Some(70 + domain);
+            engine.producers.insert(
+                70 + domain,
+                ProducerState {
+                    domain,
+                    connection: domain,
+                    revoked: false,
+                    last_frame_id: 0,
+                    renderer_generation: 1,
+                },
+            );
+        }
+        engine.system_mut().producer_activated(true);
+        engine.system_mut().first_frame_presented(
+            FirstFrameProof::current(true, true, true, true, true),
+            RouteFacts {
+                domain: 1,
+                producer_id: 71,
+                authorization_generation: 1,
+            },
+        );
+        assert_eq!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Desktop
+        );
+        engine
+    }
+
+    #[test]
+    fn renderer_loss_seals_only_its_domain_and_candidate_gate_is_separate() {
+        let mut engine = desktop_engine_with_two_domains();
+        assert_eq!(engine.system().active_route_producer(), Some((1, 71)));
+        assert!(engine.system().candidate_rights_open(1));
+        assert!(engine.system().candidate_rights_open(2));
+        engine.renderer_lost(1, 2);
+        assert!(!engine.system().candidate_rights_open(1));
+        assert!(engine.system().candidate_rights_open(2));
+        assert_eq!(engine.system().active_route_producer(), None);
+        assert!(!engine.input_gate(1).ordinary_input_open);
+        assert_eq!(engine.renderer_recovery_pending(1), Some(2));
+        // The candidate gate is enforced before the trusted-layer gate.
+        assert_eq!(
+            engine.system().admit_frame(
+                1,
+                1,
+                crate::presentation::PresentationPath::FullSystemComposition,
+                1,
+            ),
+            Err(crate::write_gate::WriteGateError::CandidateRevoked)
+        );
+        // The protected recovery entry stays open only while recovery is
+        // pending, so a replacement renderer can deliver its full frame. The
+        // admission itself rejects a frame that does not carry the current
+        // replacement generation or full coverage.
+        let current = crate::system::RecoveryFrameFacts {
+            expected_renderer_generation: 2,
+            frame_renderer_generation: 2,
+            source_authorized: true,
+            full_coverage: true,
+        };
+        assert_eq!(
+            engine.system().admit_recovery_frame(
+                1,
+                1,
+                crate::presentation::PresentationPath::FullSystemComposition,
+                &current,
+            ),
+            Ok(())
+        );
+        let old_source = crate::system::RecoveryFrameFacts {
+            frame_renderer_generation: 1,
+            ..current
+        };
+        assert_eq!(
+            engine.system().admit_recovery_frame(
+                1,
+                1,
+                crate::presentation::PresentationPath::FullSystemComposition,
+                &old_source,
+            ),
+            Err(crate::write_gate::WriteGateError::CandidateRevoked)
+        );
+        let partial = crate::system::RecoveryFrameFacts {
+            full_coverage: false,
+            ..current
+        };
+        assert_eq!(
+            engine.system().admit_recovery_frame(
+                1,
+                1,
+                crate::presentation::PresentationPath::FullSystemComposition,
+                &partial,
+            ),
+            Err(crate::write_gate::WriteGateError::CandidateRevoked)
+        );
+    }
+
+    #[test]
+    fn renderer_recovery_reopens_only_a_current_full_frame_in_desktop_state() {
+        let mut engine = desktop_engine_with_two_domains();
+        engine.renderer_lost(1, 2);
+        assert!(!engine.can_reopen_after_renderer_recovery(1, 1, 3, 3));
+        assert!(!engine.can_reopen_after_renderer_recovery(1, 2, 3, 4));
+        assert!(!engine.can_reopen_after_renderer_recovery(1, 2, 0, 0));
+        // A recovery request alone does not reopen the gate: a current full
+        // frame must actually have been presented first.
+        assert!(!engine.reopen_after_renderer_recovery(1, 2, 3, 3));
+        assert!(!engine.system().candidate_rights_open(1));
+        assert_eq!(engine.renderer_recovery_pending(1), Some(2));
+
+        engine.renderer_lost(1, 3);
+        engine
+            .system_mut()
+            .lock(TransitionProof::complete(true, true));
+        assert_eq!(engine.system().state(), crate::lifecycle::SeatState::Locked);
+        assert!(!engine.can_reopen_after_renderer_recovery(1, 3, 3, 3));
+        assert!(!engine.reopen_after_renderer_recovery(1, 3, 3, 3));
+        assert!(!engine.system().candidate_rights_open(1));
+        assert_eq!(engine.renderer_recovery_pending(1), Some(3));
     }
 
     #[test]

@@ -44,6 +44,8 @@ fn headless_runtime(
         quarantined,
         vt_proof,
         None,
+        None,
+        None,
     )
     .expect("seat runtime")
 }
@@ -399,4 +401,83 @@ fn display_manager_entry_requires_protected_deployment_and_session_command() {
     assert!(output.contains("--session-command"), "{output}");
     assert!(!ready.exists());
     assert!(!control.exists());
+}
+
+#[test]
+fn supervisor_public_control_routes_domain_host_operations_with_the_real_peer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut supervisor = SeatSupervisor::new(dir.path().join("control.sock"), getuid().as_raw());
+    // Production multi-Seat startup configures the daemon itself as the
+    // trusted supervisor, so its own control plane is not fail-closed.
+    let runtime = SeatRuntime::start(
+        SeatSpec {
+            seat_id: 1,
+            name: "logical-main".to_string(),
+        },
+        SeatConfig {
+            seat_id: 1,
+            outputs: vec![OutputConfig::standard("primary", 640, 480)],
+        },
+        vec![DisplayOutput {
+            output_id: 1,
+            width: 640,
+            height: 480,
+        }],
+        Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
+        dir.path().join("producer-1.sock"),
+        dir.path().join("control-1.sock"),
+        getuid().as_raw(),
+        false,
+        None,
+        false,
+        None,
+        None,
+        Some(seatloomd::domain::self_binding()),
+        None,
+    )
+    .expect("seat runtime");
+    supervisor.add(runtime);
+    supervisor.start_public_control().expect("listener");
+    let generation = supervisor.seat(1).expect("seat").generation();
+    let mut stream = UnixStream::connect(dir.path().join("control.sock")).expect("connect");
+    let granted = framed(
+        &mut stream,
+        serde_json::json!({
+            "op": "grant_login",
+            "seat_id": 1,
+            "seat_generation": generation,
+            "login_instance": 1,
+            "login_generation": 1,
+            "domain": 1,
+            "seat": 1,
+            "uid": getuid().as_raw(),
+            "authorized_outputs": null,
+        }),
+    );
+    assert!(matches!(granted, ControlResponse::Ok { .. }), "{granted:?}");
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("launch child");
+    let pid = child.id();
+    let started = framed(
+        &mut stream,
+        serde_json::json!({
+            "op": "start_domain_host",
+            "seat_id": 1,
+            "seat_generation": generation,
+            "domain": 1,
+            "process_pid": pid,
+            "process_start_time": seatloomd::proc::process_start_time(pid).expect("start"),
+            "process_uid": getuid().as_raw(),
+            "supervised_instance": seatloomd::proc::process_group(pid).expect("group"),
+        }),
+    );
+    assert!(
+        matches!(started, ControlResponse::Host { .. }),
+        "{started:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    supervisor.stop();
 }

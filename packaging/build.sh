@@ -56,6 +56,8 @@ mkdir -p "$stage/bin" "$stage/share/doc/seatloom" "$stage/share/seatloom"
 install -m 0755 "$target_dir/$target_subdir/seatloomd" "$stage/bin/seatloomd"
 install -m 0755 "$target_dir/$target_subdir/seatloom-example-producer" \
     "$stage/bin/seatloom-example-producer"
+install -m 0755 "$target_dir/$target_subdir/seatloom-domain-host" \
+    "$stage/bin/seatloom-domain-host"
 install -m 0755 "$target_dir/$target_subdir/seatloom-support" "$stage/bin/seatloom-support"
 
 cp README.md "$stage/share/doc/seatloom/README.md"

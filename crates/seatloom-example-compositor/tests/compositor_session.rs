@@ -78,6 +78,7 @@ impl Harness {
                 outputs: self.outputs.clone(),
             },
             authority_uid: getuid().as_raw(),
+            trusted_supervisor: None,
         }
     }
 
@@ -194,6 +195,7 @@ fn start_daemon(
             outputs: outputs.to_vec(),
         },
         authority_uid: getuid().as_raw(),
+        trusted_supervisor: None,
     };
     match backend {
         Some(backend) => start_with_backend(config, backend).expect("daemon starts"),

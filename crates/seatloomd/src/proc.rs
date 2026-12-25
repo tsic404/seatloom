@@ -1,4 +1,5 @@
 use seatloom_core::ProcessVerifier;
+use std::os::fd::RawFd;
 use std::path::Path;
 
 /// Start time of a process from `/proc/<pid>/stat` (field 22), used as the
@@ -65,6 +66,116 @@ pub fn process_has_exited_from_stat(path: &Path) -> bool {
     matches!(process_exit_state_from_stat(path), ProcessExit::Exited)
 }
 
+/// Exit observation of a pidfd without sending any signal. A pidfd becomes
+/// readable (`POLLIN`) when its process exits, so this works even when the
+/// caller has no permission to signal the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidfdObservation {
+    Alive,
+    Exited,
+    Unknown,
+}
+
+pub fn pidfd_observe(pidfd: RawFd) -> PidfdObservation {
+    loop {
+        let mut pollfd = nix::libc::pollfd {
+            fd: pidfd,
+            events: nix::libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { nix::libc::poll(&mut pollfd, 1, 0) };
+        if result < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return PidfdObservation::Unknown;
+        }
+        if result == 0 {
+            return PidfdObservation::Alive;
+        }
+        if pollfd.revents & (nix::libc::POLLIN | nix::libc::POLLHUP) != 0 {
+            return PidfdObservation::Exited;
+        }
+        // An error on the poll is an observation failure, not an explicit
+        // exit notification. Only `POLLIN`/`POLLHUP` may prove exit.
+        if pollfd.revents & (nix::libc::POLLERR | nix::libc::POLLNVAL) != 0 {
+            return PidfdObservation::Unknown;
+        }
+        return PidfdObservation::Alive;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcStat {
+    Dead,
+    Running { start_time: u64 },
+    Invisible,
+    Unreadable,
+}
+
+fn observe_proc_stat(path: &Path) -> ProcStat {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ProcStat::Invisible,
+        Err(_) => return ProcStat::Unreadable,
+    };
+    let Some(close) = text.rfind(')') else {
+        return ProcStat::Unreadable;
+    };
+    let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let Some(state) = fields.first() else {
+        return ProcStat::Unreadable;
+    };
+    if matches!(*state, "Z" | "X" | "x") {
+        return ProcStat::Dead;
+    }
+    // After comm: state=0, ..., starttime=19.
+    let Some(start_time) = fields.get(19).and_then(|value| value.parse::<u64>().ok()) else {
+        return ProcStat::Unreadable;
+    };
+    ProcStat::Running { start_time }
+}
+
+fn observe_process_instance_at(
+    stat_path: &Path,
+    start_time: u64,
+    pidfd: Option<PidfdObservation>,
+) -> ProcessExit {
+    match pidfd {
+        // An explicit exit notification from the bound pidfd takes priority.
+        Some(PidfdObservation::Exited) => return ProcessExit::Exited,
+        Some(PidfdObservation::Unknown) => return ProcessExit::Unknown,
+        Some(PidfdObservation::Alive) | None => {}
+    }
+    match observe_proc_stat(stat_path) {
+        ProcStat::Dead => ProcessExit::Exited,
+        ProcStat::Running {
+            start_time: current,
+        } => {
+            if current == start_time {
+                ProcessExit::Running
+            } else {
+                ProcessExit::Exited
+            }
+        }
+        // A missing or unreadable entry (for example a restricted procfs)
+        // never overrides a live pidfd and is never exit evidence.
+        ProcStat::Invisible | ProcStat::Unreadable => ProcessExit::Unknown,
+    }
+}
+
+/// Observe the exact recorded process instance using kernel facts that do
+/// not require signalling permission: the pidfd exit notification and
+/// `/proc/<pid>/stat` (state and start time). A missing or unreadable
+/// `/proc` entry without an exit notification is `Unknown`, never `Exited`.
+pub fn observe_process_instance(pid: u32, start_time: u64, pidfd: Option<RawFd>) -> ProcessExit {
+    observe_process_instance_at(
+        Path::new(&format!("/proc/{pid}/stat")),
+        start_time,
+        pidfd.map(pidfd_observe),
+    )
+}
+
 /// Real UID of a process from `/proc/<pid>/status`.
 pub fn process_uid(pid: u32) -> Option<u32> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
@@ -87,6 +198,17 @@ pub fn process_parent_pid(pid: u32) -> Option<u32> {
     fields.get(1)?.parse().ok()
 }
 
+/// Process group id from `/proc/<pid>/stat` (field 5). The supervisor group
+/// is a real kernel grouping, not a value a session may report for itself.
+pub fn process_group(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = text.rfind(')')?;
+    let rest = &text[close + 1..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After comm: state=0, ppid=1, pgrp=2.
+    fields.get(2)?.parse().ok()
+}
+
 /// Verifies a service manager's launch proof against the operating system's
 /// current process identity.
 #[derive(Debug, Default)]
@@ -103,10 +225,17 @@ pub fn verify_process_instance(pid: u32, start_time: u64, uid: u32) -> bool {
     process_start_time(pid) == Some(start_time) && process_uid(pid) == Some(uid)
 }
 
+/// Verify a process instance and its kernel process group.
+pub fn verify_process_group(pid: u32, start_time: u64, uid: u32, group: u64) -> bool {
+    verify_process_instance(pid, start_time, uid) && process_group(pid) == Some(group)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use seatloom_core::ProcessVerifier;
+    use std::os::fd::AsRawFd;
+    use std::process::Command;
 
     #[test]
     fn self_process_identity_is_verified_from_proc() {
@@ -117,6 +246,11 @@ mod tests {
         assert_eq!(process_uid(pid), Some(uid));
         assert_eq!(process_exit_state(pid), ProcessExit::Running);
         assert!(!process_has_exited(pid));
+        let own_pidfd = crate::anchor::pidfd_open(pid).expect("own pidfd");
+        assert_eq!(
+            observe_process_instance(pid, start_time, Some(own_pidfd.as_raw_fd())),
+            ProcessExit::Running
+        );
         assert!(process_parent_pid(pid).is_some());
         let verifier = ProcVerifier;
         assert!(verifier.verify(pid, start_time, uid));
@@ -124,6 +258,32 @@ mod tests {
         assert!(!verifier.verify(pid, start_time, uid + 1));
         assert!(verify_process_instance(pid, start_time, uid));
         assert!(!verify_process_instance(pid, start_time, uid + 1));
+        let pgrp = process_group(pid).expect("own process group");
+        assert!(pgrp > 0);
+        assert!(verify_process_group(pid, start_time, uid, pgrp));
+        assert!(!verify_process_group(pid, start_time, uid, pgrp + 1));
+        assert!(!verify_process_group(pid, start_time, uid + 1, pgrp));
+    }
+
+    #[test]
+    fn pidfd_observation_reports_exit_without_a_signal_probe() {
+        let mut child = Command::new("sleep").arg("5").spawn().expect("sleep child");
+        let pid = child.id();
+        let start_time = process_start_time(pid).expect("child start time");
+        let pidfd = crate::anchor::pidfd_open(pid).expect("child pidfd");
+        let raw = pidfd.as_raw_fd();
+        assert_eq!(pidfd_observe(raw), PidfdObservation::Alive);
+        assert_eq!(
+            observe_process_instance(pid, start_time, Some(raw)),
+            ProcessExit::Running
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(pidfd_observe(raw), PidfdObservation::Exited);
+        assert_eq!(
+            observe_process_instance(pid, start_time, Some(raw)),
+            ProcessExit::Exited
+        );
     }
 
     #[test]
@@ -132,9 +292,11 @@ mod tests {
         assert!(process_start_time(missing).is_none());
         assert!(process_uid(missing).is_none());
         assert!(process_parent_pid(missing).is_none());
+        assert!(process_group(missing).is_none());
         assert_eq!(process_exit_state(missing), ProcessExit::Exited);
         assert!(process_has_exited(missing));
         assert!(!verify_process_instance(missing, 1, 0));
+        assert!(!verify_process_group(missing, 1, 0, 1));
     }
 
     #[test]

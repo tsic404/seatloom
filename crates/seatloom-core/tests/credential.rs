@@ -18,6 +18,7 @@ fn claims() -> CredentialClaims {
         issued_at_ns: 1_000,
         expires_at_ns: 1_000 + MAX_CREDENTIAL_TTL_NS,
         nonce: [3u8; 16],
+        renderer_generation: 1,
     }
 }
 

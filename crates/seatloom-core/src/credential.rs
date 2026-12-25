@@ -3,9 +3,9 @@
 //! A credential is an opaque byte string of at most 4096 bytes. It binds the
 //! verified login instance/generation, the process instance/generation proven
 //! by the service manager, the producer role/purpose, the target domain and
-//! seat, the issuer generation, the issuance/expiry times and a single-use
-//! nonce. The authority signs it with a key no user process holds; user
-//! processes only carry the bytes.
+//! seat, the renderer generation current at issuance, the issuer generation,
+//! the issuance/expiry times and a single-use nonce. The authority signs it
+//! with a key no user process holds; user processes only carry the bytes.
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -14,9 +14,9 @@ use thiserror::Error;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const CREDENTIAL_MAGIC: [u8; 4] = *b"SLCR";
-pub const CREDENTIAL_VERSION: u8 = 1;
+pub const CREDENTIAL_VERSION: u8 = 2;
 /// Body bytes plus the 32-byte MAC tag.
-pub const CREDENTIAL_LEN: usize = 121;
+pub const CREDENTIAL_LEN: usize = 129;
 pub const MAX_CREDENTIAL_LEN: usize = 4096;
 pub const MAX_CREDENTIAL_TTL_NS: u64 = 30_000_000_000;
 
@@ -41,6 +41,7 @@ mod offsets {
     pub const ISSUED: usize = 57;
     pub const EXPIRES: usize = 65;
     pub const NONCE: usize = 73;
+    pub const RENDERER_GEN: usize = 89;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +59,10 @@ pub struct CredentialClaims {
     pub issued_at_ns: u64,
     pub expires_at_ns: u64,
     pub nonce: [u8; 16],
+    /// Renderer generation in force when the credential was issued. The
+    /// producer is bound to this value at activation; it is never filled
+    /// from the domain's current ledger map.
+    pub renderer_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -119,6 +124,7 @@ impl CredentialSigner {
         bytes.extend_from_slice(&claims.issued_at_ns.to_le_bytes());
         bytes.extend_from_slice(&claims.expires_at_ns.to_le_bytes());
         bytes.extend_from_slice(&claims.nonce);
+        bytes.extend_from_slice(&claims.renderer_generation.to_le_bytes());
         let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC accepts any key length");
         mac.update(&bytes);
         bytes.extend_from_slice(&mac.finalize().into_bytes());
@@ -202,6 +208,11 @@ impl CredentialSigner {
             nonce: body[offsets::NONCE..offsets::NONCE + 16]
                 .try_into()
                 .expect("checked length"),
+            renderer_generation: u64::from_le_bytes(
+                body[offsets::RENDERER_GEN..offsets::RENDERER_GEN + 8]
+                    .try_into()
+                    .expect("checked length"),
+            ),
         };
         Ok(claims)
     }

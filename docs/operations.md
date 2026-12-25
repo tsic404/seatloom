@@ -48,6 +48,7 @@ Artifact layout:
 seatloom-<version>-<target>.tar.gz
 seatloom-<version>-<target>.tar.gz.sha256
   bin/seatloomd
+  bin/seatloom-domain-host
   bin/seatloom-example-producer
   bin/seatloom-support
   share/doc/seatloom/{README.md,docs/*.md}
@@ -140,6 +141,9 @@ cannot substitute another file. Required keys:
 | `anchor_executable` | absolute path of the narrow anchor entry (may be the same binary) |
 | `anchor_entry` | fixed anchor entry; this build accepts `session-anchor` |
 | `user_session_entry` | absolute fixed human-login session entry; re-read from this protected config at submission and PAM handoff and required to match `--session-command` |
+| `domain_host_executable` | absolute path of the managed `seatloom-domain-host` executable the daemon launches |
+| `domain_host_display_min`, `domain_host_display_max` | inclusive X11 display-number range allocated to managed domain hosts (`1..=65535`, maximum not below minimum) |
+| `domain_host_attach_timeout_ms`, `domain_host_stop_timeout_ms` | bounds for the host attach proof and for supervised stop/exit proof |
 | `seat_unit_template` | static per-seat template instance pattern `<prefix>@%i.service` (`%s` alias); `SystemSeat` is escaped with `systemd-escape` and must round-trip |
 | `service_account`, `service_uid` | dedicated non-root account and its numeric UID (resolved locally, never defaulted) |
 | `greeter_pam_service`, `user_pam_service` | separate device-session and human-login PAM service literals |
@@ -552,6 +556,265 @@ shares, retirement isolation and VT handoff are not enabled in this entry
 and belong to separate work. The listed D/U fixtures remain release
 prerequisites: without them the managed tier is not reported ready and
 acceptance is not claimed.
+
+## Managed domain host
+
+The control surface has three Unix-stream channels. The main
+`--control-socket` carries the system supervisor role and accepts only the
+configured authority UID. The companion `.host` and `.session` sockets carry
+the attached host and the login's verified session; their kernel peer
+credentials (PID, start time, UID) are bound to the ledger rather than
+requiring the supervisor's UID, so an independently logged-in user may use its
+bound host/session channel. Every channel remains fail-closed until the
+protected startup configuration and peer identity checks pass. The managed
+deployment and the multi-Seat startup path configure `seatloomd` itself as
+the trusted supervisor (`trusted_supervisor`), and the daemon binds that
+supervisor role in-process; an external process is admitted only when its
+kernel peer identity matches the configured supervisor. `seatloomd` records
+and verifies supervisor-reported host identities and can dispatch every
+supervisor operation in-process over the multi-Seat control plane. Host
+process launch and automatic rebuild are driven by `seatloomd` as the trusted
+system supervisor using only protected deployment values: when a login is
+granted it launches `seatloom-domain-host` from `domain_host_executable` in
+the login UID's process domain, on an X11 display allocated from the
+configured range, with a fresh Wayland socket under
+`/run/user/<uid>/luwe/login-<login>-<generation>/domain-<domain>/wayland-<instance>`.
+The child starts in its own session/process group, drops to the login UID/GID
+and supplementary groups, and `seatloomd` verifies its kernel UID, start time,
+own process group and pidfd before installing the real process identity into
+the host ledger. The service account does not receive DAC override, so the
+child's working directory stays `/` unless the service UID already equals the
+login UID; only `XDG_RUNTIME_DIR` points at the login's runtime directory.
+Under the formal service identity (`CAP_SETUID`/`CAP_SETGID` ambient and
+bounding, no `CAP_KILL`), the supervisor observes a foreign-UID host through
+the held pidfd's poll notification and `/proc/<pid>/stat`, never by sending a
+signal: an `EPERM` on signal 0 or `pidfd_send_signal` is not exit evidence.
+An explicit `POLLIN`/`POLLHUP` notification from the bound pidfd takes
+priority; a live pidfd whose `/proc/<pid>/stat` entry is missing or
+unreadable is `Unknown`, never `Exited`, and `POLLERR` alone is not an exit
+notification. `prove_external_exit` opens the pidfd before accepting any
+procfs result (an `ESRCH` from `pidfd_open` proves no live process holds that
+PID), verifies `pidfd_process`, and never signals an unidentifiable process.
+Host creation quota is deducted before every launch,
+including the first (`reserve_host`), so a failed launch still consumes the
+login generation's allowance.
+
+On a C-R9 host loss — an explicit `DomainHostLost`, host-channel EOF, or an
+observed host process exit — the ledger seals the old generation first. The
+supervision worker then proves the old process exited through the held pidfd
+(signal-free poll/`/proc` observation, or, only where signalling permission
+exists, bounded SIGTERM then SIGKILL within `domain_host_stop_timeout_ms`) or
+closes the private host lane so the host retires itself; permission to signal
+is never assumed. It removes the old Wayland/X11 sockets and authority file,
+deducts
+the same login generation's quota, and launches a replacement with a new host
+generation, endpoint generations, object generations, display number and
+Wayland socket. When the exit cannot be proven (for example a still-live
+process whose procfs entry is invisible), the worker keeps tracking the old
+host instead of dropping it and stays in trusted recovery; a later real exit
+only cleans that old host's paths and does not trigger a rebuild.
+A second loss in the same login generation, an unprovable exit, an exhausted
+display range or a failed executable launch leaves the Domain in trusted
+recovery (`not_ready`) until an explicit logout or new login; no old
+implementation is started. `RetireDomain`/logout stops the supervised host
+without rebuilding it, and another Domain keeps its own host process,
+generation and endpoints across a sibling's loss and replacement.
+
+Before creating a replacement, the Engine's C-R9 recovery gate requires the
+current login/domain/seat attachment and unexpired authorization, then proves
+each affected output's old scanout was actually stopped by backend stop
+evidence (`crtc_active == false` for that output generation) or a trusted
+surface replacement that was actually displayed. Those are separate from media
+closure: scanout readers are quarantined by the stop proof, while copy,
+capture and GPU readers must already be released. The old frames are isolated
+so a late completion settles only the old account and never becomes reusable,
+and an unsettled media reader refuses host rebuild in trusted recovery.
+Submission obligations live in a persistent per-domain settlement ledger
+keyed by the host recovery epoch and the actual `(output_id, output_generation)`
+submission target: producer disconnect, a withheld flip (no old receipt) and
+frame isolation never erase an obligation. Each host loss starts a new epoch,
+so a late flip or completion of an old frame can never become a receipt or
+reusable result for the replacement. Effects sealed before a Paused state is
+published are refused (`EffectsSealed`), and the replacement installation
+re-verifies the same attachment, authorization, device, pause and Renderer
+generations captured with the proof; a seal, detach, revocation or generation
+change after `prepare_host_recovery` refuses the install. The
+replacement host ledger binds the Engine's current Renderer generation rather
+than starting from a ledger-local `1`, so a Renderer replacement followed by a
+Host loss still settles the replacement's full frame. After sealing the lost
+generation, the Engine admits only the replacement host's current full frame
+for that new host generation; ordinary input reopens only after that frame is
+actually presented and recorded for the replacement generation, current
+Renderer generation and hit revision. A stale launch read-back continues to
+settle only the old generation with `stale_generation`.
+
+Across the display-manager logout path and the host-channel EOF path, the one
+cross-account lock order is Engine then Hosts. Logout and Host EOF may
+interleave; both return boundedly, the old generation settles exactly once,
+and an explicit retirement never triggers a rebuild. The formal
+display-manager logout and preparation-failure/timeout paths close the settled
+generation's private lane themselves (the same close path as `RetireDomain`),
+rather than relying on a signal the constrained service cannot send or on a
+response write.
+
+The executable `seatloom-domain-host` creates the domain's real Wayland
+listener at `--wayland-socket` and the X11 listener at
+`/tmp/.X11-unix/X<N>` matching `--x11-display :N`, plus the in-process
+`libxserver` ABI v2 instance whose creation result supplies the capability
+mask. Before publishing `ready`, it creates the restricted
+`/run/user/<uid>/luwe/login-<login>-<generation>/domain-<domain>/xauthority`
+file (owner UID, mode 0600), probes a real Wayland
+registry/compositor/surface frame/commit handshake and an authenticated X11
+setup plus `XFIXES`/`DAMAGE` queries, and proves its private host channel
+binding. Those probes only prove the listeners are reachable; they are not
+application first-window evidence.
+
+After publication the host admits a protocol peer only when the kernel peer
+identity (PID, start time, UID) matches a supervisor-confirmed launch for the
+current endpoint generation, and it closes every other connection. A
+confirmed Wayland peer submits a validated buffer from a real `wl_shm` pool
+whose descriptor arrived as `SCM_RIGHTS`. The descriptor must be exactly a
+regular file that covers the declared pool size and is actually readable and
+mappable by the compositor, and each validated buffer keeps its own reference
+to the backing so destroying the pool object does not release it. Short,
+non-regular, unreadable/unmappable or truncated backing produces no window
+fact, and only a commit carrying a validated buffer produces one, never an
+empty commit or the self-probe. The first commit allocates the window and view
+references and later commits on the same surface advance the content revision
+while the references stay stable. The host reports each window fact over the
+private channel.
+
+The daemon records each Host-reported window fact in the Engine. A frame
+submitted for a managed launch may carry a Host window identity, but the
+Engine accepts it only when the same Host generation, launch, window, view,
+hit revision, content revision and geometry are present in that recorded
+fact; an identity the Host never reported is refused rather than trusted from
+the renderer's labels. The Engine receipt carries the identity of the Host
+record it bound the frame to and the layout generation the frame actually
+flipped under. `presented` requires the host window fact and the Engine
+presentation receipt to describe the same Host generation, launch, endpoint,
+owner, window, view and Host hit revision, and the flipped frame's content
+revision and geometry must match the host fact. The C-R8 `layout_generation`
+is the one-to-one token of that actual flipped layout; a non-zero token copied
+from the presentation request that differs from the receipt is refused
+without publishing first-window fields. Another window on the same domain and
+producer with deliberately identical geometry and revisions therefore cannot
+stand in for the first window.
+`RecordInteractive` additionally requires the current ordinary input gate for
+the same frame and presentation sequence. Once a launch is interactive, later
+frames on the same window or on another window of the same confirmed peer
+neither rewrite the settled first window nor stop the host.
+
+The Renderer generation is bound into the launch credential when the
+authority issues it, and activation validates the credential's bound
+generation against the Domain's current generation instead of reading the
+Domain map. An activation whose credential carries a zero or stale renderer
+generation is refused before it takes the domain's sole producer slot, so the
+legitimate current replacement can still be issued, activate and prove
+recovery with a current full frame. The same current generation is passed
+into every new host-generation reservation (`reserve_host_with_renderer` /
+`start_host_with_renderer`), including supervised replacement hosts and
+external `StartDomainHost`; the host record and its first-frame proof therefore
+agree with the Engine after a Renderer replacement.
+
+The host watches its private channel. An active retirement or explicit
+`DomainHostLost` settles that generation; the daemon's channel EOF or a
+channel closed by retirement or revocation follows the same generation
+settlement, seals the Engine domain route and candidates, and closes the bound
+host lane and protocol connections from the actually settled
+`(domain, generation)` returned by the settlement, not from a pre-request
+snapshot. For supervisor-driven retirement the host lane is closed before the
+response write, so a blocked or lost response cannot keep the old binding
+alive; a host lane that reported its own loss receives the response, then
+closes regardless of whether that write succeeded. A stale loss report or a
+retirement of another generation leaves the successor and unrelated domains
+running. The host unlinks only the sockets and authority file it created; an
+abnormal exit leaves path cleanup to the formal supervisor, which removes the
+old paths before launching a replacement or retiring the Domain.
+`xauthority_path` must be that restricted login-scope path; `address` for X11
+is the matching `DISPLAY`.
+
+**X11 first-window evidence is not produced on this branch.** Design
+`tsic/lume-design@7df61e48` C-V2-ORIGIN-LAUNCH requires the host to consume
+the library's ABI v2 connection-origin entries
+(`xsv_adopt_application_ref_v2`, `xsv_client_ref_state_v2`,
+`xsv_next_event_origin_v2`) and pairs a verified `launch_id` with
+`(instance, instance_generation, connection_ref)`. The current `libxserver`
+head (`4f6edce`) ships only fixed ABI v2 (`xsv_adopt_client_v2` returns a
+status and `xsv_event_v2` carries no connection reference), so the required
+origin proof is absent. Per the clause, no X11 window fact is published and
+X11 first-window evidence stays fail-closed (`dispatched` is the furthest
+state); endpoint readiness and `GetLaunch` semantics are unchanged. Wayland
+window facts do not substitute for X11 ones. Implementing the library origin
+entries and their host consumption is follow-up work.
+
+The managed-domain operations:
+
+- `StartDomainHost`, `PublishDomainEndpoints`, `DomainRendererLost`,
+  `DomainHostLost`, `RetireDomain` — supervision, endpoint publication and
+  generation changes. The reported host process identity is verified against
+  `/proc` before a host generation is allocated, and a host exit advances the
+  protocol connection epoch. `DomainHostLost` and `DomainRendererLost` carry
+  the lost generation; stale reports cannot revoke a successor. Host
+  creation quota (one initial plus one automatic rebuild per login
+  generation) is deducted before every creation, including the first.
+- `BindSessionRole`, `GetEndpoints` — the supervised session role binding and
+  its protected endpoint view (`profile=luwe_managed`,
+  `role=seatloom_domain`, both protocols). The view carries endpoint state,
+  address, `xauthority_path` and `endpoint` ref; it does not carry X07 bridge
+  state. Only a `ready` endpoint publishes an address; X11 also publishes
+  `xauthority_path`, never a cookie. Endpoint refs are single-instance; a
+  replaced or retired ref cannot be revived, and replacement invalidates old
+  slots and presented first-window read-back with `stale_generation`.
+- `GetBridgeStatus` — the protected supervisor-side X07 diagnostic. It is
+  separate from `GetEndpoints` and reports bridge state, reason, capability
+  and announcement flags. `x07=false` reports `disabled`; an enabled bridge
+  without proven prerequisites reports `unavailable`; neither announces X07
+  or `xi2_modern`. Only a `ready` bridge announces them.
+- `PrepareLaunch`, `ConfirmLaunch`, `RecordPresented`, `RecordInteractive`,
+  `GetLaunch` — launch registration with a 30-second one-time `launch_slot`,
+  supervisor-confirmed process association, and staged read-back. `dispatched`
+  is not a first window; `presented` needs the host window fact and Engine
+  receipt to match the same Host launch/window/hit identity and the flipped
+  frame's content revision and geometry, and `interactive` needs a current
+  ordinary input gate for the same frame. Reusing a `launch_id` for a
+  different registration returns `conflict`.
+- `RevokeDomain` — the legacy authority-UID path retires the host and session
+  ledgers through the same ordered invalidation as the supervisor path before
+  revoking the engine domain; a real retirement failure is returned instead of
+  reporting `Ok`.
+
+`xsv_submit_host_input_v2` and `xsv_set_host_keymap_v2` are the contemporary
+`libxserver` ABI v2 symbols. A missing symbol is reported as `unsupported`
+with X07 `unavailable`, never as `ready` or `xi2_modern`; `xi2_modern` is bit
+6 of the ABI v2 profile mask. `x07` is a host configuration flag, not an X
+profile: an enabled production host reports `unavailable` because seat
+authorization/revocation notifications, XIM, settings and file-grant sources
+and the host bridge barrier are not wired on this branch. Runtime readiness,
+formal X07 announcement, and the X05 profile are separate; only a ready
+bridge with same-version two-layer evidence announces X07. The X07 bridge
+owns pending-write ordering, revalidates before each bounded write, discards
+queued writes at the revocation or owner-change instant and at the
+total-timeout deadline, and settles each transfer once. The production target
+sink stays fail-closed.
+
+`luwe-session` migration (formal first version consuming C-R8/Q without
+starting the old compositor, creating application sockets or issuing producer
+grants), and the C-R10 Shell output and panel-host interface (Shell
+C-218–220/C-222) remain outside this branch.
+Runtime acceptance is applicable and stays pending until the official runnable
+package and those prerequisites are available.
+
+Traceability for maintenance:
+
+- C-R8 endpoint publication and C-R8-Q queries: `crates/seatloom-domain-host/src/endpoint.rs`, `launch.rs`, `service.rs` → `crates/seatloom-domain-host/tests/service.rs` → control ops in `crates/seatloomd/src/domain.rs`.
+- C-PD3 old-generation refusal and C-R9 host loss: `crates/seatloom-domain-host/src/host.rs` (`host_lost`, `renderer_lost`) → `crates/seatloom-domain-host/tests/service.rs` → `crates/seatloomd/tests/domain_host.rs`.
+- X07 admission and task gate: `crates/seatloom-domain-host/src/bridge.rs`, `libxserver.rs` → their module unit tests.
+- Host executable and real listeners: `crates/seatloomd/src/bin/seatloom-domain-host.rs`, `crates/seatloom-domain-host/src/wire.rs` → `crates/seatloomd/tests/domain_host_runtime.rs`.
+- Control-channel peer identity and kernel group proof: `crates/seatloomd/src/server.rs`, `domain.rs`, `crates/seatloom-domain-host/src/service.rs` → `crates/seatloomd/tests/domain_host.rs`.
+- C-R9 supervised host launch and automatic rebuild: `crates/seatloomd/src/domain_supervision.rs`, `domain.rs`, `crates/seatloomd/src/deployment.rs`, `crates/seatloom-core/src/engine.rs` (`host_replacement_started`, `admit_host_recovery_frame`, `reopen_after_host_recovery`) → `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/tests/domain_host_runtime.rs`, `crates/seatloom-core/tests/presentation_recovery.rs`.
+- C-R9 recovery evidence and lock order: `crates/seatloom-core/src/engine.rs` (`prepare_host_recovery`, `HostRecoveryError`), `crates/seatloom-core/src/ledger.rs` (`isolate_frame`, `quarantine_scanout`), `crates/seatloomd/src/proc.rs` (`pidfd_observe`, `observe_process_instance`) → `crates/seatloom-core/tests/presentation_recovery.rs`, `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/src/display_manager.rs` unit tests.
+- C-R9 persistent settlement and install-time proof: `crates/seatloom-core/src/engine.rs` (`HostRecoveryProof`, `domain_settlements`, `host_epochs`, `confirm_host_recovery_install`), `crates/seatloomd/src/domain_supervision.rs` (`spawn_replacement`, `prove_external_exit`, `process_exited`, `before_install` unit test), `crates/seatloomd/src/effect.rs` (`revoke_domain_locked`), `crates/seatloomd/src/domain.rs` (`close_settled_lane`) → `crates/seatloom-core/tests/presentation_recovery.rs`, `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/tests/domain_host_runtime.rs` (`renderer_replacement_then_host_loss_recovers_only_after_new_frame`).
 
 ## Capability gating
 

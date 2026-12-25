@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/seatloom-protocol",
     "crates/seatloom-core",
+    "crates/seatloom-domain-host",
     "crates/seatloom-sdk",
     "crates/seatloomd",
     "crates/seatloom-example-producer",
@@ -19,7 +20,9 @@ rust-version = "1.85"
 seatloom-protocol = { path = "crates/seatloom-protocol" }
 seatloom-core = { path = "crates/seatloom-core" }
 seatloom-sdk = { path = "crates/seatloom-sdk" }
+seatloom-domain-host = { path = "crates/seatloom-domain-host" }
 seatloomd = { path = "crates/seatloomd" }
+xserver = { package = "xserver-abi", git = "https://github.com/tsic404/libxserver.git", rev = "4f6edceed71e54156571717825d86834c9c60d79" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
