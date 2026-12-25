@@ -8,15 +8,33 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::os::fd::IntoRawFd;
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::backend::BackendError;
 use crate::dl::DynLib;
 use crate::input::{InputKind, InputPayload, TouchPhase};
 use crate::session::SeatDeviceOpener;
+
+/// Device-open authority handed to libinput. A managed Seat implements this
+/// through its own controlled logind Session (`TakeDevice`), never by
+/// opening a device node directly.
+pub trait DeviceOpener: Send + Sync {
+    fn open_device_with_id(&self, path: &Path) -> Result<(OwnedFd, c_int), BackendError>;
+    fn close_device(&self, device_id: c_int) -> Result<(), BackendError>;
+}
+
+impl DeviceOpener for SeatDeviceOpener {
+    fn open_device_with_id(&self, path: &Path) -> Result<(OwnedFd, c_int), BackendError> {
+        SeatDeviceOpener::open_device_with_id(self, path)
+    }
+
+    fn close_device(&self, device_id: c_int) -> Result<(), BackendError> {
+        SeatDeviceOpener::close_device(self, device_id)
+    }
+}
 
 const LIBINPUT_EVENT_DEVICE_ADDED: c_int = 1;
 const LIBINPUT_EVENT_DEVICE_REMOVED: c_int = 2;
@@ -99,7 +117,7 @@ struct LibInputInterface {
 }
 
 struct InputUserData {
-    opener: Option<SeatDeviceOpener>,
+    opener: Option<Arc<dyn DeviceOpener>>,
     device_ids: Mutex<HashMap<c_int, c_int>>,
 }
 
@@ -279,6 +297,16 @@ unsafe impl Send for LibInputSource {}
 
 impl LibInputSource {
     pub fn open(seat_name: &str, opener: Option<SeatDeviceOpener>) -> Result<Self, BackendError> {
+        Self::open_with_device_opener(
+            seat_name,
+            opener.map(|opener| Arc::new(opener) as Arc<dyn DeviceOpener>),
+        )
+    }
+
+    pub fn open_with_device_opener(
+        seat_name: &str,
+        opener: Option<Arc<dyn DeviceOpener>>,
+    ) -> Result<Self, BackendError> {
         let api = LibInputApi::load()?;
         let udev = unsafe { (api.udev_new)() };
         if udev.is_null() {

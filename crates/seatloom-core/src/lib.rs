@@ -33,7 +33,7 @@ pub use auth::{
 pub use backend::{
     BackendDecision, BackendError, BackendFrame, EvidenceBackend, FlipCompletion, FlipEvidence,
     HeadlessBackend, PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend,
-    RejectingBackend, ScanoutStopEvidence, TrustedLayerDescriptor, VblankStamp,
+    RejectingBackend, ScanoutStopEvidence, SystemLayer, TrustedLayerDescriptor, VblankStamp,
 };
 pub use capability::{Evidence, GateDecision, SpecStatus, Tier, TierSpec};
 pub use credential::{CredentialClaims, CredentialError, CredentialSigner};

@@ -21,7 +21,7 @@ use seatloom_protocol::{BufferDescriptor, Reason};
 
 use crate::backend::{
     BackendDecision, BackendError, BackendFrame, FlipCompletion, FlipEvidence, PlaneState,
-    PlaneType, PresentationBackend, ProbedPaths, ScanoutStopEvidence, VblankStamp,
+    PlaneType, PresentationBackend, ProbedPaths, ScanoutStopEvidence, SystemLayer, VblankStamp,
 };
 use crate::dl::DynLib;
 use crate::model::{Clock, OutputConfig};
@@ -403,11 +403,21 @@ pub trait KmsOps: Send {
     fn reopen(&mut self) -> Result<(), BackendError> {
         Ok(())
     }
+
+    /// Install a platform-supplied, already proven device fd without opening
+    /// any path of its own.
+    fn replace_device_fd(&mut self, fd: BorrowedFd<'_>) -> Result<(), BackendError> {
+        let _ = fd;
+        Err(BackendError::Unsupported(
+            "KMS backend cannot replace its device fd".to_string(),
+        ))
+    }
 }
 
 pub struct DrmKmsBackend {
     kms: Box<dyn KmsOps>,
     next_output_frame_id: u64,
+    next_system_sequence: u64,
     enabled: bool,
     active_fbs: HashMap<u64, Vec<FramebufferId>>,
     last_flip: Option<FlipCompletion>,
@@ -420,6 +430,7 @@ impl DrmKmsBackend {
         DrmKmsBackend {
             kms,
             next_output_frame_id: 1,
+            next_system_sequence: 1,
             enabled: true,
             active_fbs: HashMap::new(),
             last_flip: None,
@@ -463,6 +474,26 @@ impl DrmKmsBackend {
             self.flip_timeout,
         ) {
             Ok(mut completion) => {
+                let Some(output) = self
+                    .kms
+                    .outputs()
+                    .iter()
+                    .find(|output| output.output_id == frame.output_id)
+                    .cloned()
+                else {
+                    self.active_fbs
+                        .entry(frame.output_id)
+                        .or_default()
+                        .extend(new_fbs);
+                    return BackendDecision::Uncertain(Reason::Unavailable);
+                };
+                if !completion_matches_submission(&output, planes, &completion.planes) {
+                    self.active_fbs
+                        .entry(frame.output_id)
+                        .or_default()
+                        .extend(new_fbs);
+                    return BackendDecision::Uncertain(Reason::Unavailable);
+                }
                 self.replace_active_fbs(frame.output_id, new_fbs);
                 let output_frame_id = self.next_output_frame_id;
                 self.next_output_frame_id += 1;
@@ -700,6 +731,106 @@ impl DrmKmsBackend {
             vec![fb],
         )
     }
+
+    fn submit_system(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+    ) -> BackendDecision {
+        if !self.enabled {
+            return BackendDecision::Uncertain(Reason::Unavailable);
+        }
+        let Some((width, height)) = self.output_size(output_id) else {
+            return BackendDecision::Rejected(Reason::Unavailable);
+        };
+        if layers.is_empty() {
+            return BackendDecision::Rejected(Reason::Unsupported);
+        }
+        let mut ordered = layers.to_vec();
+        ordered.sort_by_key(|layer| layer.descriptor.visible_order);
+        let surfaces: Vec<OwnedSurface> =
+            ordered.iter().map(|layer| layer.pixels.clone()).collect();
+        let Some(composed) = compose(width, height, None, &surfaces) else {
+            return BackendDecision::Rejected(Reason::Unsupported);
+        };
+        let fb = match self.kms.create_dumb(output_id, width, height) {
+            Ok(fb) => fb,
+            Err(BackendError::Unsupported(_)) => {
+                return BackendDecision::Rejected(Reason::Unsupported)
+            }
+            Err(_) => return BackendDecision::Rejected(Reason::Unavailable),
+        };
+        if let Err(err) = self.kms.write_dumb(fb, &composed.pixels) {
+            self.kms.destroy_framebuffer(fb);
+            return match err {
+                BackendError::Unsupported(_) => BackendDecision::Rejected(Reason::Unsupported),
+                _ => BackendDecision::Rejected(Reason::Unavailable),
+            };
+        }
+        let planes = [PlaneRequest {
+            plane_type: PlaneType::Primary,
+            fb,
+            width,
+            height,
+            zpos: Some(0),
+            alpha: None,
+        }];
+        let sequence = self.next_system_sequence;
+        self.next_system_sequence += 1;
+        match self
+            .kms
+            .present(output_id, sequence, &planes, self.flip_timeout)
+        {
+            Ok(mut completion) => {
+                let Some(output) = self
+                    .kms
+                    .outputs()
+                    .iter()
+                    .find(|output| output.output_id == output_id)
+                    .cloned()
+                else {
+                    self.kms.destroy_framebuffer(fb);
+                    return BackendDecision::Uncertain(Reason::Unavailable);
+                };
+                if !completion_matches_submission(&output, &planes, &completion.planes) {
+                    self.active_fbs.entry(output_id).or_default().push(fb);
+                    return BackendDecision::Uncertain(Reason::Unavailable);
+                }
+                let output_frame_id = self.next_output_frame_id;
+                self.next_output_frame_id += 1;
+                completion.output_generation = output_generation;
+                self.replace_active_fbs(output_id, vec![fb]);
+                self.last_flip = Some(completion.clone());
+                BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                    path: PresentationPath::FullSystemComposition,
+                    output_frame_id,
+                    monotonic_time_ns: completion.vblank.monotonic_time_ns,
+                    scanout_complete: false,
+                    copy_complete: true,
+                    layer_ids: ordered
+                        .iter()
+                        .map(|layer| layer.descriptor.layer_id)
+                        .collect(),
+                    submission_sequence: sequence,
+                })
+            }
+            Err(BackendError::Protocol(_)) | Err(BackendError::CommitUnknown(_)) => {
+                // The commit may have reached hardware without a matching
+                // flip event; the caller must isolate the output.
+                self.active_fbs.entry(output_id).or_default().push(fb);
+                BackendDecision::Uncertain(Reason::Unavailable)
+            }
+            Err(BackendError::Unsupported(_)) => {
+                self.kms.destroy_framebuffer(fb);
+                BackendDecision::Rejected(Reason::Unsupported)
+            }
+            Err(_) => {
+                self.kms.destroy_framebuffer(fb);
+                BackendDecision::Rejected(Reason::Unavailable)
+            }
+        }
+    }
 }
 
 impl PresentationBackend for DrmKmsBackend {
@@ -708,6 +839,15 @@ impl PresentationBackend for DrmKmsBackend {
     }
     fn probed_paths(&self, output_id: u64) -> Option<ProbedPaths> {
         self.kms.probed_paths(output_id)
+    }
+
+    fn submit_system(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+    ) -> BackendDecision {
+        DrmKmsBackend::submit_system(self, output_id, output_generation, layers)
     }
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
         if !self.enabled {
@@ -729,6 +869,12 @@ impl PresentationBackend for DrmKmsBackend {
     }
 
     fn set_session_enabled(&mut self, enabled: bool) -> Result<(), BackendError> {
+        // libseat reports the initial Enabled state after the display
+        // manager has already presented. Reopening an active device here
+        // closes the DRM master fd and lets fbcon reclaim the scanout.
+        if enabled == self.enabled {
+            return Ok(());
+        }
         if !enabled {
             let output_ids: Vec<u64> = self.kms.outputs().iter().map(|o| o.output_id).collect();
             let mut stop_error = None;
@@ -769,6 +915,12 @@ impl PresentationBackend for DrmKmsBackend {
 
     fn last_scanout_stop(&self) -> Option<ScanoutStopEvidence> {
         self.last_stop.clone()
+    }
+
+    fn replace_device_fd(&mut self, fd: BorrowedFd<'_>) -> Result<(), BackendError> {
+        self.active_fbs.clear();
+        self.last_flip = None;
+        self.kms.replace_device_fd(fd)
     }
 }
 
@@ -825,6 +977,39 @@ fn atomic_add(
     Ok(())
 }
 
+/// A flip event only proves presentation when the submitted planes are bound
+/// to the active CRTC with the framebuffers the commit named.
+fn submitted_planes_bound(
+    output: &DrmOutput,
+    requests: &[PlaneRequest],
+    states: &[PlaneState],
+    crtc_active: bool,
+) -> bool {
+    if !crtc_active {
+        return false;
+    }
+    let mut overlay_index = 0usize;
+    for request in requests {
+        let info = match request.plane_type {
+            PlaneType::Primary => &output.primary,
+            PlaneType::Overlay => {
+                let Some(info) = output.overlays.get(overlay_index) else {
+                    return false;
+                };
+                overlay_index += 1;
+                info
+            }
+            PlaneType::Cursor => continue,
+        };
+        let Some(state) = states.iter().find(|state| state.plane_id == info.plane_id) else {
+            return false;
+        };
+        if state.crtc_id != output.info.crtc_id || state.fb_id != request.fb.0 {
+            return false;
+        }
+    }
+    true
+}
 fn apply_present_ops(
     atomic: &mut dyn AtomicCommit,
     output: &DrmOutput,
@@ -1188,25 +1373,21 @@ impl DrmKmsDevice {
         let path = path.as_ref().to_path_buf();
         let fd = match &opener {
             Some(opener) => opener(&path)?,
-            None => {
-                // SAFETY: open is called with a NUL-terminated path from a
-                // trusted configuration and returns a new owned fd.
-                let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
-                    .map_err(|_| BackendError::Unavailable("invalid DRM path".to_string()))?;
-                let raw = unsafe {
-                    nix::libc::open(c_path.as_ptr(), nix::libc::O_RDWR | nix::libc::O_CLOEXEC)
-                };
-                if raw < 0 {
-                    return Err(BackendError::Unavailable(format!(
-                        "open {}: {}",
-                        path.display(),
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                // SAFETY: raw is a newly opened fd owned by this device.
-                SeatDevice::owned(unsafe { OwnedFd::from_raw_fd(raw) })
-            }
+            None => Self::open_fd(&path)?,
         };
+        Self::open_with_device(fd, path, expected_outputs, clock, opener)
+    }
+
+    /// Open a device whose fd was already proven and returned by the platform
+    /// device authority. Used by the managed C-R6 path so the backend never
+    /// reopens or falls back to a direct node open.
+    pub fn open_with_device(
+        fd: SeatDevice,
+        path: PathBuf,
+        expected_outputs: &[OutputConfig],
+        clock: Arc<dyn Clock>,
+        opener: Option<DeviceOpener>,
+    ) -> Result<Self, BackendError> {
         let lib = LibDrm::load()?;
         let mut device = DrmKmsDevice {
             lib,
@@ -1222,6 +1403,24 @@ impl DrmKmsDevice {
         };
         device.probe(expected_outputs)?;
         Ok(device)
+    }
+
+    fn open_fd(path: &Path) -> Result<SeatDevice, BackendError> {
+        // SAFETY: open is called with a NUL-terminated path from a
+        // trusted configuration and returns a new owned fd.
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| BackendError::Unavailable("invalid DRM path".to_string()))?;
+        let raw =
+            unsafe { nix::libc::open(c_path.as_ptr(), nix::libc::O_RDWR | nix::libc::O_CLOEXEC) };
+        if raw < 0 {
+            return Err(BackendError::Unavailable(format!(
+                "open {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: raw is a newly opened fd owned by this device.
+        Ok(SeatDevice::owned(unsafe { OwnedFd::from_raw_fd(raw) }))
     }
 
     /// Probe-derived plane capability: an output without a usable overlay
@@ -1584,7 +1783,12 @@ impl DrmKmsDevice {
                 run_present_commit(&mut atomic, &output, planes, submission_sequence)
             },
             || self.wait_flip(fd, submission_sequence, timeout),
-            || self.plane_states_for(output_id),
+            || {
+                let crtc_active = self.read_crtc_active(&output);
+                let plane_states = self.plane_states_for(output_id)?;
+                require_flip_evidence(output_id, &output, planes, &plane_states, crtc_active)?;
+                Ok(plane_states)
+            },
         )
     }
 
@@ -1645,6 +1849,28 @@ impl DrmKmsDevice {
         plane_state_from_values(info, &values)
     }
 
+    fn read_crtc_active(&self, output: &DrmOutput) -> bool {
+        let Some(active_property) = output.crtc_props.get("ACTIVE").copied() else {
+            return false;
+        };
+        let fd = self.fd.as_raw_fd();
+        let props =
+            unsafe { (self.lib.obj_get_props)(fd, output.info.crtc_id, DRM_MODE_OBJECT_CRTC) };
+        if props.is_null() {
+            return false;
+        }
+        let mut active = false;
+        let props_ref = unsafe { &*props };
+        for index in 0..props_ref.count_props as usize {
+            let property = unsafe { *props_ref.props.add(index) };
+            if property == active_property {
+                active = unsafe { *props_ref.prop_values.add(index) } != 0;
+            }
+        }
+        unsafe { (self.lib.free_obj_props)(props) };
+        active
+    }
+
     fn plane_states_for(&self, output_id: u64) -> Result<Vec<PlaneState>, BackendError> {
         let output = self
             .output(output_id)
@@ -1697,6 +1923,78 @@ impl DrmKmsDevice {
             observed_at_ns: self.clock.mono_ns(),
         })
     }
+
+    /// Tear down every KMS object tied to the current fd and install
+    /// `new_fd` as the active device, re-probing the expected output set.
+    fn install_device_fd(
+        &mut self,
+        new_fd: SeatDevice,
+        expected: &[OutputConfig],
+    ) -> Result<(), BackendError> {
+        let old_fd = self.fd.as_raw_fd();
+        for (_, mapping) in self.dumb.drain() {
+            unsafe {
+                (self.lib.rm_fb)(old_fd, mapping.fb_id);
+                nix::libc::munmap(mapping.map, mapping.map_len);
+                (self.lib.destroy_dumb)(old_fd, mapping.handle);
+            }
+        }
+        for (_, imported) in self.imported.drain() {
+            unsafe {
+                (self.lib.rm_fb)(old_fd, imported.fb_id);
+                for handle in imported.handles {
+                    (self.lib.close_buffer_handle)(old_fd, handle);
+                }
+            }
+        }
+        for output in &self.outputs {
+            unsafe { (self.lib.destroy_blob)(old_fd, output.mode_blob) };
+        }
+        self.outputs.clear();
+        self.kms_outputs.clear();
+        self.fd = new_fd;
+        self.probe(expected)
+    }
+}
+fn require_flip_evidence(
+    output_id: u64,
+    output: &DrmOutput,
+    requests: &[PlaneRequest],
+    states: &[PlaneState],
+    crtc_active: bool,
+) -> Result<(), BackendError> {
+    if submitted_planes_bound(output, requests, states, crtc_active) {
+        return Ok(());
+    }
+    eprintln!("seatloom-drm: flip output={output_id} did not bind the submitted planes");
+    Err(BackendError::Protocol(
+        "flip completed without submitted planes bound".to_string(),
+    ))
+}
+
+fn completion_matches_submission(
+    output: &KmsOutput,
+    requests: &[PlaneRequest],
+    states: &[PlaneState],
+) -> bool {
+    let mut observed = states
+        .iter()
+        .filter(|state| state.plane_type != PlaneType::Cursor);
+    for request in requests
+        .iter()
+        .filter(|request| request.plane_type != PlaneType::Cursor)
+    {
+        let Some(state) = observed.next() else {
+            return false;
+        };
+        if state.plane_type != request.plane_type
+            || state.crtc_id != output.crtc_id
+            || state.fb_id != request.fb.0
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl CompositionTargetHost for DrmKmsDevice {
@@ -1953,29 +2251,19 @@ impl KmsOps for DrmKmsDevice {
                 SeatDevice::owned(unsafe { OwnedFd::from_raw_fd(raw) })
             }
         };
-        let old_fd = self.fd.as_raw_fd();
-        for (_, mapping) in self.dumb.drain() {
-            unsafe {
-                (self.lib.rm_fb)(old_fd, mapping.fb_id);
-                nix::libc::munmap(mapping.map, mapping.map_len);
-                (self.lib.destroy_dumb)(old_fd, mapping.handle);
-            }
-        }
-        for (_, imported) in self.imported.drain() {
-            unsafe {
-                (self.lib.rm_fb)(old_fd, imported.fb_id);
-                for handle in imported.handles {
-                    (self.lib.close_buffer_handle)(old_fd, handle);
-                }
-            }
-        }
-        for output in &self.outputs {
-            unsafe { (self.lib.destroy_blob)(old_fd, output.mode_blob) };
-        }
-        self.outputs.clear();
-        self.kms_outputs.clear();
-        self.fd = new_fd;
-        self.probe(&expected)
+        self.install_device_fd(new_fd, &expected)
+    }
+
+    fn replace_device_fd(&mut self, fd: BorrowedFd<'_>) -> Result<(), BackendError> {
+        let expected: Vec<OutputConfig> = self
+            .outputs
+            .iter()
+            .map(|output| OutputConfig::standard("drm", output.info.width, output.info.height))
+            .collect();
+        let owned = fd
+            .try_clone_to_owned()
+            .map_err(|err| BackendError::Unavailable(format!("duplicate device fd: {err}")))?;
+        self.install_device_fd(SeatDevice::owned(owned), &expected)
     }
 }
 
@@ -2093,7 +2381,7 @@ fn plane_type_from_props(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::TrustedLayerDescriptor;
+    use crate::backend::{SystemLayer, TrustedLayerDescriptor};
     use crate::trusted_ui::TrustedLayerKind;
     use seatloom_protocol::PlaneDesc;
     use std::os::fd::AsFd;
@@ -2113,6 +2401,7 @@ mod tests {
         fail_after_commit: Option<BackendError>,
         fail_plane_query: Option<BackendError>,
         fail_plane_present: bool,
+        misbind_flip: bool,
         fail_import: bool,
         fail_dumb: bool,
         fail_overlay_at: Option<usize>,
@@ -2147,6 +2436,7 @@ mod tests {
                 fail_after_commit: None,
                 fail_plane_query: None,
                 fail_plane_present: false,
+                misbind_flip: false,
                 fail_import: false,
                 fail_dumb: false,
                 fail_overlay_at: None,
@@ -2309,6 +2599,11 @@ mod tests {
                     zpos: plane.zpos,
                 })
                 .collect();
+            if self.misbind_flip {
+                for plane in &mut self.last_planes {
+                    plane.crtc_id = 0;
+                }
+            }
             Ok(FlipCompletion {
                 output_id,
                 output_generation: 1,
@@ -2650,12 +2945,102 @@ mod tests {
     }
 
     #[test]
+    fn system_frame_composes_rendered_trusted_layers_and_presents_primary() {
+        let mut backend = DrmKmsBackend::new(
+            Box::new(MockKms::new()),
+            Arc::new(crate::model::SystemClock),
+        );
+        let layers = vec![
+            SystemLayer {
+                descriptor: layer(1, TrustedLayerKind::SafetyBase),
+                pixels: trusted_surface(1, TrustedLayerKind::SafetyBase, 64, 48, true),
+            },
+            SystemLayer {
+                descriptor: layer(2, TrustedLayerKind::Greeter),
+                pixels: trusted_surface(2, TrustedLayerKind::Greeter, 64, 48, true),
+            },
+        ];
+        let decision = backend.submit_system(1, 1, &layers);
+        assert!(matches!(decision, BackendDecision::Presented(_)));
+        let completion = backend.last_flip().expect("flip evidence");
+        assert_eq!(completion.planes.len(), 1);
+        assert_eq!(completion.output_generation, 1);
+    }
+
+    #[test]
+    fn system_frame_without_layers_or_known_output_is_rejected() {
+        let mut backend = DrmKmsBackend::new(
+            Box::new(MockKms::new()),
+            Arc::new(crate::model::SystemClock),
+        );
+        assert!(matches!(
+            backend.submit_system(1, 1, &[]),
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
+        let layers = [SystemLayer {
+            descriptor: layer(1, TrustedLayerKind::SafetyBase),
+            pixels: trusted_surface(1, TrustedLayerKind::SafetyBase, 64, 48, true),
+        }];
+        assert!(matches!(
+            backend.submit_system(99, 1, &layers),
+            BackendDecision::Rejected(Reason::Unavailable)
+        ));
+    }
+
+    #[test]
     fn unknown_commit_outcome_is_uncertain_and_not_presented() {
         let mut mock = MockKms::new();
         mock.fail_present = Some(BackendError::Protocol("flip timeout".to_string()));
         let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
         let decision = backend.submit(&frame(PresentationPath::DirectScanout, Vec::new()), &[]);
         assert!(matches!(decision, BackendDecision::Uncertain(_)));
+    }
+
+    #[test]
+    fn misbound_flip_completion_is_uncertain_and_records_no_flip() {
+        let mut mock = MockKms::new();
+        mock.misbind_flip = true;
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        let layers = vec![SystemLayer {
+            descriptor: layer(1, TrustedLayerKind::SafetyBase),
+            pixels: trusted_surface(1, TrustedLayerKind::SafetyBase, 64, 48, true),
+        }];
+        let decision = backend.submit_system(1, 1, &layers);
+        assert!(matches!(decision, BackendDecision::Uncertain(_)));
+        assert!(backend.last_flip().is_none());
+    }
+
+    #[test]
+    fn misbound_system_frame_does_not_publish_greeter_or_success_trace() {
+        let mut mock = MockKms::new();
+        mock.misbind_flip = true;
+        let clock: Arc<dyn crate::model::Clock> = Arc::new(crate::model::ManualClock::new(1));
+        let mut engine = crate::engine::Engine::new(
+            crate::model::EngineConfig::new(crate::model::SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 64, 48)],
+            }),
+            clock.clone(),
+            Arc::new(crate::model::StaticProcessVerifier::new()),
+            crate::credential::CredentialSigner::new([9; 32], 1),
+            Box::new(DrmKmsBackend::new(Box::new(mock), clock)),
+        )
+        .expect("engine");
+        let layer = engine
+            .show_trusted_layer(1, TrustedLayerKind::SafetyBase, 1, true, true)
+            .expect("trusted base");
+        let rendered = vec![(
+            layer.layer_id,
+            trusted_surface(layer.layer_id, TrustedLayerKind::SafetyBase, 64, 48, true),
+        )];
+        assert!(engine.present_system_frame(1, &rendered).is_err());
+        let generation = engine.output_generation(1).expect("output generation");
+        assert!(!engine.system().trusted_coverage_proven(1, generation));
+        assert!(!engine.trace_json().contains("flip_confirmed"));
+        assert_ne!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Greeter
+        );
     }
 
     #[test]
@@ -3016,6 +3401,10 @@ mod tests {
         let mut mock = MockKms::new();
         mock.fail_reopen = true;
         let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        assert!(backend.set_session_enabled(true).is_ok());
+        backend
+            .set_session_enabled(false)
+            .expect("disable before resume");
         assert!(backend.set_session_enabled(true).is_err());
 
         let mut mock = MockKms::new();
@@ -3122,6 +3511,139 @@ mod tests {
             zpos: Some(0),
             alpha: None,
         }
+    }
+
+    fn plane_state(plane_id: u32, plane_type: PlaneType, crtc_id: u32, fb_id: u32) -> PlaneState {
+        PlaneState {
+            plane_id,
+            plane_type,
+            crtc_id,
+            fb_id,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            crtc_x: 0,
+            crtc_y: 0,
+            crtc_w: 0,
+            crtc_h: 0,
+            zpos: None,
+        }
+    }
+
+    #[test]
+    fn flip_evidence_requires_submitted_planes_bound_to_the_active_crtc() {
+        let output = atomic_test_output(0, None);
+        let request = primary_plane();
+        let bound = [plane_state(35, PlaneType::Primary, 20, 100)];
+        assert!(submitted_planes_bound(
+            &output,
+            std::slice::from_ref(&request),
+            &bound,
+            true
+        ));
+        assert!(!submitted_planes_bound(
+            &output,
+            std::slice::from_ref(&request),
+            &bound,
+            false
+        ));
+        let zero = [plane_state(35, PlaneType::Primary, 0, 0)];
+        assert!(!submitted_planes_bound(
+            &output,
+            std::slice::from_ref(&request),
+            &zero,
+            true
+        ));
+        let wrong_crtc = [plane_state(35, PlaneType::Primary, 21, 100)];
+        assert!(!submitted_planes_bound(
+            &output,
+            std::slice::from_ref(&request),
+            &wrong_crtc,
+            true
+        ));
+        let wrong_fb = [plane_state(35, PlaneType::Primary, 20, 101)];
+        assert!(!submitted_planes_bound(
+            &output,
+            std::slice::from_ref(&request),
+            &wrong_fb,
+            true
+        ));
+        assert!(!submitted_planes_bound(
+            &output,
+            std::slice::from_ref(&request),
+            &[],
+            true
+        ));
+    }
+
+    #[test]
+    fn flip_evidence_rejects_a_missing_or_misbound_overlay_plane() {
+        let output = atomic_test_output(1, None);
+        let primary = primary_plane();
+        let overlay = PlaneRequest {
+            plane_type: PlaneType::Overlay,
+            fb: FramebufferId(200),
+            width: 64,
+            height: 48,
+            zpos: Some(1),
+            alpha: None,
+        };
+        let requests = [primary, overlay];
+        let both_bound = [
+            plane_state(35, PlaneType::Primary, 20, 100),
+            plane_state(40, PlaneType::Overlay, 20, 200),
+        ];
+        assert!(submitted_planes_bound(
+            &output,
+            &requests,
+            &both_bound,
+            true
+        ));
+        let primary_only = [plane_state(35, PlaneType::Primary, 20, 100)];
+        assert!(!submitted_planes_bound(
+            &output,
+            &requests,
+            &primary_only,
+            true
+        ));
+        let overlay_wrong_crtc = [
+            plane_state(35, PlaneType::Primary, 20, 100),
+            plane_state(40, PlaneType::Overlay, 21, 200),
+        ];
+        assert!(!submitted_planes_bound(
+            &output,
+            &requests,
+            &overlay_wrong_crtc,
+            true
+        ));
+        let overlay_wrong_fb = [
+            plane_state(35, PlaneType::Primary, 20, 100),
+            plane_state(40, PlaneType::Overlay, 20, 201),
+        ];
+        assert!(!submitted_planes_bound(
+            &output,
+            &requests,
+            &overlay_wrong_fb,
+            true
+        ));
+    }
+
+    #[test]
+    fn misbound_or_inactive_plane_states_are_rejected_by_the_present_check() {
+        let output = atomic_test_output(0, None);
+        let request = primary_plane();
+        let bound = [plane_state(35, PlaneType::Primary, 20, 100)];
+        let wrong_crtc = [plane_state(35, PlaneType::Primary, 21, 100)];
+        for (states, active) in [(&bound, false), (&wrong_crtc, true)] {
+            let error =
+                require_flip_evidence(1, &output, std::slice::from_ref(&request), states, active)
+                    .expect_err("evidence must be rejected");
+            assert!(matches!(error, BackendError::Protocol(_)));
+        }
+        assert!(
+            require_flip_evidence(1, &output, std::slice::from_ref(&request), &bound, true).is_ok()
+        );
     }
 
     #[test]
