@@ -1855,7 +1855,7 @@ impl SeatEffectCommitter {
         authority: Option<&RevocationAuthority>,
         config_source: Option<&SubmissionConfigSource>,
     ) -> BeginAuthOutcome {
-        self.commit_begin_auth_mode(view, binding, authority, config_source, false)
+        self.commit_begin_auth_mode(view, binding, authority, config_source, false, None)
     }
 
     /// The poll-driven entry must never wait on a held Engine or job lock:
@@ -1866,8 +1866,16 @@ impl SeatEffectCommitter {
         binding: &SubmitAuthBinding,
         authority: Option<&RevocationAuthority>,
         config_source: Option<&SubmissionConfigSource>,
+        authority_live: Option<&dyn Fn() -> bool>,
     ) -> BeginAuthOutcome {
-        self.commit_begin_auth_mode(view, binding, authority, config_source, true)
+        self.commit_begin_auth_mode(
+            view,
+            binding,
+            authority,
+            config_source,
+            true,
+            authority_live,
+        )
     }
 
     fn commit_begin_auth_mode(
@@ -1877,12 +1885,18 @@ impl SeatEffectCommitter {
         authority: Option<&RevocationAuthority>,
         config_source: Option<&SubmissionConfigSource>,
         nonblocking: bool,
+        authority_live: Option<&dyn Fn() -> bool>,
     ) -> BeginAuthOutcome {
         let _ = config_source;
         match (authority, binding.handle) {
-            (Some(authority), Some(handle)) => {
-                self.commit_begin_auth_authority(view, binding, authority, handle, nonblocking)
-            }
+            (Some(authority), Some(handle)) => self.commit_begin_auth_authority(
+                view,
+                binding,
+                authority,
+                handle,
+                nonblocking,
+                authority_live,
+            ),
             // The authority-backed transaction is the only authorized
             // challenge/secret issuance path. Calls without both an authority
             // and an attempt handle are sealed and never issue a challenge,
@@ -1903,6 +1917,7 @@ impl SeatEffectCommitter {
         authority: &RevocationAuthority,
         handle: AttemptHandle,
         nonblocking: bool,
+        authority_live: Option<&dyn Fn() -> bool>,
     ) -> BeginAuthOutcome {
         #[cfg(test)]
         if let Some(hook) = self.before_begin_auth_commit.clone() {
@@ -1952,6 +1967,14 @@ impl SeatEffectCommitter {
         if self.gate.effect_latch_sealed() {
             authority.revoke_pre_challenge(handle, crate::revocation::Disposition::Stale);
             return BeginAuthOutcome::Stale;
+        }
+        if let Some(live) = authority_live {
+            if !live() {
+                authority.revoke_pre_challenge(handle, crate::revocation::Disposition::Rejected);
+                return BeginAuthOutcome::Rejected(
+                    "login authority proof is no longer live".to_string(),
+                );
+            }
         }
         let _ = self.auth_timeout;
         match authority.commit_begin_auth_transaction(&mut engine, &mut jobs, handle, binding) {

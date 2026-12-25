@@ -143,6 +143,7 @@ cannot substitute another file. Required keys:
 | `seat_unit_template` | static per-seat template instance pattern `<prefix>@%i.service` (`%s` alias); `SystemSeat` is escaped with `systemd-escape` and must round-trip |
 | `service_account`, `service_uid` | dedicated non-root account and its numeric UID (resolved locally, never defaulted) |
 | `greeter_pam_service`, `user_pam_service` | separate device-session and human-login PAM service literals |
+| `user_pam_runtime_view` | C-71-B1 immutable human-login PAM runtime view for the config generation: `library`, effective `service_policy`, recursively `included_policies` and referenced `modules`, each with an absolute path and `sha256`; a missing or mismatched file fails the acceptance proof. The authority instance retains the verified library, policy, includes and modules in sealed anonymous descriptors and exposes the effective policy under the declared service name through a process-local path redirect, so PAM keeps the declared `PAM_SERVICE` identity while same-UID peers cannot replace the view |
 | `greeter_pam_stack_verified` | `true` only when the greeter stack has paired `pam_systemd` registration and teardown |
 | `channel_path`, `channel_mode` | protected local anchor channel path and mode (owner rw, closed to other users) |
 | `systemd_version_min`, `logind_version_min` | supported platform versions |

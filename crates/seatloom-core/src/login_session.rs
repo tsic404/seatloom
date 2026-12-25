@@ -35,6 +35,10 @@ pub struct SessionLaunch {
     pub login_generation: u32,
     pub domain: u64,
     pub pam_service: String,
+    /// Protected config generation the accepted attempt was bound to.
+    pub config_generation: String,
+    /// Fixed session entry from that same protected config generation.
+    pub fixed_entry: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +98,26 @@ impl VerifiedSessionEntry {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// True only when both verified descriptors still refer to the same
+    /// underlying file object and metadata. Used to detect a same-path
+    /// replacement between submission acceptance and execution.
+    pub fn same_object(&self, other: &Self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(left), Ok(right)) = (self.file.metadata(), other.file.metadata()) else {
+            return false;
+        };
+        left.dev() == right.dev()
+            && left.ino() == right.ino()
+            && left.mode() == right.mode()
+            && left.uid() == right.uid()
+            && left.gid() == right.gid()
+            && left.size() == right.size()
+            && left.mtime() == right.mtime()
+            && left.mtime_nsec() == right.mtime_nsec()
+            && left.ctime() == right.ctime()
+            && left.ctime_nsec() == right.ctime_nsec()
     }
 }
 
@@ -554,6 +578,8 @@ mod tests {
             login_generation: 1,
             domain: 1,
             pam_service: "seatloom".to_string(),
+            config_generation: "deployment".to_string(),
+            fixed_entry: "/usr/libexec/seatloom-session".to_string(),
         }
     }
 

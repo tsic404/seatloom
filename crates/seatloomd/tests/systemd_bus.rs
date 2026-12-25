@@ -300,6 +300,14 @@ fn deployment_config(service_uid: u32) -> DeploymentConfig {
         "service_uid": service_uid,
         "greeter_pam_service": "seatloom-greeter",
         "user_pam_service": "seatloom",
+        "user_pam_runtime_view": {
+            "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+            "service_policy": {"path": "/etc/pam.d/seatloom", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+            "included_policies": [],
+            "modules": [
+                {"path": "/usr/lib/security/pam_unix.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+            ]
+        },
         "greeter_pam_stack_verified": true,
         "channel_path": "/run/seatloom/runtime/anchor.sock",
         "channel_mode": 0o600,
