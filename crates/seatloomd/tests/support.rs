@@ -772,6 +772,8 @@ fn default_startup_without_composition_mode_flag_applies_direct_and_fallback() {
     let log = std::fs::File::create(&log_path).expect("daemon log");
     let mut command = Command::new(env!("CARGO_BIN_EXE_seatloomd"));
     command
+        .arg("--seat")
+        .arg("seat0")
         .arg("--backend")
         .arg("headless")
         .arg("--session")

@@ -60,6 +60,15 @@ install -m 0755 "$target_dir/$target_subdir/seatloom-support" "$stage/bin/seatlo
 
 cp README.md "$stage/share/doc/seatloom/README.md"
 cp docs/*.md "$stage/share/doc/seatloom/"
+install -m 0644 packaging/seatloomd.service "$stage/share/seatloom/seatloomd.service"
+install -m 0644 packaging/seatloom-session-anchor@.service \
+    "$stage/share/seatloom/seatloom-session-anchor@.service"
+install -D -m 0644 packaging/tmpfiles.d/seatloom.conf \
+    "$stage/share/seatloom/tmpfiles.d/seatloom.conf"
+install -D -m 0644 packaging/pam.d/seatloom "$stage/share/seatloom/pam.d/seatloom"
+install -D -m 0644 packaging/pam.d/seatloom-greeter \
+    "$stage/share/seatloom/pam.d/seatloom-greeter"
+install -m 0644 packaging/seatloomd.env.example "$stage/share/seatloom/seatloomd.env.example"
 
 "$stage/bin/seatloom-support" --json >"$stage/share/seatloom/support-matrix.json"
 

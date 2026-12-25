@@ -1,0 +1,14 @@
+# Human login PAM service used by seatloomd --display-manager.
+#
+# C-R6-P keeps the human login stack separate from the greeter/device-session
+# stack. The literal service name is a release deployment value
+# (user_pam_service in the protected deployment config); install this stack
+# under that name.
+#
+# Authentication, account permission and session accounting stay with the
+# system login authority. pam_systemd registers the user session and closes it
+# on logout (paired open/close).
+auth required pam_unix.so
+account required pam_unix.so
+session required pam_systemd.so
+session optional pam_unix.so

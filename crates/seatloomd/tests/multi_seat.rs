@@ -280,11 +280,7 @@ fn supervisor_public_status_keeps_published_seat_response_for_support_tool() {
     supervisor.stop();
 }
 
-// Chain 8 owns the production multi-Seat daemon entry (--seat/SEATLOOM_SEATS,
-// per-Seat DRM mapping and readiness); these formal-entry cases stay disabled
-// until that layer wires the binary instead of changing the published default.
 #[test]
-#[ignore = "chain 8: formal multi-Seat daemon entry is delivered there"]
 fn formal_entry_uses_configured_logical_seats_and_ignores_logind_directory() {
     let dir = tempfile::tempdir().expect("tempdir");
     let logind = dir.path().join("logind-seats");
@@ -339,7 +335,6 @@ fn formal_entry_uses_configured_logical_seats_and_ignores_logind_directory() {
 }
 
 #[test]
-#[ignore = "chain 8: formal multi-Seat daemon entry is delivered there"]
 fn formal_entry_physical_multi_seat_refuses_incomplete_mapping_before_any_open() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut command, control, ready, log, _producer) = base_command(
@@ -368,4 +363,40 @@ fn formal_entry_physical_multi_seat_refuses_incomplete_mapping_before_any_open()
         log.contains("requires a DRM mapping for every Seat"),
         "diagnostic must name missing mapping: {log}"
     );
+}
+
+#[test]
+fn display_manager_entry_requires_protected_deployment_and_session_command() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut command, control, ready, log, _producer) =
+        base_command(dir.path(), &["--display-manager"], &[]);
+    let mut child = command.spawn().expect("spawn seatloomd");
+    let status = wait_exit(&mut child, Duration::from_secs(5)).expect("must exit");
+    assert_eq!(status.code(), Some(2));
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(output.contains("unconfigured"), "{output}");
+    assert!(output.contains("--deployment-config"), "{output}");
+    assert!(!ready.exists());
+    assert!(!control.exists());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("deployment.json");
+    std::fs::write(&config, b"{}").expect("write deployment config");
+    let (mut command, control, ready, log, _producer) = base_command(
+        dir.path(),
+        &[
+            "--display-manager",
+            "--deployment-config",
+            config.to_str().expect("config"),
+        ],
+        &[],
+    );
+    let mut child = command.spawn().expect("spawn seatloomd");
+    let status = wait_exit(&mut child, Duration::from_secs(5)).expect("must exit");
+    assert_eq!(status.code(), Some(2));
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(output.contains("unconfigured"), "{output}");
+    assert!(output.contains("--session-command"), "{output}");
+    assert!(!ready.exists());
+    assert!(!control.exists());
 }
