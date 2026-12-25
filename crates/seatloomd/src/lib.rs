@@ -8,6 +8,8 @@
 
 pub mod composition;
 pub mod control;
+pub mod deployment;
+pub mod logind;
 pub mod package;
 pub mod proc;
 pub mod server;
