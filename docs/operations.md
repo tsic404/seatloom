@@ -54,6 +54,13 @@ seatloom-<version>-<target>.tar.gz.sha256
   share/doc/seatloom/{README.md,docs/*.md}
   share/seatloom/package.env        # shell-readable identity
   share/seatloom/package.json       # machine-readable identity
+  share/seatloom/deployment.json.example
+  share/seatloom/seatloomd.env.example
+  share/seatloom/seatloomd.service
+  share/seatloom/seatloom-session-anchor@.service
+  share/seatloom/tmpfiles.d/seatloom.conf
+  share/seatloom/pam.d/seatloom
+  share/seatloom/pam.d/seatloom-greeter
   share/seatloom/support-matrix.json
   share/seatloom/MANIFEST.sha256
 ```
@@ -63,11 +70,14 @@ seatloom-<version>-<target>.tar.gz.sha256
 ```sh
 # install (checks the sidecar checksum, the binary identity and readiness)
 sudo bash packaging/install.sh dist/seatloom-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
-    --prefix /usr/local
+    --prefix /usr/local --session-command /path/to/luwe-session \
+    --deployment-seat seat0=seat0=/dev/dri/card0
 
 # unprivileged verification into a temporary prefix
-bash packaging/install.sh dist/seatloom-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
-    --prefix "$PWD/prefix"
+SEATLOOM_SESSION_COMMAND=/path/to/luwe-session \
+    bash packaging/install.sh dist/seatloom-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+    --prefix "$PWD/prefix" --service-account "$(id -un)" --service-uid "$(id -u)" \
+    --deployment-seat seat0=seat0=/dev/dri/card0
 ```
 
 The installer keeps every version under `<prefix>/lib/seatloom/<version>-<target>` and points
@@ -85,6 +95,17 @@ are symlinks into `current`. The previous version stays on disk.
   fails unless `buffer.v1` is announced. `--no-check` skips that probe.
   Headless proves process, socket, protocol and identity readiness only; it is
   not physical output evidence.
+- **Deployment config**: the installer creates the packaged service account
+  when running as root and writes an administrator-protected `deployment.json`
+  (root-owned `0640` with service group read, or read-only `0400` for an
+  unprivileged install) from locally verified binaries, `/etc/pam.d` stacks
+  and their PAM runtime view digests. An explicit `--deployment-seat` is
+  required; no Seat or card is guessed. An existing valid, administrator-
+  protected config is preserved only when it agrees with the installed
+  unit/env; conflicting or invalid config, or an unverified greeter stack,
+  refuses the install without switching the active version. The installer also installs
+  `seatloomd.service`, `seatloom-session-anchor@.service`, the tmpfiles entry
+  and `seatloomd.env`, and runs `seatloom-support --verify-deployment-config`.
 
 Identity checks:
 
@@ -129,8 +150,12 @@ the active producer and its first frame is actually presented.
 The protected C-R6-P deployment values are release-owned, not application ABI,
 and never selectable by a runtime requester. `seatloomd` embeds no default for
 them: a missing, invalid or unprotected value fails closed as `unconfigured`
-and no Seat is exposed. The file must be a regular JSON file, owned by root or
-the service UID, with no group/other permission bit (mode `0600` or stricter).
+and no Seat is exposed. The file must be a regular JSON file. A formal system
+install writes it root-owned with group read for the service account (mode
+`0640`); an unprivileged install writes it read-only to the service account
+(mode `0400`). The running account must never be able to modify it. Trusted
+owners are supplied externally by the verifier (root or the running service
+UID); the `service_uid` declared inside the file never expands that list.
 The path is opened `O_NOFOLLOW` and the file type, size, mode and owner are
 verified with `fstat` on the same descriptor that is parsed, so a path swap
 cannot substitute another file. Required keys:
@@ -150,17 +175,24 @@ cannot substitute another file. Required keys:
 | `service_account`, `service_uid` | dedicated non-root account and its numeric UID (resolved locally, never defaulted) |
 | `greeter_pam_service`, `user_pam_service` | separate device-session and human-login PAM service literals |
 | `user_pam_runtime_view` | C-71-B1 immutable human-login PAM runtime view for the config generation: `library`, effective `service_policy`, recursively `included_policies` and referenced `modules`, each with an absolute path and `sha256`; a missing or mismatched file fails the acceptance proof. The authority instance retains the verified library, policy, includes and modules in sealed anonymous descriptors and exposes the effective policy under the declared service name through a process-local path redirect, so PAM keeps the declared `PAM_SERVICE` identity while same-UID peers cannot replace the view |
-| `greeter_pam_stack_verified` | `true` only when the greeter stack has paired `pam_systemd` registration and teardown |
+| `greeter_pam_runtime_view` | immutable device-session greeter PAM view for the same config generation (`library`, effective `service_policy`, no includes, and modules, each with absolute path and `sha256`). Verification requires the separately named greeter policy to stay inside the fixed passwordless allowlist: `pam_permit`, `pam_succeed_if` for the service account, `pam_unix` account only, and a required `session pam_systemd` line |
+| `greeter_pam_stack_verified` | `true` only when the greeter view is present and passes the paired `pam_systemd`/passwordless verification above |
 | `channel_path`, `channel_mode` | protected local anchor channel path and mode (owner rw, closed to other users) |
 | `systemd_version_min`, `logind_version_min` | supported platform versions |
 | `take_control_timeout_ms`, `session_start_timeout_ms`, `login_accept_timeout_ms` | manager/logind call, anchor session-start and login-acceptance bounds |
-| `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card` |
+| `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card`, optional `vt` (1..63 real VT association; omit for a no-VT seat) |
 | `release_tier`, `avatar_authority`, `avatar_formats`, `avatar_max_bytes`, `avatar_max_pixels` | release tier and avatar profile bounds |
 
-This narrowed entry does not enable VT allocation or retirement isolation. A
-deployment config that still carries `vt_allocation`,
-`vt_timeout_ms`, `pause_timeout_ms` or a per-seat `vt` is rejected as
-`unconfigured` instead of silently ignoring the request.
+This narrowed entry does not enable external VT yield/resume handoff: a
+deployment config that carries `vt_allocation`, `vt_timeout_ms` or
+`pause_timeout_ms` is rejected as `unconfigured` instead of silently ignoring
+the request. A per-seat `vt` (1..63) is the release-declared VT association
+for that Seat's greeter device Session; it is accepted from the protected
+config, is never invented for a seat without one, and is migrated on install
+for legacy `seat0` configs to the real active console VT. An absent sysfs
+entry keeps no VT; unreadable, malformed or out-of-range sysfs content fails
+the migration closed. The
+installer accepts `--deployment-seat LOGICAL=SYSTEM=CARD[@VT]`.
 
 ### Managed device sessions and anchors
 
@@ -168,17 +200,44 @@ Configured Seats are candidates only: `seatloomd` connects to the current
 logind owner and requires `ListSeats` to list the configured `system_seat`
 before it starts an anchor instance or opens a device session for that Seat.
 A missing or unknown seat is refused without disturbing seats that were
-already proven. This narrowed entry reconciles seats at startup only; it does
-not adopt a later `SeatNew` or retire on `SeatRemoved`, so those platform
-lifecycle events are left to a later entry instead of running a half-open
-lifecycle path.
+already proven. An authority-bound lifecycle subscription stays alive even
+with zero proven Seats: it re-reads the current Seat directory after every
+subscribe or resubscribe, adopts a listed configured Seat that is not running
+under a fresh monotonic routing id, and accepts `SeatNew`/`SeatRemoved` only
+from the current logind owner and manager object after checking the current
+authority. An authority-confirmed removal withdraws the public route at
+acceptance and starts one 500 ms missing-proof budget. Every Seat in the
+confirmed batch has its route withdrawn and its observable isolation verdict
+recorded before stop-scanout, session release or worker joins begin. The
+Engine is quarantined as soon as its lock is available; if the lock stays
+contended, the lock-free effect latch sealed at acceptance is the observable
+isolation verdict, so blocked cleanup of one Seat cannot postpone another.
+Every producer socket `sendmsg`, trusted-input push, readiness transition and
+DRM atomic commit takes the same per-Seat write-port gate after preparation and
+before the irreversible write, so a seal that acquires the gate first publishes
+nothing. A DRM commit releases the write-port gate immediately after
+`drmModeAtomicCommit`; `wait_flip` and plane evidence run afterwards as the
+completion receipt, and missing evidence isolates the output without recycling
+its framebuffers or tickets. A write that won the gate before the seal remains
+in the old ledger and does not extend the shared isolation budget. Retirement
+closes the write-port gate without waiting: a free gate is recorded as
+write-port closed (`fail-closed` proven), while an occupied gate is recorded as
+write-port unknown and quarantined, keeps its generation, device and tickets,
+and leaves cleanup and same-domain candidates unsettled.
+Retired Seats keep their sealed Engine, closed session, anchor and unsettled
+trusted record; a later candidate sharing a still-unsettled or quarantined
+control domain starts isolated, and a same-name Seat gets a new generation
+rather than reusing the old ledger. Seat removal itself never requests
+closing the live login or terminates user processes.
 
 Each proven Seat subscribes to its own authority-bound logind event stream. A
 cooperative pause seals the effect latch before any wait, stops scanout and
 answers `PauseDeviceComplete` once within the signal's single deadline; a
 `force`, `gone`, owner change or stream loss isolates the Seat instead. A
-`ResumeDevice` installs only a newly proven device fd, and a failed or
-unproven pause leaves the Seat isolated.
+`ResumeDevice` installs only a newly proven device fd, and a proven resume
+commits the new generation's safe surface while the temporary pause latch is
+still set before reopening the gate. A permanent force seal refuses that frame
+and keeps the gate closed; a failed or unproven pause leaves the Seat isolated.
 
 Each proven Seat also opens trusted input devices through its controlled
 logind Session (`TakeDevice`) and a managed libinput opener. A cooperative
@@ -209,10 +268,13 @@ descriptor; `GetUnitFileState`, `ListUnitFiles`, unit properties and
 
 `seatloomd` serializes each Seat's start: it confirms the template unit is
 loaded and the full instance is inactive with no queued job, commits the
-pre-start trusted record, and calls `StartUnit(<instance>, "fail")`. It never
-uses `replace`, `replace-irreversibly` or `isolate`, and it never calls
-`StopUnit`, because a stable-unit-name stop cannot be bound atomically to a
-checked `InvocationID`. The template declares:
+pre-start trusted record, and sends the fixed per-seat start request to the
+packaged root-owned `seatloom-anchor-start` broker. The broker accepts only the
+configured anchor instance, rejects any other operation/mode/verb/unit request,
+and calls `StartUnit(<instance>, "fail")`; the service account has no direct
+`manage-units` grant. It never uses `replace`, `replace-irreversibly` or
+`isolate`, and it never calls `StopUnit`, because a stable-unit-name stop
+cannot be bound atomically to a checked `InvocationID`. The template declares:
 
 - `Requisite=seatloomd.service` and `After=seatloomd.service`, so a direct
   start fails when the service is not active instead of pulling it up;
@@ -247,11 +309,18 @@ record. The narrow bootstrap reports the same `InvocationID` from systemd's
 the current unit instance still matches immediately before release, and both
 pidfds match. The anchor then connects to the protected channel, resolves the
 deployment account, applies the trusted greeter environment (`XDG_SEAT` and
-`XDG_SESSION_CLASS=greeter`; this narrowed entry allocates no VT and sets no
-`XDG_VTNR`/`XDG_TTY`), opens the dedicated greeter PAM device session with
-the service account as `PAM_USER`, and reports the created Session ID with a
-live pidfd and process start time. A PAM success that did not register a
-logind Session is a failure.
+`XDG_SESSION_CLASS=greeter`, plus `XDG_VTNR` and `XDG_TTY=/dev/ttyN` only when
+the Seat has a declared `vt`; a no-VT Seat sets neither and invents no VT),
+opens the dedicated greeter PAM device session with the service account as
+`PAM_USER`, and reports the created Session ID with a live pidfd and process
+start time. The design (`managed-device-sessions.md` :33, :35) authorizes
+elevated PAM only for the machine-session lifecycle. The anchor unit carries
+only `CAP_SETUID`; the greeter stack executes from the sealed verified
+runtime view under the fixed module/argument allowlist, `pam_start_confdir`
+runs at the service UID, and only the single `pam_open_session` dispatch runs
+under euid 0 before the service UID is restored immediately. The real UID
+stays the service account throughout and no general privilege is granted. A
+PAM success that did not register a logind Session is a failure.
 
 #### Trusted startup records and restart reconciliation
 
@@ -264,7 +333,8 @@ directory survives a service stop/start and does not survive a reboot. Each
 Seat has one final record named by its full template instance, owned by the
 service UID with mode `0600`. `seatloomd` is the only writer; the bootstrap
 and anchor never inherit the record file or directory handles, and the
-template hides `/run/seatloom/managed-sessions` from its mount view with
+template hides `/run/seatloom/managed-sessions` and
+`/run/seatloom/rescue-consumed` from its mount view with
 `InaccessiblePaths=` even though it shares the service UID. Records hold no
 credentials, device fds or reusable registration grants.
 
@@ -338,12 +408,31 @@ manager and logind readbacks below. The three outcomes are:
 Records do not survive a kernel reboot. A first boot with no final record is
 only an empty initial state when old jobs, live instances, Sessions, control
 requests and unsettled scanout/device objects are all independently excluded;
-a clean systemd/logind directory alone is not enough. This narrowed entry has
-no production readback source for old control requests, device shares, copies
-or scanout, so both a first boot with no final record and a seat that crashed
-after `TakeControl(false)` stay isolated until the designated independent
-rescue path proves the missing obligations. An isolated seat is not resumed
+a clean systemd/logind directory alone is not enough. Production has no
+readback source for old control requests, device shares, copies or scanout, so
+both a first boot with no final record and a seat that crashed after
+`TakeControl(false)` stay isolated until the designated independent rescue
+path proves the missing obligations. An isolated seat is not resumed
 automatically. This fail-closed outcome is part of the contract, not a defect.
+
+The packaged `seatloomd --rescue-empty-seat` entry is that independent rescue
+path for an empty initial state. It runs as root without a running Seatloom
+service, reads the current systemd unit/job state, the current logind owner
+and Sessions, the process table for Seatloom processes and open DRM card or
+control-domain descriptors, and the kernel CRTC/plane/connector state without
+taking DRM master. Every KMS readback uses the same opened and identity-checked
+card descriptor; incomplete enumeration or a missing required CRTC/connector
+property is an error, never an empty scanout. It writes a root-owned,
+non-writable, boot-, bus-authority- and generation-bound proof under
+`/run/seatloom/rescue/` and reads it back before reporting success; any live
+unit, residual Session, Seatloom process, open card descriptor or active
+scanout refuses the proof. The next managed start revalidates the current
+systemd/logind authority, unit/job/Session state, process/card holders and
+KMS readback before consuming the proof once for the exact configured instance
+by recording a nonce-bound marker under `/run/seatloom/rescue-consumed/`; the
+root proof itself is never modified or removed by the daemon. The anchor
+template hides that consumption ledger from its mount view. A missing, stale,
+replayed or mismatched proof leaves the seat isolated.
 
 Only after all criteria for Exited or Released hold and no object remains
 quarantined is the final record deleted and the directory synced; only then
@@ -370,8 +459,8 @@ logind event worker for cooperative `PauseDevice`, `ResumeDevice`,
 `force`/`gone`, owner changes or seat removal, and it does not open a managed
 input share. Those capabilities are carried by separate work and are refused
 rather than half-enabled: `vt_allocation`/`vt_timeout_ms`/`pause_timeout_ms`
-and per-seat `vt` values fail closed as `unconfigured`, and the managed entry
-starts no per-Seat libinput source or input worker.
+values fail closed as `unconfigured`, and the managed entry starts no per-Seat
+libinput source or input worker.
 
 The managed ready file reports `ready`, `input=disabled`,
 `greeter=unavailable`, `seats=N` and `managed-sessions=proven`. It does not
@@ -412,7 +501,9 @@ LUWE deployment sets `SEATLOOM_SESSION_COMMAND` to its `luwe-session`:
 ```sh
 export SEATLOOM_DEPLOYMENT_CONFIG=/etc/seatloom/deployment.json
 export SEATLOOM_SESSION_COMMAND=/path/to/deployment/session-agent
-sudo seatloomd \
+# Seatloom runs as the configured non-root service account; systemd sets this
+# from User=seatloom, and the manual foreground start must not run as root.
+sudo -u seatloom seatloomd \
     --display-manager \
     --deployment-config "$SEATLOOM_DEPLOYMENT_CONFIG" \
     --session-command "$SEATLOOM_SESSION_COMMAND" \
@@ -429,31 +520,61 @@ flags still drive the non-managed logical-Seat path and are not a fallback for
 the managed deployment.
 
 Install the packaged unit, PAM stacks and a release-owned deployment config
-(adjust the prefix if the package was installed elsewhere than `/usr/local`):
+(the installer creates the dedicated `seatloom` service account when run as
+root and writes the protected config from local paths and the installed PAM
+runtime view; adjust the prefix if the package was installed elsewhere than
+`/usr/local`):
 
 ```sh
-sudo install -Dm644 /usr/local/share/seatloom/seatloomd.env.example \
-    /etc/seatloom/seatloomd.env
-# Write /etc/seatloom/deployment.json with the release's protected values,
-# owned by root or the service account and mode 0600.
-sudo install -Dm644 /usr/local/share/seatloom/seatloomd.service \
-    /etc/systemd/system/seatloomd.service
-sudo install -Dm644 /usr/local/share/seatloom/seatloom-session-anchor@.service \
-    /etc/systemd/system/seatloom-session-anchor@.service
-sudo install -Dm644 /usr/local/share/seatloom/tmpfiles.d/seatloom.conf \
-    /etc/tmpfiles.d/seatloom.conf
+sudo bash packaging/install.sh dist/seatloom-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+    --session-command /path/to/luwe-session --deployment-seat seat0=seat0=/dev/dri/card0
+sudo seatloom-support --verify-deployment-config /etc/seatloom/deployment.json
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/seatloom.conf
-# Install each PAM stack under the literal service name chosen by the release:
-sudo install -Dm644 /usr/local/share/seatloom/pam.d/seatloom /etc/pam.d/<user_pam_service>
-sudo install -Dm644 /usr/local/share/seatloom/pam.d/seatloom-greeter /etc/pam.d/<greeter_pam_service>
-sudo systemctl daemon-reload
-sudo systemctl enable --now seatloomd
 ```
+
+The installer places `/etc/seatloom/deployment.json` (root-owned `0640`, group
+read for the service account), the
+protected `seatloomd.env`, both anchor units, the root-owned
+`seatloom-anchor-start.service`/`.socket` broker units, the tmpfiles entry and
+the two PAM stacks. The broker socket is the only authorized start interface:
+it has no caller-selectable mode, verb or arbitrary unit, and the installer
+removes any obsolete `50-seatloom.rules` direct `manage-units` grant from an
+older package. `packaging/deployment.json.example` documents the complete schema;
+the generated file carries the actual absolute paths, service UID, seat list
+and SHA-256 digests of the installed PAM library, effective policy, includes
+and modules. An explicit `--deployment-seat` is required: the installer never
+guesses a Seat or card. An existing valid, administrator-protected config is
+preserved on upgrade when its session command and service identity agree with
+the installed unit/env; a conflicting `--session-command`, invalid/unreadable
+config, or unverified greeter stack refuses the install without switching the
+active version or installed startup files. With a
+custom `--prefix`, the installer keeps these files under that prefix unless
+`--config-root /` is passed, so unprivileged verification never writes `/etc`.
+
+For a first boot with no final trusted record, the designated rescue entry
+must prove the empty initial state before the managed unit starts:
+
+```sh
+sudo systemctl stop seatloomd
+sudo seatloomd --rescue-empty-seat --deployment-config /etc/seatloom/deployment.json
+sudo systemctl start seatloomd
+```
+
+The rescue command exits non-zero and writes no proof when any old unit, job,
+Session, Seatloom process, open DRM descriptor or scanout remains, and it
+refuses to issue an empty-state proof while a final trusted record exists. The
+following start consumes the proof once; a later start on the same boot cannot
+reuse it. A start that already registered a record goes through record
+reconciliation instead: it admits a new activation only when the old instance
+is proven exited and released, and keeps the seat isolated while the record
+remains unsettled. Starting the unit with no final record and no unconsumed
+proof still fails closed with `no final record and the empty initial state is
+not independently proven; keep isolated`.
 
 `packaging/pam.d/seatloom` is the human login stack (pam_unix + paired
 `pam_systemd`); `packaging/pam.d/seatloom-greeter` is the machine-session
 stack (no password prompt, scoped to the service account, paired
-`pam_systemd` registration and teardown). The literal PAM service names are
+`pam_systemd` registration and teardown, no session `pam_unix`). The literal PAM service names are
 release values and must match the deployment config.
 
 ### Managed render Worker
@@ -495,7 +616,11 @@ Both `seatloomd.service` and the per-seat template run as the dedicated
 non-root `seatloom` account. `seatloomd` has only `CAP_SETUID` and
 `CAP_SETGID` (to enter the authenticated user session); it does not join
 generic device groups or take device nodes directly — devices arrive only via
-the proven `TakeDevice` grant. `seatloomd.service` starts on `graphical.target`
+the proven `TakeDevice` grant. The per-seat anchor unit has only `CAP_SETUID`
+(`CapabilityBoundingSet=CAP_SETUID`) for its design-authorized PAM lifecycle
+elevation, narrowed to `pam_open_session` over the sealed verified greeter
+view and fixed module allowlist; it restores the service UID immediately.
+`seatloomd.service` starts on `graphical.target`
 and conflicts with the VT getty; it must not use `RuntimeDirectory=seatloom`
 because the packaged tmpfiles entry owns `/run/seatloom` and
 `/run/seatloom/managed-sessions` (see the trusted startup records section).
@@ -532,8 +657,8 @@ for that card. Two logical Seats mapped to the same underlying DRM card are
 both isolated under C-89 instead of being presented as independent. The
 non-managed logical-Seat path still defers Seat removal and retirement-query
 semantics to TSI-5334; the managed `--display-manager` path checks logind
-`ListSeats` at startup as described above and does not subscribe to later
-`SeatNew`/`SeatRemoved` events in this narrowed entry.
+`ListSeats` at startup and subscribes to later `SeatNew`/`SeatRemoved` events
+on the authority-bound lifecycle watcher described above.
 
 With one Seat the producer socket is `--producer-socket`; with several, each
 Seat uses `<producer-socket>.seat-<id>`. The single public control socket
@@ -544,7 +669,9 @@ empty envelope on `seat_status` (no `seat_id`) returns a per-Seat `seats`
 record list. VT handoff is not enabled in this build: `SeatVtYield`,
 `SeatVtResume` and `DisplayVtYield` return `unavailable` without changing the
 Seat state rather than accepting caller-supplied proofs or fabricating a
-kernel VT. Seat removal and retirement-query semantics remain deferred.
+kernel VT. Seat removal and retirement-query semantics remain deferred for the
+non-managed path; the managed path retires on confirmed removal as described
+above.
 Credentials move only from the trusted
 form into the bound PAM challenge; they are zeroized on failure, cancellation
 and timeout and never enter the environment, command line, diagnostics or
@@ -591,7 +718,8 @@ returns one record per Seat with `seat_id`, `seat_generation` and `state`.
 `seatloom-support --control-socket <path> --json` returns the support report
 with the Seat `state`, `device_generation`, output generations and refusal
 counters. VT yield and resume requests return `unavailable` in this build;
-there is no VT allocation in the managed deployment config.
+the managed deployment config carries only the release-declared per-seat VT
+association, not a handoff policy.
 
 Lock and unlock use a separate Seat-bound challenge from login; unlocking never
 reuses the login attempt.
@@ -607,11 +735,12 @@ binding, trusted-record reconciliation and PAM acceptance) on an isolated
 D-Bus test bus with a controlled logind authority (T evidence). They do not
 prove real PAM/logind, two physical device chains and screens, a declared VT
 or an independent rescue path. Per-Seat trusted input shares are
-enabled through the managed opener; retirement isolation and VT handoff are
-not enabled in this entry and belong to separate work. The listed D/U
-fixtures remain release
-prerequisites: without them the managed tier is not reported ready and
-acceptance is not claimed.
+enabled through the managed opener and managed retirement isolation runs on
+the authority-bound lifecycle watcher; VT handoff is not enabled in this
+entry and belongs to separate work. The listed D/U fixtures (real PAM/logind,
+two physical devices and screens, a declared VT and an independent rescue path)
+remain release prerequisites: without them the managed tier is not reported
+ready and acceptance is not claimed.
 
 ## Managed domain host
 
@@ -1003,8 +1132,9 @@ and the ready file follow the real routing state.
 
 VT handoff is not enabled in this build. `SeatVtYield`, `SeatVtResume` and
 `DisplayVtYield` return `{"status":"err","error":"unavailable"}` without
-changing any Seat, and no VT allocation is accepted from the deployment
-config. A platform session disable on the non-managed libseat path can still
+changing any Seat; the deployment config supplies only the per-seat VT
+association, not a handoff policy. A platform session disable on the
+non-managed libseat path can still
 quarantine the Seat and its outputs instead of reporting `paused`; returning
 to the VT does not clear that state by itself.
 
@@ -1152,12 +1282,13 @@ not claimed:
 - two physical device chains and two physical screens for a real two-Seat
   run, including a real shared-DRAM negative case and an alias (`st_rdev`)
   negative case;
-- a release-declared VT allocation with a real console `VT_GETSTATE` and real
-  foreground VT number for the VT-positive case, and a real `VTNr=0`
+- a release-declared per-seat VT association with a real console `VT_GETSTATE`
+  and real foreground VT number for the VT-positive case, and a real `VTNr=0`
   additional-Seat negative case (VT handoff is not enabled in this narrowed
   entry);
-- a release-designated independent rescue entry that does not depend on
-  Seatloom or the old desktop processes;
+- real-machine D/U for the packaged rescue entry and first-boot path (the
+  root-only `seatloomd --rescue-empty-seat` implementation and its T-level
+  proof/store tests exist, but a real-machine observation is still required);
 - real physical input devices and a real logind `PauseDevice`/`ResumeDevice`
   authority for the managed input worker; the T evidence uses a controlled bus
   and scripted source, so end-to-end trusted input is not reported ready yet.

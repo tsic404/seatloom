@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use seatloom_core::credential::{PURPOSE_DESKTOP, ROLE_COMPOSITOR};
 use seatloom_core::render::trusted_surface;
 use seatloom_core::{
-    AuthRequest, BackendError, DeviceResumeProof, Engine, GreeterChallenge, GreeterPhase,
-    GreeterPurpose, IssueRequest, LoginGrant, LoginSession, ResumeTarget, RetireTarget, SeatState,
-    TransitionProof, TrustedLayerKind, UserIdentity,
+    AuthRequest, BackendError, CommitMode, DeviceResumeProof, Engine, GreeterChallenge,
+    GreeterPhase, GreeterPurpose, IssueRequest, LoginGrant, LoginSession, ResumeTarget,
+    RetireTarget, SeatState, TransitionProof, TrustedLayerKind, UserIdentity,
 };
 
 use crate::cleanup::{AuthResultOutcome, SessionLease};
@@ -976,8 +976,10 @@ impl SeatEffectCommitter {
         let submit_hook = self.before_backend_submit.clone();
         present_locked(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
+            PublishMode::Ordinary,
             #[cfg(test)]
             rasterize_hook.as_ref(),
             #[cfg(test)]
@@ -1028,8 +1030,10 @@ impl SeatEffectCommitter {
         let submit_hook = self.before_backend_submit.clone();
         match present_with_retry(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
+            PublishMode::Ordinary,
             #[cfg(test)]
             rasterize_hook.as_ref(),
             #[cfg(test)]
@@ -1121,8 +1125,10 @@ impl SeatEffectCommitter {
         let submit_hook = self.before_backend_submit.clone();
         match present_with_retry(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
+            PublishMode::Ordinary,
             #[cfg(test)]
             rasterize_hook.as_ref(),
             #[cfg(test)]
@@ -1229,6 +1235,7 @@ impl SeatEffectCommitter {
                 .is_some_and(|active| active.cleanup.is_some());
             let outcome = retire_locked(
                 &mut engine,
+                &self.gate,
                 &self.outputs,
                 view,
                 self.operating_output,
@@ -1260,8 +1267,10 @@ impl SeatEffectCommitter {
         let submit_hook = self.before_backend_submit.clone();
         match present_with_retry(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
+            PublishMode::Ordinary,
             #[cfg(test)]
             rasterize_hook.as_ref(),
             #[cfg(test)]
@@ -1352,6 +1361,7 @@ impl SeatEffectCommitter {
             .is_some_and(|active| active.cleanup.is_some());
         let outcome = retire_locked(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
             self.operating_output,
@@ -1541,8 +1551,10 @@ impl SeatEffectCommitter {
         let submit_hook = self.before_backend_submit.clone();
         match present_with_retry(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
+            PublishMode::Resume,
             #[cfg(test)]
             rasterize_hook.as_ref(),
             #[cfg(test)]
@@ -1629,6 +1641,7 @@ impl SeatEffectCommitter {
                 let submit_hook = self.before_backend_submit.clone();
                 match present_resume_target(
                     &mut engine,
+                    &self.gate,
                     &self.outputs,
                     &self.authority,
                     &candidate,
@@ -1857,8 +1870,10 @@ impl SeatEffectCommitter {
         let submit_hook = self.before_backend_submit.clone();
         match present_with_retry(
             &mut engine,
+            &self.gate,
             &self.outputs,
             view,
+            PublishMode::Ordinary,
             #[cfg(test)]
             rasterize_hook.as_ref(),
             #[cfg(test)]
@@ -3329,10 +3344,27 @@ fn coverage_proven(engine: &Engine, outputs: &[DisplayOutput]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum PublishMode {
+    Ordinary,
+    Resume,
+}
+
+impl PublishMode {
+    fn commit_mode(self) -> CommitMode {
+        match self {
+            PublishMode::Ordinary => CommitMode::Ordinary,
+            PublishMode::Resume => CommitMode::Resume,
+        }
+    }
+}
+
 fn present_with_retry(
     engine: &mut Engine,
+    gate: &StartGate,
     outputs: &[DisplayOutput],
     view: &FormView,
+    mode: PublishMode,
     #[cfg(test)] before_rasterize: Option<&RasterizeHook>,
     #[cfg(test)] before_backend_submit: Option<&RasterizeHook>,
 ) -> Result<(), DisplayError> {
@@ -3340,8 +3372,10 @@ fn present_with_retry(
     loop {
         match present_locked(
             engine,
+            gate,
             outputs,
             view,
+            mode,
             #[cfg(test)]
             before_rasterize,
             #[cfg(test)]
@@ -3358,8 +3392,10 @@ fn present_with_retry(
 
 fn present_locked(
     engine: &mut Engine,
+    gate: &StartGate,
     outputs: &[DisplayOutput],
     view: &FormView,
+    mode: PublishMode,
     #[cfg(test)] before_rasterize: Option<&RasterizeHook>,
     #[cfg(test)] before_backend_submit: Option<&RasterizeHook>,
 ) -> Result<(), DisplayError> {
@@ -3400,10 +3436,12 @@ fn present_locked(
                 (layer.layer_id, pixels)
             })
             .collect::<Vec<_>>();
-        // Final admission runs at the synchronous backend commit boundary
-        // while the backend guard is held and immediately before
-        // `submit_system`. A stale or revoked fillable candidate is rejected
-        // there without ever reaching the backend or recording a flip.
+        // The real write-port gate is acquired by the backend only around
+        // `drmModeAtomicCommit`; this early check avoids preparation after a
+        // terminal seal has already won.
+        if !gate.precheck_publish(mode.commit_mode()) {
+            return Err(DisplayError::Rejected("effects are sealed".to_string()));
+        }
         #[cfg(test)]
         if let Some(hook) = before_backend_submit {
             hook();
@@ -3411,9 +3449,24 @@ fn present_locked(
         let output_id = output.output_id;
         let fillable = extracted.is_fillable();
         let binding = *extracted.binding();
-        match engine.present_system_frame_admitted(output_id, &rendered, || {
-            !fillable || view.admit_frame(&binding, output_id)
-        }) {
+        match engine.present_system_frame_admitted(
+            output_id,
+            &rendered,
+            || {
+                if !gate.publish_allowed(mode.commit_mode()) {
+                    return Err(BackendError::Unsupported("effects are sealed".to_string()));
+                }
+                if !fillable || view.admit_frame(&binding, output_id) {
+                    Ok(())
+                } else {
+                    Err(BackendError::Unsupported(
+                        "system frame was rejected before commit".to_string(),
+                    ))
+                }
+            },
+            Some(gate),
+            mode.commit_mode(),
+        ) {
             Ok(_) => {}
             Err(BackendError::Unsupported(message)) => {
                 return Err(DisplayError::Rejected(message));
@@ -3445,6 +3498,7 @@ fn present_locked(
 /// never exempt on `!fillable` alone.
 fn present_resume_target(
     engine: &mut Engine,
+    gate: &StartGate,
     outputs: &[DisplayOutput],
     authority: &RevocationAuthority,
     candidate: &ResumeTargetCandidate,
@@ -3490,13 +3544,31 @@ fn present_resume_target(
             (layer.layer_id, pixels)
         })
         .collect::<Vec<_>>();
+    if !gate.precheck_publish(PublishMode::Resume.commit_mode()) {
+        return Err(DisplayError::Rejected("effects are sealed".to_string()));
+    }
     #[cfg(test)]
     if let Some(hook) = before_backend_submit {
         hook();
     }
-    match engine.present_system_frame_admitted(output_id, &rendered, || {
-        authority.admit_resume_target(&binding, output_id)
-    }) {
+    match engine.present_system_frame_admitted(
+        output_id,
+        &rendered,
+        || {
+            if !gate.publish_allowed(PublishMode::Resume.commit_mode()) {
+                return Err(BackendError::Unsupported("effects are sealed".to_string()));
+            }
+            if authority.admit_resume_target(&binding, output_id) {
+                Ok(())
+            } else {
+                Err(BackendError::Unsupported(
+                    "resume target was rejected before commit".to_string(),
+                ))
+            }
+        },
+        Some(gate),
+        PublishMode::Resume.commit_mode(),
+    ) {
         Ok(_) => {}
         Err(BackendError::Unsupported(message)) => {
             return Err(DisplayError::Rejected(message));
@@ -3566,6 +3638,7 @@ fn configure_blocking_layers(engine: &mut Engine, operating_output: Option<u64>)
 
 fn retire_locked(
     engine: &mut Engine,
+    publish_gate: &StartGate,
     outputs: &[DisplayOutput],
     view: &mut FormView,
     operating_output: Option<u64>,
@@ -3605,8 +3678,10 @@ fn retire_locked(
     }
     match present_with_retry(
         engine,
+        publish_gate,
         outputs,
         view,
+        PublishMode::Ordinary,
         #[cfg(test)]
         None,
         #[cfg(test)]

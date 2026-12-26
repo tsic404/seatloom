@@ -1916,6 +1916,12 @@ pub(crate) mod test_support {
             "greeter_pam_service": "seatloom-greeter",
             "user_pam_service": "seatloom",
             "user_pam_runtime_view": serde_json::to_value(&view).expect("view"),
+        "greeter_pam_runtime_view": {
+            "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0".repeat(64)},
+            "service_policy": {"path": "/etc/pam.d/seatloom-greeter", "sha256": "1".repeat(64)},
+            "included_policies": [],
+            "modules": [{"path": "/usr/lib/security/pam_systemd.so", "sha256": "2".repeat(64)}]
+        },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -1938,7 +1944,7 @@ pub(crate) mod test_support {
         std::fs::write(&config_path, value.to_string()).expect("write config");
         std::fs::set_permissions(
             &config_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            std::os::unix::fs::PermissionsExt::from_mode(0o400),
         )
         .expect("mode");
         Some((config, config_path, entry, module))
@@ -2032,6 +2038,12 @@ mod tests {
             "greeter_pam_service": "seatloom-greeter",
             "user_pam_service": "seatloom",
             "user_pam_runtime_view": serde_json::to_value(&view).expect("view json"),
+        "greeter_pam_runtime_view": {
+            "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0".repeat(64)},
+            "service_policy": {"path": "/etc/pam.d/seatloom-greeter", "sha256": "1".repeat(64)},
+            "included_policies": [],
+            "modules": [{"path": "/usr/lib/security/pam_systemd.so", "sha256": "2".repeat(64)}]
+        },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -2056,7 +2068,7 @@ mod tests {
         let config = DeploymentConfig::parse(&value.to_string()).expect("deployment config");
         let path = dir.join("deployment.json");
         std::fs::write(&path, value.to_string()).expect("write config");
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
             .expect("mode");
         (config, path)
     }
@@ -2230,10 +2242,15 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&config_path).expect("config"))
                 .expect("json");
         value["generation"] = serde_json::json!("gen-2");
-        std::fs::write(&config_path, value.to_string()).expect("rewrite config");
         std::fs::set_permissions(
             &config_path,
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .expect("mode");
+        std::fs::write(&config_path, value.to_string()).expect("rewrite config");
+        std::fs::set_permissions(
+            &config_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o400),
         )
         .expect("mode");
         assert!(!authenticator.verify_authority(&binding));

@@ -10,7 +10,7 @@ use seatloom_core::{
     HeadlessBackend, IssueRequest, LoginGrant, OutputConfig, SeatConfig, SystemClock, FOURCC_XR24,
 };
 use seatloom_protocol::{BufferDescriptor, PlaneDesc, Rect, SubmitBuffer};
-use seatloom_sdk::{Client, ConnectOptions, EventKind};
+use seatloom_sdk::{Client, ConnectOptions, EventKind, SdkError};
 use seatloomd::display_manager::{DisplayManagerConfig, DisplayOutput};
 use seatloomd::frame_scheduling::{ReaderKind, TicketEvent};
 use seatloomd::gpu_workers::{GpuId, RenderNode};
@@ -651,46 +651,75 @@ fn sealed_effect_latch_refuses_valid_submission_without_render_plane_accounting(
     runtime
         .configure_managed_render_device(&fixture.device, &[1])
         .expect("managed device configured");
-    let client = connect_producer(&runtime);
-    let (mut invalid, invalid_fence) = prepared_submission(&client, 1);
-    invalid.output_id = 999;
-    let (valid, valid_fence) = prepared_submission(&client, 2);
+    let valid_client = connect_producer(&runtime);
+    let (valid, valid_fence) = prepared_submission(&valid_client, 2);
     let gate = runtime.gate().expect("start gate");
     gate.seal_effect_latch();
 
-    // A sealed gate still answers an invalid submission with the read-only
-    // render-plane diagnosis and accounts nothing.
-    let invalid_request = client
-        .submit(invalid, invalid_fence.as_fd())
-        .expect("invalid frame submitted");
-    match next_request_event(&client, invalid_request) {
-        EventKind::Error { detail, .. } => assert!(
-            detail
-                .as_deref()
-                .is_some_and(|detail| detail.starts_with("render_plane:")),
-            "sealed gate must keep read-only render_plane diagnostics: {detail:?}"
-        ),
-        other => panic!("expected render-plane diagnostic: {other:?}"),
-    }
-    {
-        let plane = plane.lock().expect("render plane");
-        assert_eq!(plane.admitted_count(), 0);
-        assert_eq!(plane.presented_count(), 0);
-        assert_eq!(plane.pending_count(), 0);
-        assert_eq!(plane.ledger_buffer_count(), 0);
-        assert_eq!(plane.queued_count(1), 0);
-        assert!(plane.read_tickets().is_empty());
-    }
-
     // An otherwise valid submission that loses to the terminal seal is
-    // refused before any queue ticket, ledger buffer, pending frame or
-    // presentation is created.
-    let valid_request = client
+    // diagnosed read-only and refused before any queue ticket, ledger
+    // buffer, pending frame or presentation is created. The wire write
+    // itself is refused by the write-port gate, so the sealed connection may
+    // disconnect before delivering the error.
+    let _valid_request = valid_client
         .submit(valid, valid_fence.as_fd())
         .expect("valid frame submitted");
-    match next_request_event(&client, valid_request) {
-        EventKind::Error { detail, .. } => assert_eq!(detail.as_deref(), Some("effects sealed")),
-        other => panic!("expected effects sealed: {other:?}"),
+    match valid_client.next_event(Some(Duration::from_secs(5))) {
+        Ok(event) => match event.kind {
+            EventKind::Error { detail, .. } => {
+                assert_eq!(detail.as_deref(), Some("effects sealed"))
+            }
+            other => panic!("expected effects sealed: {other:?}"),
+        },
+        Err(SdkError::Disconnected) => {}
+        Err(err) => panic!("unexpected valid submission error: {err:?}"),
+    }
+    let plane = plane.lock().expect("render plane");
+    assert_eq!(plane.admitted_count(), 0);
+    assert_eq!(plane.presented_count(), 0);
+    assert_eq!(plane.pending_count(), 0);
+    assert_eq!(plane.ledger_buffer_count(), 0);
+    assert_eq!(plane.queued_count(1), 0);
+    assert!(plane.read_tickets().is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn seal_winning_inside_the_write_port_commit_blocks_render_plane_accounting() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fixture = device_fixture(dir.path());
+    write_profiles(&fixture);
+    std::fs::write(&fixture.mode_file, "current").expect("worker available");
+    let runtime = managed_runtime(dir.path(), true, fixture.provider.clone());
+    let plane = runtime.render_plane().expect("managed render plane");
+    {
+        let mut plane = plane.lock().expect("render plane");
+        plane.set_now_ns(1_000);
+        plane.login_domain(1, 1);
+    }
+    runtime
+        .configure_managed_render_device(&fixture.device, &[1])
+        .expect("managed device configured");
+    let client = connect_producer(&runtime);
+    let (valid, fence) = prepared_submission(&client, 1);
+    let gate = runtime.gate().expect("start gate");
+    let hook_gate = gate.clone();
+    // Seal the latch after the write-port admission check but before the
+    // admission closure accounts the submission.
+    gate.set_after_write_port_check(move || hook_gate.seal_effect_latch_without_wait());
+
+    let _request = client
+        .submit(valid, fence.as_fd())
+        .expect("valid frame submitted");
+    match client.next_event(Some(Duration::from_secs(5))) {
+        Ok(event) => match event.kind {
+            EventKind::Error { detail, .. } => {
+                assert_eq!(detail.as_deref(), Some("effects sealed"))
+            }
+            other => panic!("expected effects sealed: {other:?}"),
+        },
+        Err(SdkError::Disconnected) => {}
+        Err(err) => panic!("unexpected submission error: {err:?}"),
     }
     let plane = plane.lock().expect("render plane");
     assert_eq!(plane.admitted_count(), 0);

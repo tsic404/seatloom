@@ -205,6 +205,12 @@ fn formal_deployment(dir: &Path) -> (DeploymentConfig, PathBuf, PathBuf) {
         "greeter_pam_service": "seatloom-greeter",
         "user_pam_service": "seatloom",
         "user_pam_runtime_view": serde_json::to_value(&view).expect("view"),
+        "greeter_pam_runtime_view": {
+            "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+            "service_policy": {"path": "/etc/pam.d/seatloom-greeter", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+            "included_policies": [],
+            "modules": [{"path": "/usr/lib/security/pam_systemd.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}]
+        },
         "greeter_pam_stack_verified": true,
         "channel_path": "/run/seatloom/runtime/anchor.sock",
         "channel_mode": 0o600,
@@ -227,7 +233,7 @@ fn formal_deployment(dir: &Path) -> (DeploymentConfig, PathBuf, PathBuf) {
     std::fs::write(&config_path, value.to_string()).expect("write config");
     std::fs::set_permissions(
         &config_path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        std::os::unix::fs::PermissionsExt::from_mode(0o400),
     )
     .expect("config mode");
     (config, config_path, module)
@@ -254,7 +260,17 @@ fn rewrite_config(
             .expect("config json");
     mutate(&mut value);
     let text = value.to_string();
+    std::fs::set_permissions(
+        config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("config mode");
     std::fs::write(config_path, &text).expect("write config");
+    std::fs::set_permissions(
+        config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o400),
+    )
+    .expect("config mode");
     DeploymentConfig::parse(&text).expect("deployment config")
 }
 

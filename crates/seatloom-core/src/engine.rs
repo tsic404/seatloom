@@ -21,7 +21,7 @@ use seatloom_protocol::{
     ProtocolError, Reason, Rect, ReleaseBuffer, Revoked, SubmitBuffer, Unsupported, Welcome,
 };
 
-use crate::backend::{BackendDecision, BackendFrame, PresentationBackend};
+use crate::backend::{BackendDecision, BackendFrame, CommitGate, CommitMode, PresentationBackend};
 use crate::credential::{
     CredentialClaims, CredentialError, CredentialSigner, MAX_CREDENTIAL_TTL_NS, PURPOSE_DESKTOP,
     ROLE_COMPOSITOR,
@@ -2237,7 +2237,13 @@ impl Engine {
         output_id: u64,
         rendered: &[(u64, crate::render::OwnedSurface)],
     ) -> Result<crate::backend::FlipCompletion, crate::backend::BackendError> {
-        self.present_system_frame_admitted(output_id, rendered, || true)
+        self.present_system_frame_admitted(
+            output_id,
+            rendered,
+            || Ok(()),
+            None,
+            CommitMode::Ordinary,
+        )
     }
 
     /// Present a system-owned trusted frame only when `admit` accepts it at
@@ -2245,29 +2251,41 @@ impl Engine {
     ///
     /// Layer collection, geometry checks, pixel copies and acquiring the
     /// backend guard all happen before `admit` runs. `admit` is invoked while
-    /// the backend guard is held and before `submit_system`, so a caller can
-    /// perform its final bounded check and reject stale pixels without
-    /// handing them to the backend or recording a flip. The guard is released
-    /// by the backend call, never around a ledger lock.
+    /// the backend guard is held and before the backend commit, so a caller
+    /// can perform its final bounded check and reject stale pixels without
+    /// handing them to the backend or recording a flip. When `gate` is set,
+    /// the backend acquires the real write-port gate only around its
+    /// irreversible commit and waits for flip evidence outside that gate.
     pub fn present_system_frame_admitted<F>(
         &mut self,
         output_id: u64,
         rendered: &[(u64, crate::render::OwnedSurface)],
         admit: F,
+        gate: Option<&dyn CommitGate>,
+        mode: CommitMode,
     ) -> Result<crate::backend::FlipCompletion, crate::backend::BackendError>
     where
-        F: FnOnce() -> bool,
+        F: FnOnce() -> Result<(), crate::backend::BackendError>,
     {
         let (generation, layers, layer_ids) = self.prepare_system_frame(output_id, rendered)?;
         let backend = self.backend.clone();
         let decision = {
             let mut backend = backend.lock().expect("backend lock");
-            if !admit() {
-                return Err(crate::backend::BackendError::Unsupported(
-                    "system frame was rejected before commit".to_string(),
-                ));
+            admit()?;
+            let mut decision = match gate {
+                Some(gate) => {
+                    backend.submit_system_with_gate(output_id, generation, &layers, gate, mode)
+                }
+                None => backend.submit_system(output_id, generation, &layers),
+            };
+            if matches!(decision, BackendDecision::Queued) && backend.has_pending_commit() {
+                decision = backend
+                    .complete_pending_commit()
+                    .unwrap_or(BackendDecision::Uncertain(
+                        seatloom_protocol::Reason::Unavailable,
+                    ));
             }
-            backend.submit_system(output_id, generation, &layers)
+            decision
         };
         self.finish_system_frame(output_id, generation, &layer_ids, decision)
     }
@@ -2877,6 +2895,21 @@ impl Engine {
     /// Consume one protocol message and produce the replies the daemon should
     /// send, plus whether the socket must close.
     pub fn handle(&mut self, connection: u64, inbound: Inbound) -> HandleOutcome {
+        self.handle_admitted(connection, inbound, || true, None)
+    }
+
+    /// Consume one protocol message, re-checking the daemon's publish gate
+    /// while the backend lock is held immediately before any frame write.
+    pub fn handle_admitted<F>(
+        &mut self,
+        connection: u64,
+        inbound: Inbound,
+        mut admit: F,
+        gate: Option<&dyn CommitGate>,
+    ) -> HandleOutcome
+    where
+        F: FnMut() -> bool,
+    {
         let phase = self.connection_phase(connection);
         if !inbound.message.kind().is_request() {
             return self.conn_error(connection, Reason::Invalid, "unexpected message");
@@ -2915,9 +2948,14 @@ impl Engine {
             Message::ReleaseBuffer(release) => {
                 self.handle_release_buffer(connection, inbound.request_id, release)
             }
-            Message::SubmitBuffer(submit) => {
-                self.handle_submit(connection, inbound.request_id, submit, inbound.fds)
-            }
+            Message::SubmitBuffer(submit) => self.handle_submit(
+                connection,
+                inbound.request_id,
+                submit,
+                inbound.fds,
+                &mut admit,
+                gate,
+            ),
             other => self.conn_error(
                 connection,
                 Reason::Invalid,
@@ -3875,6 +3913,8 @@ impl Engine {
         request_id: u64,
         submit: SubmitBuffer,
         fds: Vec<OwnedFd>,
+        admit: &mut dyn FnMut() -> bool,
+        gate: Option<&dyn CommitGate>,
     ) -> HandleOutcome {
         // A seal or an expired preparation budget refuses the frame before
         // any path selection or backend write, including the rejection path.
@@ -4149,17 +4189,18 @@ impl Engine {
                 output_id,
                 output_generation,
             );
-            let mut decision = match self.submit_to_backend(connection, buffer_id, &backend_frame) {
-                Some(decision) => decision,
-                None => {
-                    return self.request_error(
-                        connection,
-                        request_id,
-                        Reason::Unavailable,
-                        "buffer storage unavailable",
-                    )
-                }
-            };
+            let mut decision =
+                match self.submit_to_backend(connection, buffer_id, &backend_frame, admit, gate) {
+                    Some(decision) => decision,
+                    None => {
+                        return self.request_error(
+                            connection,
+                            request_id,
+                            Reason::Unavailable,
+                            "buffer storage unavailable",
+                        )
+                    }
+                };
             if actual_path != PresentationPath::FullSystemComposition
                 && matches!(decision, BackendDecision::Rejected(_))
                 && self.output_full_composition_verified(output_id)
@@ -4172,7 +4213,13 @@ impl Engine {
                     ticket_ids.extend(added);
                     actual_path = PresentationPath::FullSystemComposition;
                     backend_frame.path = actual_path;
-                    decision = match self.submit_to_backend(connection, buffer_id, &backend_frame) {
+                    decision = match self.submit_to_backend(
+                        connection,
+                        buffer_id,
+                        &backend_frame,
+                        admit,
+                        gate,
+                    ) {
                         Some(decision) => decision,
                         None => {
                             return self.request_error(
@@ -4273,6 +4320,8 @@ impl Engine {
         connection: u64,
         buffer_id: u64,
         frame: &BackendFrame,
+        admit: &mut dyn FnMut() -> bool,
+        gate: Option<&dyn CommitGate>,
     ) -> Option<BackendDecision> {
         // A managed render-worker product replaces the producer buffer's
         // storage for this frame only; the terminal consumes the product.
@@ -4285,12 +4334,20 @@ impl Engine {
             let storage_buffer = self.connections.get(&connection)?.buffers.get(&buffer_id)?;
             let storage: Vec<BorrowedFd<'_>> =
                 storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
-            return Some(
-                self.backend
-                    .lock()
-                    .expect("backend lock")
-                    .submit(frame, &storage),
-            );
+            let mut backend = self.backend.lock().expect("backend lock");
+            if !admit() {
+                return Some(BackendDecision::Rejected(Reason::Unavailable));
+            }
+            let mut decision = match gate {
+                Some(gate) => backend.submit_with_gate(frame, &storage, gate, CommitMode::Ordinary),
+                None => backend.submit(frame, &storage),
+            };
+            if matches!(decision, BackendDecision::Queued) && backend.has_pending_commit() {
+                decision = backend
+                    .complete_pending_commit()
+                    .unwrap_or(BackendDecision::Uncertain(Reason::Unavailable));
+            }
+            return Some(decision);
         }
         let product = self
             .connections
@@ -4301,12 +4358,20 @@ impl Engine {
         let fd = product.fd;
         self.last_consumed_product_checksum = Some(checksum);
         let storage: Vec<BorrowedFd<'_>> = vec![fd.as_fd()];
-        Some(
-            self.backend
-                .lock()
-                .expect("backend lock")
-                .submit(frame, &storage),
-        )
+        let mut backend = self.backend.lock().expect("backend lock");
+        if !admit() {
+            return Some(BackendDecision::Rejected(Reason::Unavailable));
+        }
+        let mut decision = match gate {
+            Some(gate) => backend.submit_with_gate(frame, &storage, gate, CommitMode::Ordinary),
+            None => backend.submit(frame, &storage),
+        };
+        if matches!(decision, BackendDecision::Queued) && backend.has_pending_commit() {
+            decision = backend
+                .complete_pending_commit()
+                .unwrap_or(BackendDecision::Uncertain(Reason::Unavailable));
+        }
+        Some(decision)
     }
 
     /// Register readers for a path the frame is about to take. The ledger

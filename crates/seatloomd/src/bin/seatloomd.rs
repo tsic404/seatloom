@@ -139,6 +139,19 @@ struct Args {
     /// Private fd of a C-71-B1 PAM execution instance handed over at startup.
     #[arg(long, hide = true)]
     authority_instance: Option<i32>,
+
+    /// Root-only empty-seat rescue: prove no old startup obligations and write
+    /// the bounded proof consumed by the next managed start.
+    #[arg(long)]
+    rescue_empty_seat: bool,
+
+    /// Service-manager or logind test bus address for --rescue-empty-seat.
+    #[arg(long, hide = true)]
+    manager_address: Option<String>,
+
+    /// logind test bus address for --rescue-empty-seat.
+    #[arg(long, hide = true)]
+    logind_address: Option<String>,
 }
 
 fn parse_outputs(specs: &[String]) -> Vec<OutputConfig> {
@@ -307,6 +320,34 @@ fn resolve_outputs(args: &Args) -> Result<Vec<OutputConfig>, &'static str> {
 }
 fn main() {
     let args = Args::parse();
+    if args.rescue_empty_seat {
+        let config_path = match args.deployment_config.as_deref() {
+            Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
+            _ => {
+                eprintln!(
+                    "seatloomd: unconfigured: --rescue-empty-seat requires --deployment-config from the release"
+                );
+                std::process::exit(2);
+            }
+        };
+        match seatloomd::rescue::run_rescue_empty_seat(
+            &config_path,
+            &args.seat,
+            args.manager_address.as_deref(),
+            args.logind_address.as_deref(),
+        ) {
+            Ok(outcome) => {
+                for proof in outcome.proofs {
+                    println!("rescue: {} {}", proof.unit_instance, proof.readback);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("seatloomd: rescue empty seat failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(fd) = args.authority_instance {
         let config_path = match args.deployment_config.as_deref() {
             Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),

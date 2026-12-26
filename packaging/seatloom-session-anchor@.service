@@ -9,9 +9,11 @@ CollectMode=inactive-or-failed
 Type=simple
 User=seatloom
 Group=seatloom
+AmbientCapabilities=CAP_SETUID
+CapabilityBoundingSet=CAP_SETUID
 # The bootstrap and anchor report evidence over the protected channel and must
-# not read or write trusted startup records even though they share the
-# service UID.
-InaccessiblePaths=/run/seatloom/managed-sessions
+# not read or write trusted startup records or the one-time rescue consumption
+# ledger even though they share the service UID.
+InaccessiblePaths=/run/seatloom/managed-sessions /run/seatloom/rescue-consumed
 ExecStart=/usr/local/bin/seatloomd --session-bootstrap --deployment-config /etc/seatloom/deployment.json --unit-instance %N
 KillMode=control-group

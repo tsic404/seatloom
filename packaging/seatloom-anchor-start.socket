@@ -1,0 +1,13 @@
+[Unit]
+Description=Seatloom privileged anchor start broker socket
+Before=seatloomd.service
+
+[Socket]
+ListenStream=/run/seatloom/runtime/anchor-start.sock
+SocketMode=0660
+SocketGroup=seatloom
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

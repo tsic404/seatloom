@@ -7,6 +7,7 @@
 //! domains.
 
 pub mod anchor;
+pub mod anchor_start;
 pub mod authority;
 pub mod cleanup;
 pub mod composition;
@@ -18,6 +19,7 @@ pub mod domain_supervision;
 pub mod effect;
 pub mod frame_scheduling;
 pub mod gpu_workers;
+pub mod install_config;
 pub mod logind;
 pub mod managed;
 pub mod managed_session;
@@ -26,6 +28,7 @@ pub mod package;
 pub mod proc;
 pub mod render_plane;
 pub mod render_workers;
+pub mod rescue;
 pub mod revocation;
 pub mod server;
 pub mod starter;
