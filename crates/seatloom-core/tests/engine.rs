@@ -1,13 +1,14 @@
 use std::collections::HashMap;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use nix::unistd::{pipe, write};
 use seatloom_core::credential::CredentialSigner;
 use seatloom_core::{
-    Engine, EngineConfig, HandleOutcome, HeadlessBackend, Inbound, IssueRequest, LoginGrant,
-    ManualClock, OutputConfig, PeerIdentity, PresentationBackend, QueuedBackend, SeatConfig,
-    StaticProcessVerifier, WireMessage, FOURCC_XR24,
+    BackendDecision, BackendError, BackendFrame, CommitError, CommitGate, CommitMode, Engine,
+    EngineConfig, FlipEvidence, HandleOutcome, HeadlessBackend, Inbound, IssueRequest, LoginGrant,
+    ManualClock, OutputConfig, PeerIdentity, PresentationBackend, PresentationPath, QueuedBackend,
+    SeatConfig, StaticProcessVerifier, WireMessage, FOURCC_XR24,
 };
 use seatloom_protocol::{
     Accepted, BufferDescriptor, BufferRegistered, DiscardReason, Message, PlaneDesc,
@@ -284,6 +285,111 @@ fn ready_fence() -> OwnedFd {
     write(write_end.as_fd(), b"x").expect("signal fence");
     drop(write_end);
     read
+}
+
+#[derive(Default)]
+struct PendingCompletionBackend {
+    pending: Option<(PresentationPath, Vec<u64>, u64)>,
+}
+
+impl PresentationBackend for PendingCompletionBackend {
+    fn submit(&mut self, _frame: &BackendFrame, _storage: &[BorrowedFd<'_>]) -> BackendDecision {
+        BackendDecision::Queued
+    }
+
+    fn submit_with_gate(
+        &mut self,
+        frame: &BackendFrame,
+        _storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> BackendDecision {
+        if gate.run_commit(mode, &mut || Ok(())).is_err() {
+            return BackendDecision::Rejected(Reason::Unavailable);
+        }
+        self.pending = Some((
+            frame.path,
+            frame
+                .trusted_layers
+                .iter()
+                .map(|layer| layer.layer_id)
+                .collect(),
+            frame.snapshot_id,
+        ));
+        BackendDecision::Queued
+    }
+
+    fn has_pending_commit(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn complete_pending_commit(&mut self) -> Option<BackendDecision> {
+        let (path, layer_ids, submission_sequence) = self.pending.take()?;
+        Some(BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path,
+            output_frame_id: 900,
+            monotonic_time_ns: 12345,
+            scanout_complete: false,
+            copy_complete: true,
+            layer_ids,
+            submission_sequence,
+        }))
+    }
+}
+
+struct RecordingGate {
+    commits: std::sync::atomic::AtomicUsize,
+}
+
+impl CommitGate for RecordingGate {
+    fn run_commit(
+        &self,
+        _mode: CommitMode,
+        commit: &mut dyn FnMut() -> Result<(), BackendError>,
+    ) -> Result<(), CommitError> {
+        self.commits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        commit().map_err(CommitError::Backend)
+    }
+}
+
+#[test]
+fn admitted_submit_pumps_a_queued_commit_completion() {
+    let mut h = Harness::new(Box::new(PendingCompletionBackend::default()));
+    h.hello();
+    let conn = h.activate_current();
+    let (buffer_id, generation) = h.register_buffer_on(conn);
+    let request_id = h.next_request(conn);
+    let message = h.submit_message(1, buffer_id, generation, 1);
+    let fence = ready_fence();
+    let gate = RecordingGate {
+        commits: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let outcome = h.engine.handle_admitted(
+        conn,
+        Inbound {
+            message,
+            request_id,
+            generation: 0,
+            fds: vec![fence],
+        },
+        || true,
+        Some(&gate),
+    );
+    assert!(!outcome.close);
+    assert!(
+        outcome
+            .out
+            .iter()
+            .any(|reply| matches!(reply.message, Message::Presented(_))),
+        "the engine completion pump must turn a committed queued receipt into PRESENTED: {:?}",
+        outcome.out
+    );
+    assert_eq!(
+        gate.commits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the completion pump must run outside the commit gate"
+    );
 }
 
 fn not_ready_fence() -> (OwnedFd, OwnedFd) {

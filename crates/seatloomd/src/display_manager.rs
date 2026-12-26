@@ -3818,7 +3818,6 @@ mod tests {
 
     impl Authenticator for FakeAuth {
         fn start(&self, request: AuthRequest) -> Result<Box<dyn PendingAuthentication>, String> {
-            self.starts.fetch_add(1, Ordering::SeqCst);
             self.seen
                 .lock()
                 .expect("seen")
@@ -3831,6 +3830,7 @@ mod tests {
                 .lock()
                 .expect("seen pam")
                 .push(request.pam_service.clone());
+            self.starts.fetch_add(1, Ordering::SeqCst);
             let decision = self
                 .decisions
                 .lock()
@@ -4419,6 +4419,25 @@ mod tests {
         fn pause(&mut self) {
             self.engine.lock().expect("engine").system_mut().suspend();
             self.manager.poll();
+        }
+
+        fn formal_pause(&mut self) -> PauseReport {
+            let (ack_tx, ack_rx) = channel();
+            assert!(self.commands.enqueue(DisplayCommand::PlatformPause {
+                device_generation: 1,
+                deadline: Instant::now() + Duration::from_millis(500),
+                ack: ack_tx,
+            }));
+            self.manager.poll();
+            let report = ack_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cooperative pause report");
+            assert!(report.proven, "formal cooperative pause must be proven");
+            assert!(
+                self.manager.gate().effect_latch_sealed(),
+                "formal cooperative pause must seal the temporary effect latch"
+            );
+            report
         }
 
         fn queue_lock(&self) {
@@ -6563,6 +6582,117 @@ mod tests {
         assert_eq!(engine.system().state(), SeatState::Greeter);
         assert!(engine.system().trusted_challenge().is_some());
         assert_eq!(fixture.manager.view().phase(), GreeterPhase::Ready);
+    }
+
+    #[test]
+    fn formal_cooperative_pause_then_proven_resume_presents_safe_frame_before_reopen() {
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Denied]));
+        fixture.manager.start().expect("start");
+        fixture.recorded_system.lock().expect("recorded").clear();
+        let before = fixture.submissions();
+        fixture.formal_pause();
+        assert_eq!(
+            fixture.engine.lock().expect("engine").system().state(),
+            SeatState::Paused
+        );
+        let gate = fixture.manager.gate();
+        assert!(gate.effect_latch_sealed());
+        assert!(!gate.force_sealed());
+
+        let generation = fixture
+            .engine
+            .lock()
+            .expect("engine")
+            .system()
+            .device_generation()
+            + 1;
+        fixture.queue_resume(true, generation);
+        fixture.manager.poll();
+
+        assert_eq!(
+            fixture.submissions(),
+            before + 1,
+            "the proven resume must commit its safe frame before reopening the gate"
+        );
+        assert_eq!(
+            fixture.recorded_system.lock().expect("recorded").len(),
+            1,
+            "the safe frame must reach the backend before the gate opens"
+        );
+        assert_eq!(
+            fixture.engine.lock().expect("engine").system().state(),
+            SeatState::Greeter
+        );
+        assert_eq!(fixture.manager.view().phase(), GreeterPhase::Ready);
+        assert!(!gate.effect_latch_sealed());
+        assert!(!gate.force_sealed());
+        assert!(!gate.is_sealed());
+    }
+
+    #[test]
+    fn permanent_force_seal_refuses_resume_with_zero_frames_and_no_reopen() {
+        {
+            let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Denied]));
+            fixture.manager.start().expect("start");
+            fixture.formal_pause();
+            let gate = fixture.manager.gate();
+            gate.force_seal_without_wait();
+            fixture.recorded_system.lock().expect("recorded").clear();
+            let before = fixture.submissions();
+            let generation = fixture
+                .engine
+                .lock()
+                .expect("engine")
+                .system()
+                .device_generation()
+                + 1;
+            fixture.queue_resume(true, generation);
+            fixture.manager.poll();
+            assert_eq!(
+                fixture.submissions(),
+                before,
+                "a permanent retirement that won first must publish no resume frame"
+            );
+            assert!(fixture.recorded_system.lock().expect("recorded").is_empty());
+            assert_eq!(
+                fixture.engine.lock().expect("engine").system().state(),
+                SeatState::Paused
+            );
+            assert!(gate.force_sealed());
+            assert!(gate.is_sealed());
+        }
+
+        {
+            let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Denied]));
+            fixture.manager.start().expect("start");
+            fixture.formal_pause();
+            fixture.recorded_system.lock().expect("recorded").clear();
+            let before = fixture.submissions();
+            let gate = fixture.manager.gate();
+            let force_gate = gate.clone();
+            gate.set_after_publish_check(move || force_gate.force_seal_without_wait());
+            let generation = fixture
+                .engine
+                .lock()
+                .expect("engine")
+                .system()
+                .device_generation()
+                + 1;
+            fixture.queue_resume(true, generation);
+            fixture.manager.poll();
+            assert_eq!(
+                fixture.submissions(),
+                before,
+                "a force seal after the early resume check must refuse the backend write"
+            );
+            assert!(fixture.recorded_system.lock().expect("recorded").is_empty());
+            assert_eq!(
+                fixture.engine.lock().expect("engine").system().state(),
+                SeatState::Paused
+            );
+            assert!(gate.force_sealed());
+            assert!(gate.is_sealed());
+        }
     }
 
     #[test]
@@ -11212,8 +11342,8 @@ mod tests {
         fixture
             .manager
             .handle_event(&key_event(first_challenge, 48));
-        fixture.type_text("bob");
-        fixture.press(28);
+        fixture.type_text_tagged(first_challenge, "bob");
+        fixture.press_tagged(first_challenge, 28);
         assert_eq!(retained.account(), "");
         assert_eq!(retained.secret_len(), 0);
         assert_eq!(
@@ -11268,6 +11398,142 @@ mod tests {
     /// ready-ack / release handshake. The only difference between the revoked
     /// and unrevoked rounds is whether the ManualClock advances to the
     /// original deadline while the submit hook is paused.
+    #[test]
+    fn sealed_latch_during_backend_pre_submit_publishes_no_frame() {
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth);
+        fixture.manager.start().expect("start");
+        fixture.recorded_system.lock().expect("recorded").clear();
+        let recorded = fixture.recorded_system.clone();
+        let gate = fixture.manager.gate();
+        let (entered_tx, entered_rx) = channel::<()>();
+        let (release_tx, release_rx) = channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        fixture
+            .manager
+            .committer()
+            .set_before_backend_submit(move || {
+                if let Some(tx) = entered_tx.lock().expect("entered_tx").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().expect("release_rx").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            });
+        let mut manager = fixture.manager;
+        let redrawer = thread::spawn(move || {
+            let mut view = manager.view.clone();
+            let outcome = manager.committer().commit_redraw(
+                &mut view,
+                PublicationGate {
+                    trusted: true,
+                    settled: true,
+                },
+            );
+            (manager, outcome)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("redraw must pause immediately before backend submit");
+        gate.seal_effect_latch();
+        let _ = release_tx.send(());
+        let (_manager, outcome) = redrawer.join().expect("redrawer");
+        assert!(
+            matches!(
+                outcome,
+                CommitOutcome::Rejected(message) if message.contains("effects are sealed")
+            ),
+            "a frame whose backend write is sealed must be rejected at the write port"
+        );
+        assert!(
+            recorded.lock().expect("recorded").is_empty(),
+            "a sealed backend write port must publish no frame"
+        );
+    }
+
+    #[test]
+    fn sealed_latch_while_waiting_for_backend_lock_publishes_no_frame() {
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth);
+        fixture.manager.start().expect("start");
+        fixture.recorded_system.lock().expect("recorded").clear();
+        let recorded = fixture.recorded_system.clone();
+        let gate = fixture.manager.gate();
+        let backend = fixture.engine.lock().expect("engine").backend_handle();
+        let (locked_tx, locked_rx) = channel::<()>();
+        let (release_holder_tx, release_holder_rx) = channel::<()>();
+        let locked_tx = Mutex::new(Some(locked_tx));
+        let release_holder_rx = Mutex::new(Some(release_holder_rx));
+        let holder_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let holder_slot_hook = holder_slot.clone();
+        let backend_for_hook = backend;
+        fixture
+            .manager
+            .committer()
+            .set_before_frame_rasterize(move || {
+                if let Some(tx) = locked_tx.lock().expect("locked_tx").take() {
+                    let rx = release_holder_rx
+                        .lock()
+                        .expect("release_holder_rx")
+                        .take()
+                        .expect("release_holder_rx");
+                    let backend = backend_for_hook.clone();
+                    let holder = thread::spawn(move || {
+                        let _guard = backend.lock().expect("backend held before commit");
+                        let _ = tx.send(());
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    });
+                    *holder_slot_hook.lock().expect("holder_slot") = Some(holder);
+                }
+            });
+        let (entered_tx, entered_rx) = channel::<()>();
+        gate.set_after_publish_check(move || {
+            let _ = entered_tx.send(());
+        });
+        let mut manager = fixture.manager;
+        let redrawer = thread::spawn(move || {
+            let mut view = manager.view.clone();
+            let outcome = manager.committer().commit_redraw(
+                &mut view,
+                PublicationGate {
+                    trusted: true,
+                    settled: true,
+                },
+            );
+            (manager, outcome)
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("backend lock must be held before the commit");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("redraw must pause after the early publish check");
+        gate.seal_effect_latch();
+        let _ = release_holder_tx.send(());
+        if let Some(holder) = holder_slot.lock().expect("holder_slot").take() {
+            holder.join().expect("holder");
+        }
+        let (_manager, outcome) = redrawer.join().expect("redrawer");
+        assert!(
+            matches!(
+                outcome,
+                CommitOutcome::Rejected(message) if message.contains("effects are sealed")
+            ),
+            "a frame whose backend lock was waited on after the early check must be rejected"
+        );
+        assert!(
+            recorded.lock().expect("recorded").is_empty(),
+            "a sealed backend write port must publish no frame after the lock is released"
+        );
+    }
+
     fn backend_boundary_round(revoke_before_release: bool) -> usize {
         let auth = FakeAuth::new(vec![AuthDecision::Success {
             identity: identity("alice"),
@@ -11936,6 +12202,7 @@ mod tests {
         submit_credentials(&mut fixture, "alice");
         poll_until(&mut fixture, |fixture| {
             fixture.auth.starts.load(Ordering::SeqCst) == 1
+                && fixture.auth.credential_effects.load(Ordering::SeqCst) == 1
         });
         assert_eq!(
             authenticating_transition_count(&fixture.engine) - before_transitions,
@@ -12359,6 +12626,7 @@ mod tests {
         submit_credentials_tagged(&mut fixture, route, "alice");
         poll_until(&mut fixture, |fixture| {
             fixture.auth.starts.load(Ordering::SeqCst) == 1
+                && fixture.auth.credential_effects.load(Ordering::SeqCst) == 1
         });
         assert_eq!(authenticating_transition_count(&fixture.engine), 1);
         assert_eq!(fixture.auth.credential_effects.load(Ordering::SeqCst), 1);
@@ -12546,6 +12814,7 @@ mod tests {
         fixture.manager.poll();
         poll_until(&mut fixture, |fixture| {
             fixture.auth.starts.load(Ordering::SeqCst) == 1
+                && fixture.auth.credential_effects.load(Ordering::SeqCst) == 1
         });
         assert_eq!(
             authenticating_transition_count(&fixture.engine) - before_transitions,

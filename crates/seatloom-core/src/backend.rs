@@ -138,6 +138,50 @@ impl From<String> for BackendError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitMode {
+    Ordinary,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitRefusal {
+    Sealed,
+    Busy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitError {
+    Refused(CommitRefusal),
+    Backend(BackendError),
+}
+
+/// Orders one real write-port commit with terminal retirement seals. The gate
+/// must hold its write-port permission for the duration of `commit`, so a seal
+/// that wins before the commit prevents the write, while a seal that cannot
+/// acquire the occupied port observes the outcome as unknown.
+pub trait CommitGate: Send + Sync {
+    fn run_commit(
+        &self,
+        mode: CommitMode,
+        commit: &mut dyn FnMut() -> Result<(), BackendError>,
+    ) -> Result<(), CommitError>;
+}
+
+pub struct OpenCommitGate;
+
+impl CommitGate for OpenCommitGate {
+    fn run_commit(
+        &self,
+        _mode: CommitMode,
+        commit: &mut dyn FnMut() -> Result<(), BackendError>,
+    ) -> Result<(), CommitError> {
+        commit().map_err(CommitError::Backend)
+    }
+}
+
+pub static OPEN_COMMIT_GATE: OpenCommitGate = OpenCommitGate;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaneType {
@@ -211,6 +255,31 @@ pub struct ProbedPaths {
 pub trait PresentationBackend: Send {
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision;
 
+    /// Commit one frame under the real write-port gate. Backends whose
+    /// submission is itself the irreversible commit inherit this default;
+    /// DRM overrides it to gate only the atomic commit and wait for flip
+    /// evidence outside the gate.
+    fn submit_with_gate(
+        &mut self,
+        frame: &BackendFrame,
+        storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> BackendDecision {
+        let mut decision = None;
+        let result = gate.run_commit(mode, &mut || {
+            decision = Some(self.submit(frame, storage));
+            Ok(())
+        });
+        match result {
+            Ok(()) => decision.unwrap_or(BackendDecision::Rejected(Reason::Unavailable)),
+            Err(CommitError::Refused(CommitRefusal::Busy)) => {
+                BackendDecision::Uncertain(Reason::Unavailable)
+            }
+            Err(_) => BackendDecision::Rejected(Reason::Unavailable),
+        }
+    }
+
     /// Present a system-owned frame that contains only trusted layers. This is
     /// the boot, Greeter and lock-screen path: no producer buffer or Domain
     /// authorization exists yet, but the output still needs a real commit.
@@ -222,6 +291,41 @@ pub trait PresentationBackend: Send {
     ) -> BackendDecision {
         let _ = (output_id, output_generation, layers);
         BackendDecision::Rejected(Reason::Unsupported)
+    }
+
+    /// Commit one system-owned frame under the real write-port gate.
+    fn submit_system_with_gate(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> BackendDecision {
+        let mut decision = None;
+        let result = gate.run_commit(mode, &mut || {
+            decision = Some(self.submit_system(output_id, output_generation, layers));
+            Ok(())
+        });
+        match result {
+            Ok(()) => decision.unwrap_or(BackendDecision::Rejected(Reason::Unavailable)),
+            Err(CommitError::Refused(CommitRefusal::Busy)) => {
+                BackendDecision::Uncertain(Reason::Unavailable)
+            }
+            Err(_) => BackendDecision::Rejected(Reason::Unavailable),
+        }
+    }
+
+    /// True when a real commit has been accepted under the write-port gate
+    /// and its post-commit flip evidence still needs a completion receipt.
+    fn has_pending_commit(&self) -> bool {
+        false
+    }
+
+    /// Collect one post-commit completion receipt outside the write-port
+    /// gate. Engines pump this after `submit*_with_gate` returns `Queued`.
+    fn complete_pending_commit(&mut self) -> Option<BackendDecision> {
+        None
     }
 
     /// Stable name of the selected output path for the support entry. It

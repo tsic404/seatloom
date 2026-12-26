@@ -15,9 +15,9 @@ use nix::sys::socket::{
 };
 use seatloom_core::credential::CredentialSigner;
 use seatloom_core::{
-    BackendError, ControlError, DeviceEvent, DeviceInputDelivery, Engine, EngineConfig,
-    HeadlessBackend, Inbound, InputKind, InputPayload, InputSource, IssueRequest, LoginGrant,
-    PeerIdentity, RouteDecision, SeatConfig, SystemClock, WireMessage,
+    BackendError, CommitGate, CommitMode, ControlError, DeviceEvent, DeviceInputDelivery, Engine,
+    EngineConfig, HeadlessBackend, Inbound, InputKind, InputPayload, InputSource, IssueRequest,
+    LoginGrant, PeerIdentity, RouteDecision, SeatConfig, SystemClock, WireMessage,
 };
 use seatloom_protocol::{
     encode_record, parse_record, Message, ProtocolError, Reason, WireError, HEADER_LEN, MAX_FDS,
@@ -120,21 +120,57 @@ impl DeviceInputSink {
         let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
         // Readiness is a terminal publication: a sealed seat never reports
         // input enabled, even if the input source still holds devices.
-        let enabled = enabled
-            && !Self::sealed(&engine, gate.as_deref())
+        let initially_sealed = Self::sealed(&engine, gate.as_deref());
+        let requested_enabled = enabled
+            && !initially_sealed
             && admission.is_none_or(|admission| admission.readiness_allowed(devices, sources));
-        let deliveries = engine.set_input_enabled(enabled);
-        // Enqueue before releasing the engine lock: every event id is allocated
-        // under this lock, so holding it across the send is what keeps the
-        // per-connection order equal to the id order. A larger id that jumps
-        // ahead would make the client discard the smaller change event.
-        let writers = self.writers.lock().expect("writers lock");
-        for delivery in deliveries {
-            if let Some(sender) = writers.get(&delivery.connection) {
-                let _ = sender.send(WriterCommand::Messages(delivery.events));
-            }
+        if requested_enabled
+            && gate
+                .as_ref()
+                .is_some_and(|gate| !gate.precheck_publish(CommitMode::Ordinary))
+        {
+            let _ = engine.set_input_enabled(false);
+            return false;
         }
-        enabled
+        // The writer map is acquired before the final check: a commit that
+        // waited for the receive queue must not publish after retirement.
+        let writers = self.writers.lock().expect("writers lock");
+        let mut publish_ready = requested_enabled;
+        if publish_ready
+            && gate
+                .as_ref()
+                .is_some_and(|gate| !gate.precheck_publish(CommitMode::Ordinary))
+        {
+            publish_ready = false;
+        }
+        // A terminal seal refuses both readiness and change publication.
+        // A caller-requested disable while the gate is still open must keep
+        // publishing its capability-change events.
+        if initially_sealed || (requested_enabled && !publish_ready) {
+            let _ = engine.set_input_enabled(false);
+            return false;
+        }
+        let mut publish = || -> Result<(), BackendError> {
+            let deliveries = engine.set_input_enabled(publish_ready);
+            // Enqueue before releasing the engine lock: every event id is
+            // allocated under this lock, so holding it across the send keeps
+            // per-connection order equal to id order.
+            for delivery in deliveries {
+                if let Some(sender) = writers.get(&delivery.connection) {
+                    let _ = sender.send(WriterCommand::Messages(delivery.events));
+                }
+            }
+            Ok(())
+        };
+        if let Some(gate) = gate.as_ref() {
+            if gate.run_commit(CommitMode::Ordinary, &mut publish).is_err() {
+                let _ = engine.set_input_enabled(false);
+                return false;
+            }
+        } else {
+            let _ = publish();
+        }
+        publish_ready
     }
 
     /// Route one libinput event. Every queued delivery is consumed so the
@@ -166,8 +202,39 @@ impl DeviceInputSink {
                 return None;
             }
         }
+        if gate
+            .as_ref()
+            .is_some_and(|gate| !gate.precheck_publish(CommitMode::Ordinary))
+        {
+            return Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed));
+        }
         let decision = engine.route_device_event(seat_id, event);
         let deliveries = engine.take_device_input_deliveries();
+        if deliveries.is_empty() {
+            return decision;
+        }
+        // The recipient locks are acquired before the final latch check, so
+        // the check and the irreversible send share the same ordering point
+        // with retirement and no receive-queue wait remains after the check.
+        let writers = self.writers.lock().expect("writers lock");
+        let mut trusted = self.trusted.lock().expect("trusted input lock");
+        let sealed = gate
+            .as_ref()
+            .is_some_and(|gate| !gate.precheck_publish(CommitMode::Ordinary));
+        if sealed {
+            for delivery in &deliveries {
+                match delivery {
+                    DeviceInputDelivery::Producer { producer_id, .. } => {
+                        let _ = engine.take_producer_input(*producer_id);
+                    }
+                    DeviceInputDelivery::TrustedChallenge { .. } => {
+                        let _ = engine.take_trusted_input();
+                    }
+                }
+            }
+            return Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed));
+        }
+        let mut refusal = false;
         for delivery in deliveries {
             match delivery {
                 DeviceInputDelivery::Producer { producer_id, .. } => {
@@ -203,15 +270,20 @@ impl DeviceInputSink {
                     if messages.is_empty() {
                         continue;
                     }
-                    if let Some(sender) =
-                        self.writers.lock().expect("writers lock").get(&connection)
-                    {
+                    if let Some(sender) = writers.get(&connection) {
+                        if gate
+                            .as_ref()
+                            .is_some_and(|gate| !gate.publish_allowed(CommitMode::Ordinary))
+                        {
+                            refusal = true;
+                            continue;
+                        }
                         let _ = sender.send(WriterCommand::Messages(messages));
                     }
                 }
                 DeviceInputDelivery::TrustedChallenge { .. } => {
                     let queued = engine.take_trusted_input();
-                    let mut trusted = self.trusted.lock().expect("trusted input lock");
+                    let mut events = Vec::new();
                     for queued in queued {
                         if let DeviceInputDelivery::TrustedChallenge {
                             challenge_id,
@@ -223,7 +295,7 @@ impl DeviceInputSink {
                         {
                             let (wire_kind, code, pressed, x, y, contact_id, phase) =
                                 input_fields(kind, payload);
-                            trusted.push(TrustedInputEvent {
+                            events.push(TrustedInputEvent {
                                 challenge_id,
                                 challenge_generation,
                                 device_id,
@@ -235,16 +307,44 @@ impl DeviceInputSink {
                                 contact_id,
                                 phase,
                             });
+                        }
+                    }
+                    if events.is_empty() {
+                        continue;
+                    }
+                    let mut publish_result = Ok(());
+                    if let Some(gate) = gate.as_ref() {
+                        let mut publish = || -> Result<(), BackendError> {
+                            for event in events.drain(..) {
+                                trusted.push(event);
+                                if trusted.len() > MAX_TRUSTED_INPUT {
+                                    let overflow = trusted.len() - MAX_TRUSTED_INPUT;
+                                    trusted.drain(0..overflow);
+                                }
+                            }
+                            Ok(())
+                        };
+                        publish_result = gate.run_commit(CommitMode::Ordinary, &mut publish);
+                    } else {
+                        for event in events {
+                            trusted.push(event);
                             if trusted.len() > MAX_TRUSTED_INPUT {
                                 let overflow = trusted.len() - MAX_TRUSTED_INPUT;
                                 trusted.drain(0..overflow);
                             }
                         }
                     }
+                    if !matches!(publish_result, Ok(())) {
+                        refusal = true;
+                    }
                 }
             }
         }
-        decision
+        if refusal {
+            Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed))
+        } else {
+            decision
+        }
     }
 }
 
@@ -765,9 +865,10 @@ fn spawn_producer_connection(
             .expect("sockets lock")
             .insert(connection, writer_fd.try_clone().expect("clone socket"));
     }
+    let writer_gate = effect_gate.clone();
     let writer_thread = thread::Builder::new()
         .name(format!("seatloomd-producer-writer-{connection}"))
-        .spawn(move || writer_loop(writer_fd, receiver));
+        .spawn(move || writer_loop(writer_fd, receiver, writer_gate));
     if writer_thread.is_err() {
         writers.lock().expect("writers lock").remove(&connection);
         return;
@@ -800,13 +901,37 @@ fn spawn_producer_connection(
     }
 }
 
-fn writer_loop(fd: OwnedFd, receiver: mpsc::Receiver<WriterCommand>) {
-    while let Ok(command) = receiver.recv() {
+fn writer_loop(
+    fd: OwnedFd,
+    receiver: mpsc::Receiver<WriterCommand>,
+    effect_gate: Arc<Mutex<Option<Arc<StartGate>>>>,
+) {
+    'commands: while let Ok(command) = receiver.recv() {
         match command {
             WriterCommand::Messages(messages) => {
                 for message in messages {
-                    if send_packet(&fd, &message).is_err() {
-                        break;
+                    // Encoding is preparation outside the gate. The actual
+                    // sendmsg takes the real write-port gate, so a seal that
+                    // wins first prevents the socket write itself.
+                    let Ok(bytes) = encode_packet(&message) else {
+                        break 'commands;
+                    };
+                    let gate = effect_gate.lock().expect("effect gate").clone();
+                    match gate {
+                        Some(gate) => {
+                            let mut send = || -> Result<(), BackendError> {
+                                send_prepared(&fd, &bytes)
+                                    .map_err(|err| BackendError::Io(err.to_string()))
+                            };
+                            if gate.run_commit(CommitMode::Ordinary, &mut send).is_err() {
+                                break 'commands;
+                            }
+                        }
+                        None => {
+                            if send_prepared(&fd, &bytes).is_err() {
+                                break 'commands;
+                            }
+                        }
                     }
                 }
             }
@@ -851,7 +976,6 @@ fn reader_loop(
         // finer-grained change event from being discarded as out of order.
         let gate = effect_gate.lock().expect("effect gate").clone();
         let mut guard = engine.lock().expect("engine lock");
-        let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
         // Terminal gate: the latch is sealed before the authority-loss path
         // waits for the Engine, so a producer effect that reaches this point
         // after the seal makes zero Engine change and zero backend call.
@@ -859,7 +983,11 @@ fn reader_loop(
             || gate
                 .as_ref()
                 .is_some_and(|gate| gate.force_sealed() || gate.effect_latch_sealed());
-        if sealed {
+        if sealed
+            || gate
+                .as_ref()
+                .is_some_and(|gate| !gate.precheck_publish(CommitMode::Ordinary))
+        {
             let error = WireMessage {
                 message: Message::Error(ProtocolError {
                     reason: Reason::Unavailable,
@@ -876,14 +1004,21 @@ fn reader_loop(
             }
             return;
         }
-        let outcome = guard.handle(
+        // The final backend admission runs with the backend lock held inside
+        // Engine::handle_admitted, so a seal that wins while the reader waits
+        // for that lock refuses the write instead of publishing after it.
+        let inbound = Inbound {
+            message,
+            request_id: header.request_id,
+            generation: header.generation,
+            fds,
+        };
+        let gate_ref = gate.as_deref();
+        let outcome = guard.handle_admitted(
             connection,
-            Inbound {
-                message,
-                request_id: header.request_id,
-                generation: header.generation,
-                fds,
-            },
+            inbound,
+            || gate_ref.is_none_or(|gate| gate.publish_allowed(CommitMode::Ordinary)),
+            gate_ref.map(|gate| gate as &dyn CommitGate),
         );
         let sent = sender.send(WriterCommand::Messages(outcome.out)).is_ok();
         drop(guard);
@@ -913,10 +1048,13 @@ fn wire_error(err: &WireError) -> WireMessage {
     }
 }
 
-fn send_packet(fd: &OwnedFd, message: &WireMessage) -> io::Result<()> {
-    let bytes = encode_record(&message.message, message.request_id, message.generation, 0)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.code()))?;
-    let iov = [std::io::IoSlice::new(&bytes)];
+fn encode_packet(message: &WireMessage) -> io::Result<Vec<u8>> {
+    encode_record(&message.message, message.request_id, message.generation, 0)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.code()))
+}
+
+fn send_prepared(fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
+    let iov = [std::io::IoSlice::new(bytes)];
     let sent =
         sendmsg::<()>(fd.as_raw_fd(), &iov, &[], MsgFlags::MSG_NOSIGNAL, None).map_err(errno_io)?;
     if sent != bytes.len() {
@@ -1082,16 +1220,53 @@ fn handle_control_request_gated(
             error: "effects sealed".to_string(),
         };
     }
+    if effect_request
+        && gate
+            .as_ref()
+            .is_some_and(|gate| !gate.precheck_publish(CommitMode::Ordinary))
+    {
+        return ControlResponse::Err {
+            error: "effects sealed".to_string(),
+        };
+    }
     let _ = vt_proof;
-    handle_control_request_locked(
-        request,
-        &mut engine,
-        writers,
-        trusted,
-        commands,
-        seat,
-        dm_mode,
-    )
+    let mut request = Some(request);
+    let mut response = None;
+    match (effect_request, gate.as_ref()) {
+        (true, Some(gate)) => {
+            let mut commit = || -> Result<(), BackendError> {
+                let request = request.take().expect("control request");
+                response = Some(handle_control_request_locked(
+                    request,
+                    &mut engine,
+                    writers,
+                    trusted,
+                    commands,
+                    seat,
+                    dm_mode,
+                ));
+                Ok(())
+            };
+            if gate.run_commit(CommitMode::Ordinary, &mut commit).is_err() {
+                return ControlResponse::Err {
+                    error: "effects sealed".to_string(),
+                };
+            }
+        }
+        _ => {
+            let request = request.take().expect("control request");
+            response = Some(handle_control_request_locked(
+                request,
+                &mut engine,
+                writers,
+                trusted,
+                commands,
+                seat,
+                dm_mode,
+            ));
+        }
+    }
+    response.expect("control response")
 }
 
 #[cfg(test)]
@@ -2037,7 +2212,7 @@ mod tests {
         let slot = Arc::new(Mutex::new(Some(gate.clone())));
         let sink = DeviceInputSink {
             engine: engine.clone(),
-            writers,
+            writers: writers.clone(),
             trusted: trusted.clone(),
             gate: slot,
         };
@@ -2084,6 +2259,136 @@ mod tests {
         assert!(trusted.lock().expect("trusted").is_empty());
         let mut engine = engine.lock().expect("engine");
         assert!(engine.take_trusted_input().is_empty());
+    }
+
+    #[test]
+    fn sealed_latch_while_waiting_for_receive_queue_drops_trusted_input() {
+        use seatloom_core::{DropReason, RouteDecision};
+
+        let (engine, writers, trusted, _commands) = fixture();
+        engine
+            .lock()
+            .expect("engine")
+            .display_manager_ready(true, true);
+        let gate = Arc::new(StartGate::new());
+        let slot = Arc::new(Mutex::new(Some(gate.clone())));
+        let sink = DeviceInputSink {
+            engine: engine.clone(),
+            writers: writers.clone(),
+            trusted: trusted.clone(),
+            gate: slot,
+        };
+        assert!(sink
+            .deliver(1, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        gate.set_after_publish_check(move || {
+            let _ = entered_tx.send(());
+        });
+        let writer_guard = writers.lock().expect("hold receive queue");
+        let parked = sink.clone();
+        let delivery = thread::spawn(move || parked.deliver(1, &trusted_pause_press()));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("delivery must pause after the early publish check");
+        gate.seal_effect_latch_without_wait();
+        drop(writer_guard);
+
+        let decision = delivery.join().expect("delivery thread");
+        assert!(matches!(
+            decision,
+            Some(RouteDecision::Dropped(DropReason::Sealed))
+        ));
+        assert!(
+            trusted.lock().expect("trusted").is_empty(),
+            "a seal that won while the receive queue was held must publish nothing"
+        );
+        assert!(engine
+            .lock()
+            .expect("engine")
+            .take_trusted_input()
+            .is_empty());
+    }
+
+    #[test]
+    fn sealed_latch_while_waiting_for_writer_map_withdraws_readiness_without_publish() {
+        let (engine, writers, trusted, _commands) = fixture();
+        let gate = Arc::new(StartGate::new());
+        let slot = Arc::new(Mutex::new(Some(gate.clone())));
+        let sink = DeviceInputSink {
+            engine: engine.clone(),
+            writers: writers.clone(),
+            trusted,
+            gate: slot,
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        gate.set_after_publish_check(move || {
+            let _ = entered_tx.send(());
+        });
+        let writer_guard = writers.lock().expect("hold writer map");
+        let parked = sink.clone();
+        let readiness = thread::spawn(move || parked.set_input_enabled(true));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("readiness must pause after the early publish check");
+        gate.seal_effect_latch_without_wait();
+        drop(writer_guard);
+
+        assert!(
+            !readiness.join().expect("readiness thread"),
+            "a seal that won while the writer map was held must not publish readiness"
+        );
+        assert!(!engine.lock().expect("engine").input_enabled());
+        assert!(
+            writers.lock().expect("writers").is_empty(),
+            "the sealed writer map must receive no change publication"
+        );
+    }
+
+    #[test]
+    fn retirement_sealing_the_real_write_port_prevents_readiness_publication() {
+        let (engine, writers, trusted, _commands) = fixture();
+        let gate = Arc::new(StartGate::new());
+        let slot = Arc::new(Mutex::new(Some(gate.clone())));
+        let sink = DeviceInputSink {
+            engine: engine.clone(),
+            writers: writers.clone(),
+            trusted,
+            gate: slot,
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        gate.set_before_write_port(move || {
+            let _ = entered_tx.send(());
+            release_rx
+                .lock()
+                .expect("release readiness")
+                .recv()
+                .expect("release readiness");
+        });
+        let parked = sink.clone();
+        let readiness = thread::spawn(move || parked.set_input_enabled(true));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("readiness must pause after preparation and before the write port gate");
+        let closed = gate.close_write_port_without_wait();
+        assert!(matches!(
+            closed,
+            crate::starter::WritePortClose::Closed { .. }
+        ));
+        release_tx.send(()).expect("release readiness");
+
+        assert!(
+            !readiness.join().expect("readiness thread"),
+            "retirement that won the real write-port gate must refuse readiness"
+        );
+        assert!(!engine.lock().expect("engine").input_enabled());
+        assert!(
+            writers.lock().expect("writers").is_empty(),
+            "no readiness change event may be queued after the close"
+        );
     }
 
     struct TokenAdmission {
