@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use seatloom_core::{PamRuntimeView, RuntimeViewFile};
+
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,9 @@ pub struct DeploymentConfig {
     pub service_uid: u32,
     pub greeter_pam_service: String,
     pub user_pam_service: String,
+    /// Immutable PAM runtime view for the human-login service, bound to the
+    /// deployment config generation (C-71-B1).
+    pub user_pam_runtime_view: PamRuntimeView,
     pub greeter_pam_stack_verified: bool,
     pub channel_path: PathBuf,
     pub channel_mode: u32,
@@ -261,6 +266,14 @@ impl DeploymentConfig {
                 )));
             }
         }
+        let runtime_view_value = require(
+            "user_pam_runtime_view",
+            "immutable human-login PAM runtime view",
+        )?;
+        let user_pam_runtime_view = parse_runtime_view(runtime_view_value)?;
+        user_pam_runtime_view
+            .validate_declaration(&user_pam_service)
+            .map_err(DeploymentError::Invalid)?;
         let greeter_pam_stack_verified = require(
             "greeter_pam_stack_verified",
             "greeter PAM stack with paired pam_systemd",
@@ -378,6 +391,7 @@ impl DeploymentConfig {
             service_uid,
             greeter_pam_service,
             user_pam_service,
+            user_pam_runtime_view,
             greeter_pam_stack_verified,
             channel_path,
             channel_mode,
@@ -474,6 +488,60 @@ impl DeploymentConfig {
             .find(|(_, seat)| seat.logical_seat == logical_seat)
             .map(|(index, seat)| (index as u64 + 1, seat))
     }
+}
+
+fn parse_runtime_view_file(value: &Value, label: &str) -> Result<RuntimeViewFile, DeploymentError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| DeploymentError::Unconfigured(format!("PAM runtime view {label}")))?;
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| DeploymentError::Unconfigured(format!("PAM runtime view {label} path")))?;
+    let sha256 = object
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| DeploymentError::Unconfigured(format!("PAM runtime view {label} digest")))?;
+    let file = RuntimeViewFile::new(path, sha256);
+    file.validate_declaration()
+        .map_err(DeploymentError::Invalid)?;
+    Ok(file)
+}
+
+fn parse_runtime_view_list(
+    value: &Value,
+    label: &str,
+) -> Result<Vec<RuntimeViewFile>, DeploymentError> {
+    let array = value.as_array().ok_or_else(|| {
+        DeploymentError::Invalid(format!("PAM runtime view {label} must be an array"))
+    })?;
+    array
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| parse_runtime_view_file(entry, &format!("{label}[{index}]")))
+        .collect()
+}
+
+fn parse_runtime_view(value: &Value) -> Result<PamRuntimeView, DeploymentError> {
+    let object = value.as_object().ok_or_else(|| {
+        DeploymentError::Invalid("user_pam_runtime_view must be an object".to_string())
+    })?;
+    let field = |key: &str| -> Result<&Value, DeploymentError> {
+        object
+            .get(key)
+            .ok_or_else(|| DeploymentError::Unconfigured(format!("PAM runtime view {key}")))
+    };
+    Ok(PamRuntimeView {
+        library: parse_runtime_view_file(field("library")?, "library")?,
+        service_policy: parse_runtime_view_file(field("service_policy")?, "service_policy")?,
+        included_policies: parse_runtime_view_list(
+            field("included_policies")?,
+            "included_policies",
+        )?,
+        modules: parse_runtime_view_list(field("modules")?, "modules")?,
+    })
 }
 
 fn parse_unit_template(template: &str) -> Result<String, DeploymentError> {
@@ -590,6 +658,9 @@ mod tests {
     use std::fs;
 
     fn valid_json() -> Value {
+        let library_digest = "0".repeat(64);
+        let policy_digest = "1".repeat(64);
+        let module_digest = "2".repeat(64);
         serde_json::json!({
             "generation": "gen-1",
             "anchor_executable": "/usr/libexec/seatloom-session-anchor",
@@ -600,6 +671,23 @@ mod tests {
             "service_uid": 984,
             "greeter_pam_service": "seatloom-greeter",
             "user_pam_service": "seatloom",
+            "user_pam_runtime_view": {
+                "library": {
+                    "path": "/usr/lib/libpam.so.0",
+                    "sha256": library_digest
+                },
+                "service_policy": {
+                    "path": "/etc/pam.d/seatloom",
+                    "sha256": policy_digest
+                },
+                "included_policies": [],
+                "modules": [
+                    {
+                        "path": "/usr/lib/security/pam_unix.so",
+                        "sha256": module_digest
+                    }
+                ]
+            },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -711,6 +799,7 @@ mod tests {
             "service_uid",
             "greeter_pam_service",
             "user_pam_service",
+            "user_pam_runtime_view",
             "greeter_pam_stack_verified",
             "channel_path",
             "channel_mode",
@@ -771,6 +860,12 @@ mod tests {
             ("login_accept_timeout_ms", serde_json::json!(-1)),
             ("greeter_pam_stack_verified", serde_json::json!(false)),
             ("greeter_pam_service", serde_json::json!("seatloom")),
+            (
+                "user_pam_runtime_view",
+                serde_json::json!({
+                    "library": {"path": "relative", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+                }),
+            ),
             ("channel_mode", serde_json::json!(0o644)),
             (
                 "seat_unit_template",

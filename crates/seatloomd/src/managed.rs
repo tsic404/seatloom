@@ -23,8 +23,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
-    Authenticator, DrmKmsBackend, DrmKmsDevice, Engine, GreeterSessionClose, HeadlessBackend,
-    OutputConfig, SeatConfig, SeatDevice, SessionLauncher, SystemClock,
+    Authenticator, AuthorityBinding, DrmKmsBackend, DrmKmsDevice, Engine, GreeterSessionClose,
+    HeadlessBackend, OutputConfig, SeatConfig, SeatDevice, SessionLauncher, SystemClock,
+    VerifiedSessionEntry,
 };
 
 use crate::anchor::{
@@ -37,11 +38,12 @@ use crate::anchor::{
     StartUnitUnknownOutcome, StartupRegistry, StartupStage, SystemdDbusClient, SystemdManager,
     TrustedStartupRecord, TrustedStartupStore, UnknownStartEvidence,
 };
+use crate::authority::{ManagedSessionLauncher, SessionEntryGate};
 use crate::deployment::DeploymentConfig;
 use crate::deployment::DeploymentSeat;
 use crate::display_manager::{
-    AcceptanceProbeResult, DisplayCommand, DisplayCommandQueue, DisplayManagerConfig,
-    DisplayOutput, SubmissionConfig,
+    AcceptanceProbeResult, AttemptAcceptanceProbe, DisplayCommand, DisplayCommandQueue,
+    DisplayManagerConfig, DisplayOutput, SubmissionConfig,
 };
 use crate::effect::PauseReport;
 use crate::logind::{LogindClient, LogindError, LogindEvent, LogindSession};
@@ -2424,6 +2426,14 @@ fn start_managed_seat(
         seat_id: seat.seat_id,
         name: deployment_seat.logical_seat.clone(),
     };
+    let entry_gate = SessionEntryGate::new();
+    let session_launcher = ctx.session_launcher.clone().or_else(|| {
+        Some(Arc::new(ManagedSessionLauncher::with_entry_gate(
+            ctx.config_path.to_path_buf(),
+            ctx.session_args.to_vec(),
+            entry_gate.clone(),
+        )) as Arc<dyn SessionLauncher>)
+    });
     let runtime = match SeatRuntime::start(
         spec.clone(),
         SeatConfig {
@@ -2439,7 +2449,7 @@ fn start_managed_seat(
         Some((
             display_config,
             (*ctx.auth).clone(),
-            (*ctx.session_launcher).clone(),
+            session_launcher.clone(),
             !quarantined,
         )),
         quarantined,
@@ -2476,16 +2486,18 @@ fn start_managed_seat(
             .expect("managed session")
             .input_ready_flag();
         manager.set_input_probe(Arc::new(move || input_ready.load(Ordering::SeqCst)));
-        // Submission acceptance probes the current human login authority and
-        // its fixed session entry, not the device anchor or a cached device
-        // active flag: the anchor Session is never a user desktop entry.
-        manager.set_acceptance_probe(managed_acceptance_probe(
+        // Submission acceptance verifies the current protected config and
+        // fixed entry, then requires the C-71-B1 proof from the live
+        // supervised execution instance for this attempt binding. Neither is
+        // probed at startup, and the device anchor is never login evidence.
+        manager.set_attempt_acceptance_probe(managed_attempt_acceptance_probe(
             ctx.config_path.to_path_buf(),
             ctx.config.user_session_entry.clone(),
-            (*ctx.auth).clone(),
             deployment_seat.logical_seat.clone(),
             deployment_seat.system_seat.clone(),
+            entry_gate,
         ));
+        manager.set_authority_proof(managed_authority_proof((*ctx.auth).clone()));
     }
     let identity = seat.session.lock().expect("managed session").identity();
     let worker = spawn_managed_worker(
@@ -2942,103 +2954,125 @@ fn seal_and_isolate(
     }
 }
 
-/// Verify the protected human-login entry as an executable file owned by root
-/// or the service account and not writable by group/other. Evaluated only
-/// after a user submission, never as a startup preflight.
-fn fixed_session_entry_ready(path: &Path, service_uid: u32) -> bool {
-    use nix::fcntl::{openat, OFlag};
-    use nix::sys::stat::{fstat, SFlag};
-    use std::os::unix::ffi::OsStrExt;
+/// Verify the protected human-login entry with the same descriptor-bound
+/// check the launcher uses. Evaluated only after a user submission, never as
+/// a startup preflight.
+fn fixed_session_entry(path: &Path, service_uid: u32) -> Result<VerifiedSessionEntry, String> {
+    VerifiedSessionEntry::open(path, service_uid).map_err(|err| err.to_string())
+}
 
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
+fn acceptance_requirements(
+    config_path: &Path,
+    session_command: &Path,
+    logical_seat: &str,
+    system_seat: &str,
+) -> Result<(DeploymentConfig, VerifiedSessionEntry), &'static str> {
+    if session_command.as_os_str().is_empty() || !session_command.is_absolute() {
+        return Err("configured fixed session entry is unavailable");
+    }
+    let Ok(config) = DeploymentConfig::load(config_path) else {
+        return Err("protected deployment configuration is unreadable");
     };
-    // Open the exact path without following a final symlink and inspect the
-    // descriptor that is actually opened, so a replacement between the check
-    // and the exec can never inherit the earlier verification.
-    let Ok(raw) = openat(
-        None,
-        c_path.as_c_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
-        nix::sys::stat::Mode::empty(),
-    ) else {
-        return false;
-    };
-    // SAFETY: openat returned a new descriptor owned by this function.
-    let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
-    let Ok(stat) = fstat(fd.as_raw_fd()) else {
-        return false;
-    };
-    SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFREG)
-        && (stat.st_uid == 0 || stat.st_uid == service_uid)
-        && stat.st_mode & 0o022 == 0
-        && stat.st_mode & 0o111 != 0
+    if config.user_session_entry != session_command {
+        return Err("fixed session entry changed in the protected configuration");
+    }
+    let entry = fixed_session_entry(&config.user_session_entry, config.service_uid)
+        .map_err(|_| "configured fixed session entry is not executable or not protected")?;
+    let service_ok = !config.user_pam_service.trim().is_empty()
+        && config.user_pam_service != config.greeter_pam_service
+        && !config.user_pam_service.contains('/')
+        && !config.user_pam_service.contains(char::is_whitespace);
+    if !config.greeter_pam_stack_verified || !service_ok {
+        return Err("human login authority is not eligible for this deployment");
+    }
+    if !config
+        .seats
+        .iter()
+        .any(|seat| seat.logical_seat == logical_seat && seat.system_seat == system_seat)
+    {
+        return Err("configured fixed entry does not cover this Seat");
+    }
+    Ok((config, entry))
 }
 
 /// Submission acceptance probe for the formal managed entry. It checks the
-/// current human login authority and the configured fixed session entry for
-/// this Seat, re-reading the protected deployment configuration; the device
-/// anchor entry and cached device-session flags are never login evidence.
+/// current protected deployment config, eligible human-login PAM service and
+/// fixed session entry for this Seat. The live C-71-B1 authority proof is a
+/// separate closure bound to the attempt binding.
+#[cfg(test)]
 fn managed_acceptance_probe(
     config_path: PathBuf,
     session_command: PathBuf,
-    auth: Option<Arc<dyn Authenticator>>,
     logical_seat: String,
     system_seat: String,
 ) -> Arc<dyn Fn() -> AcceptanceProbeResult + Send + Sync> {
     Arc::new(move || {
-        if session_command.as_os_str().is_empty() || !session_command.is_absolute() {
-            return AcceptanceProbeResult::Rejected(
-                "configured fixed session entry is unavailable",
-            );
+        match acceptance_requirements(&config_path, &session_command, &logical_seat, &system_seat) {
+            Ok(_) => AcceptanceProbeResult::Accepted,
+            Err(reason) => AcceptanceProbeResult::Rejected(reason),
         }
-        let Ok(config) = DeploymentConfig::load(&config_path) else {
-            return AcceptanceProbeResult::Rejected(
-                "protected deployment configuration is unreadable",
-            );
+    })
+}
+
+/// Submission acceptance probe that binds the verified fixed session entry
+/// itself to the current attempt. The launcher consumes this accepted
+/// descriptor instead of reopening the configured path.
+pub fn managed_attempt_acceptance_probe(
+    config_path: PathBuf,
+    session_command: PathBuf,
+    logical_seat: String,
+    system_seat: String,
+    gate: SessionEntryGate,
+) -> AttemptAcceptanceProbe {
+    Arc::new(move |attempt_id| {
+        let (config, entry) = match acceptance_requirements(
+            &config_path,
+            &session_command,
+            &logical_seat,
+            &system_seat,
+        ) {
+            Ok(accepted) => accepted,
+            Err(reason) => {
+                gate.clear();
+                return AcceptanceProbeResult::Rejected(reason);
+            }
         };
-        if config.user_session_entry != session_command {
-            return AcceptanceProbeResult::Rejected(
-                "fixed session entry changed in the protected configuration",
-            );
+        match gate.bind_attempt(
+            attempt_id,
+            &config.generation,
+            &config.user_session_entry,
+            entry,
+        ) {
+            Ok(()) => AcceptanceProbeResult::Accepted,
+            Err(_) => {
+                gate.clear();
+                AcceptanceProbeResult::Rejected("configured fixed entry changed after acceptance")
+            }
         }
-        if !fixed_session_entry_ready(&config.user_session_entry, config.service_uid) {
-            return AcceptanceProbeResult::Rejected(
-                "configured fixed session entry is not executable or not protected",
-            );
-        }
-        let service_ok = !config.user_pam_service.trim().is_empty()
-            && config.user_pam_service != config.greeter_pam_service
-            && !config.user_pam_service.contains('/')
-            && !config.user_pam_service.contains(char::is_whitespace);
-        if !config.greeter_pam_stack_verified || !service_ok {
-            return AcceptanceProbeResult::Rejected(
-                "human login authority is not eligible for this deployment",
-            );
-        }
+    })
+}
+
+/// C-71-B1 proof closure for the formal managed entry: only the live
+/// supervised execution instance may issue `ready` for this attempt binding.
+pub fn managed_authority_proof(
+    auth: Option<Arc<dyn Authenticator>>,
+) -> Arc<dyn Fn(&AuthorityBinding) -> AcceptanceProbeResult + Send + Sync> {
+    Arc::new(move |binding| {
         let Some(auth) = auth.as_ref() else {
             return AcceptanceProbeResult::Rejected("human login authority is unavailable");
         };
-        if auth.service_name() != Some(config.user_pam_service.as_str()) {
+        if auth.service_name() != Some(binding.pam_service.as_str()) {
             return AcceptanceProbeResult::Rejected(
                 "human login authority does not match the protected PAM service",
             );
         }
-        if !auth.authority_available() {
-            return AcceptanceProbeResult::Rejected(
-                "human login authority is not currently available",
-            );
+        match auth.prove_authority(binding) {
+            seatloom_core::AuthorityProofOutcome::Ready => AcceptanceProbeResult::Accepted,
+            seatloom_core::AuthorityProofOutcome::Pending => AcceptanceProbeResult::Pending,
+            seatloom_core::AuthorityProofOutcome::Unavailable(_) => {
+                AcceptanceProbeResult::Rejected("human login authority is not currently available")
+            }
         }
-        if !config
-            .seats
-            .iter()
-            .any(|seat| seat.logical_seat == logical_seat && seat.system_seat == system_seat)
-        {
-            return AcceptanceProbeResult::Rejected(
-                "configured fixed entry does not cover this Seat",
-            );
-        }
-        AcceptanceProbeResult::Accepted
     })
 }
 
@@ -3083,6 +3117,14 @@ mod tests {
         EffectiveServiceSettings, EffectiveUnitDependencies, ExecStartEntry, OutputTarget,
         StartupRecord, UnitSnapshot,
     };
+    use crate::authority::test_support::formal_deployment;
+    use crate::authority::ManagedAuthorityAuthenticator;
+    use crate::display_manager::{
+        DisplayCommandQueue, DisplayManager, DisplayManagerConfig, DisplayOutput,
+    };
+    use crate::server::TrustedInputQueue;
+    use seatloom_core::credential::CredentialSigner;
+    use seatloom_core::{EngineConfig, ManualClock, StaticProcessVerifier};
     use std::collections::HashMap;
     use std::collections::VecDeque;
     use std::os::fd::AsRawFd;
@@ -3608,6 +3650,14 @@ mod tests {
             "service_uid": 984,
             "greeter_pam_service": "seatloom-greeter",
             "user_pam_service": "seatloom",
+            "user_pam_runtime_view": {
+                "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+                "service_policy": {"path": "/etc/pam.d/seatloom", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+                "included_policies": [],
+                "modules": [
+                    {"path": "/usr/lib/security/pam_unix.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+                ]
+            },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -4115,25 +4165,7 @@ mod tests {
         assert!(decision.retain_record && !decision.delete_record);
     }
     #[test]
-    fn managed_acceptance_probe_checks_human_authority_and_fixed_entry() {
-        struct ProbeAuth(Option<&'static str>, bool);
-        impl Authenticator for ProbeAuth {
-            fn start(
-                &self,
-                _request: seatloom_core::AuthRequest,
-            ) -> Result<Box<dyn seatloom_core::PendingAuthentication>, String> {
-                Err("probe test never starts authentication".to_string())
-            }
-
-            fn service_name(&self) -> Option<&str> {
-                self.0
-            }
-
-            fn authority_available(&self) -> bool {
-                self.1
-            }
-        }
-
+    fn managed_acceptance_checks_current_config_and_fixed_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("deployment.json");
         let entry = dir.path().join("luwe-session");
@@ -4151,6 +4183,14 @@ mod tests {
             "service_uid": service_uid,
             "greeter_pam_service": "seatloom-greeter",
             "user_pam_service": "seatloom",
+            "user_pam_runtime_view": {
+                "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+                "service_policy": {"path": "/etc/pam.d/seatloom", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+                "included_policies": [],
+                "modules": [
+                    {"path": "/usr/lib/security/pam_unix.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+                ]
+            },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -4171,11 +4211,9 @@ mod tests {
         std::fs::write(&path, body.to_string()).expect("write config");
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .expect("chmod");
-        let authority = Some(Arc::new(ProbeAuth(Some("seatloom"), true)) as Arc<dyn Authenticator>);
         let probe = managed_acceptance_probe(
             path.clone(),
             entry.clone(),
-            authority.clone(),
             "left".to_string(),
             "seat-a".to_string(),
         );
@@ -4194,40 +4232,9 @@ mod tests {
         std::fs::set_permissions(&entry, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("restore entry mode");
         assert_eq!(probe(), AcceptanceProbeResult::Accepted);
-        let no_authority = managed_acceptance_probe(
-            path.clone(),
-            entry.clone(),
-            None,
-            "left".to_string(),
-            "seat-a".to_string(),
-        );
-        assert!(matches!(no_authority(), AcceptanceProbeResult::Rejected(_)));
-        let wrong_service = managed_acceptance_probe(
-            path.clone(),
-            entry.clone(),
-            Some(Arc::new(ProbeAuth(Some("other-pam"), true)) as Arc<dyn Authenticator>),
-            "left".to_string(),
-            "seat-a".to_string(),
-        );
-        assert!(matches!(
-            wrong_service(),
-            AcceptanceProbeResult::Rejected(_)
-        ));
-        let unavailable_authority = managed_acceptance_probe(
-            path.clone(),
-            entry.clone(),
-            Some(Arc::new(ProbeAuth(Some("seatloom"), false)) as Arc<dyn Authenticator>),
-            "left".to_string(),
-            "seat-a".to_string(),
-        );
-        assert!(matches!(
-            unavailable_authority(),
-            AcceptanceProbeResult::Rejected(_)
-        ));
         let relative_entry = managed_acceptance_probe(
             path.clone(),
             PathBuf::from("seatloom-session"),
-            authority.clone(),
             "left".to_string(),
             "seat-a".to_string(),
         );
@@ -4238,7 +4245,6 @@ mod tests {
         let other_seat = managed_acceptance_probe(
             path.clone(),
             entry.clone(),
-            authority.clone(),
             "right".to_string(),
             "seat-b".to_string(),
         );
@@ -4256,11 +4262,326 @@ mod tests {
         let unreadable = managed_acceptance_probe(
             dir.path().join("missing.json"),
             entry,
-            authority,
             "left".to_string(),
             "seat-a".to_string(),
         );
         assert!(matches!(unreadable(), AcceptanceProbeResult::Rejected(_)));
+    }
+
+    fn session_marker_script(marker: &Path) -> String {
+        format!(
+            "#!/bin/sh\nsleep 30 & child=$!\nprintf '%s\\n' \"$child\" >&3\n\
+             printf '%s' written > '{}'\nread -r credential <&3\n\
+             kill \"$child\" 2>/dev/null\n[ \"$credential\" = one-time ]\n",
+            marker.display()
+        )
+    }
+
+    #[test]
+    fn accepted_session_entry_is_executed_after_pre_launch_path_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let Some((_config, config_path, entry, _module)) = formal_deployment(dir.path()) else {
+            return;
+        };
+        let accepted_marker = dir.path().join("accepted.marker");
+        let replacement_marker = dir.path().join("replacement.marker");
+        std::fs::write(&entry, session_marker_script(&accepted_marker)).expect("accepted script");
+        std::fs::set_permissions(&entry, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("accepted mode");
+        let replacement = dir.path().join("replacement-session");
+        std::fs::write(&replacement, session_marker_script(&replacement_marker))
+            .expect("replacement script");
+        std::fs::set_permissions(
+            &replacement,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("replacement mode");
+
+        let launch_gate = SessionEntryGate::new();
+        let launch_probe = managed_attempt_acceptance_probe(
+            config_path.clone(),
+            entry.clone(),
+            "left".to_string(),
+            "seat-a".to_string(),
+            launch_gate.clone(),
+        );
+        assert_eq!(launch_probe(7), AcceptanceProbeResult::Accepted);
+        let reprobe_gate = SessionEntryGate::new();
+        let reprobe = managed_attempt_acceptance_probe(
+            config_path.clone(),
+            entry.clone(),
+            "left".to_string(),
+            "seat-a".to_string(),
+            reprobe_gate,
+        );
+        assert_eq!(reprobe(8), AcceptanceProbeResult::Accepted);
+
+        std::fs::rename(&replacement, &entry).expect("replace configured path");
+        assert!(
+            matches!(reprobe(8), AcceptanceProbeResult::Rejected(_)),
+            "a post-acceptance replacement must be rejected on re-check"
+        );
+
+        let launcher =
+            ManagedSessionLauncher::with_entry_gate(config_path, Vec::new(), launch_gate);
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let gid = nix::unistd::Gid::effective().as_raw();
+        let user = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .expect("user lookup")
+            .expect("current user");
+        let request = seatloom_core::SessionLaunch {
+            identity: seatloom_core::UserIdentity {
+                name: user.name.clone(),
+                uid,
+                gid,
+                home: user.dir.clone(),
+                shell: user.shell.clone(),
+                pam_env: Vec::new(),
+            },
+            seat_id: 1,
+            seat_generation: 1,
+            login_instance: 1,
+            login_generation: 1,
+            domain: 1,
+            pam_service: "seatloom".to_string(),
+            config_generation: "gen-1".to_string(),
+            fixed_entry: entry.to_string_lossy().into_owned(),
+        };
+        let mut session = launcher
+            .spawn(&request)
+            .expect("spawn accepted entry")
+            .finish(&mut |_, _| Ok(b"one-time\n".to_vec()))
+            .expect("finish session");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match session.try_wait().expect("wait session") {
+                Some(status) => {
+                    assert!(status.success(), "session status {status:?}");
+                    break;
+                }
+                None if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                None => panic!("session did not exit"),
+            }
+        }
+        assert!(
+            accepted_marker.exists(),
+            "the descriptor accepted before the replacement must be executed"
+        );
+        assert!(
+            !replacement_marker.exists(),
+            "the replacement file at the same path must not run"
+        );
+    }
+
+    struct FormalSubmissionOutcome {
+        reached_pam: bool,
+        pam_starts: usize,
+        secret_deliveries: usize,
+        proof_attempts: usize,
+        status_label: &'static str,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FormalAuthorityFact {
+        Present,
+        Removed,
+        RemovedAtFinalGate,
+    }
+
+    fn run_formal_submission(fact: FormalAuthorityFact) -> FormalSubmissionOutcome {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, config_path, entry, module) =
+            formal_deployment(dir.path()).expect("formal deployment requires libpam.so.0");
+        if fact == FormalAuthorityFact::Removed {
+            // Remove the declared runtime-view module; the live execution
+            // instance must refuse the same formal submission with zero PAM.
+            std::fs::remove_file(&module).expect("remove runtime view module");
+        }
+        let managed_auth = Arc::new(ManagedAuthorityAuthenticator::new(
+            config_path.clone(),
+            crate::authority::test_support::helper_executable(&config_path),
+            &config,
+        ));
+        let clock = Arc::new(ManualClock::new(1));
+        let engine = Engine::new(
+            EngineConfig::new(SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            }),
+            clock.clone(),
+            Arc::new(StaticProcessVerifier::new()),
+            CredentialSigner::new([1; 32], 1),
+            Box::new(HeadlessBackend::new(clock)),
+        )
+        .expect("engine");
+        let engine = Arc::new(Mutex::new(engine));
+        let trusted: TrustedInputQueue = Arc::new(Mutex::new(Vec::new()));
+        let commands = DisplayCommandQueue::new();
+        let manager_config = DisplayManagerConfig {
+            host_label: "testhost".to_string(),
+            seat_name: "left".to_string(),
+            pam_service: "seatloom".to_string(),
+            session_command: Some(entry.clone()),
+            session_args: Vec::new(),
+            input_available: true,
+            rescue_available: false,
+            osk_available: false,
+            preparation_timeout: Duration::from_secs(5),
+            auth_timeout: Duration::from_secs(5),
+            login_accept_timeout: Duration::from_millis(3000),
+            config_generation: "gen-1".to_string(),
+        };
+        let mut manager = DisplayManager::new(
+            engine.clone(),
+            vec![DisplayOutput {
+                output_id: 1,
+                width: 640,
+                height: 480,
+            }],
+            manager_config,
+            Some(managed_auth.clone() as Arc<dyn Authenticator>),
+            Some(Arc::new(crate::authority::ManagedSessionLauncher::new(
+                config_path.clone(),
+                Vec::new(),
+            )) as Arc<dyn SessionLauncher>),
+            trusted,
+            Some(commands),
+        );
+        let load_path = config_path.clone();
+        manager.set_submission_config_source(Arc::new(move || {
+            crate::deployment::DeploymentConfig::load(&load_path)
+                .ok()
+                .map(|config| SubmissionConfig {
+                    generation: config.generation,
+                    login_accept_timeout: Duration::from_millis(config.login_accept_timeout_ms),
+                    pam_service: config.user_pam_service,
+                    user_session_entry: config.user_session_entry.to_string_lossy().into_owned(),
+                    fixed_entry: config.user_session_entry.to_string_lossy().into_owned(),
+                })
+        }));
+        manager.set_acceptance_probe(managed_acceptance_probe(
+            config_path.clone(),
+            entry.clone(),
+            "left".to_string(),
+            "seat-a".to_string(),
+        ));
+        manager.set_authority_proof(managed_authority_proof(Some(
+            managed_auth.clone() as Arc<dyn Authenticator>
+        )));
+        manager.start().expect("display manager start");
+        let challenge = manager.view().challenge().expect("initial challenge");
+        if fact == FormalAuthorityFact::RemovedAtFinalGate {
+            let invalidate = managed_auth.clone();
+            let attempt_id = manager.view().attempt_id();
+            let fired = std::sync::atomic::AtomicBool::new(false);
+            manager
+                .committer()
+                .set_before_begin_auth_final_gate(move |_, _| {
+                    if !fired.swap(true, Ordering::SeqCst) {
+                        invalidate.invalidate_authority(attempt_id);
+                    }
+                });
+        }
+        for code in [30u32, 28, 30, 28] {
+            for pressed in [true, false] {
+                manager.handle_event(&crate::control::TrustedInputEvent {
+                    challenge_id: challenge.id,
+                    challenge_generation: challenge.generation,
+                    device_id: 1,
+                    kind: "key".to_string(),
+                    code,
+                    pressed,
+                    x: 0,
+                    y: 0,
+                    contact_id: 0,
+                    phase: "none".to_string(),
+                });
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        while Instant::now() < deadline {
+            manager.poll();
+            let starts = managed_auth.pam_starts();
+            let status_label = manager.view().status_label();
+            if starts > 0
+                || status_label == "LOGIN UNAVAILABLE"
+                || status_label == "LOGIN FAILED"
+                || (fact != FormalAuthorityFact::Present && managed_auth.secret_deliveries() > 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        FormalSubmissionOutcome {
+            reached_pam: managed_auth.pam_starts() > 0,
+            pam_starts: managed_auth.pam_starts(),
+            secret_deliveries: managed_auth.secret_deliveries(),
+            proof_attempts: managed_auth.proof_attempts(),
+            status_label: manager.view().status_label(),
+        }
+    }
+
+    #[test]
+    fn manual_display_manager_authority_gate_blocks_submission_without_it() {
+        // Unit-level gate check with an injected DisplayManager. The formal
+        // managed worker, trusted routing and acceptance path evidence lives
+        // in the controlled-logind integration test.
+        let positive = run_formal_submission(FormalAuthorityFact::Present);
+        assert!(
+            positive.reached_pam,
+            "the live authority proof must reach PAM"
+        );
+        assert_eq!(
+            positive.pam_starts, 1,
+            "the proven instance must start PAM once"
+        );
+        assert_eq!(
+            positive.secret_deliveries, 1,
+            "the secret must be delivered once to the proven instance"
+        );
+        assert!(
+            positive.proof_attempts >= 1,
+            "the live authority must be consulted"
+        );
+        // Negative: removing the authority fact makes the same assertion
+        // refuse with zero challenge handoff, zero secret delivery and zero PAM.
+        let negative = run_formal_submission(FormalAuthorityFact::Removed);
+        assert!(
+            !negative.reached_pam,
+            "a missing authority fact must refuse before PAM"
+        );
+        assert_eq!(
+            negative.pam_starts, 0,
+            "a missing authority fact must keep PAM at zero"
+        );
+        assert_eq!(
+            negative.secret_deliveries, 0,
+            "a missing authority fact must refuse before secret delivery"
+        );
+        assert!(
+            negative.proof_attempts >= 1,
+            "the formal entry must consult the live authority and reject it"
+        );
+        assert_eq!(
+            negative.status_label, "LOGIN UNAVAILABLE",
+            "the refusal must surface the generic login-unavailable state"
+        );
+        // Losing the proof inside the challenge-issuance critical section must
+        // still refuse before any challenge, secret or PAM start.
+        let raced = run_formal_submission(FormalAuthorityFact::RemovedAtFinalGate);
+        assert!(
+            !raced.reached_pam,
+            "a proof lost before challenge issuance must not reach PAM"
+        );
+        assert_eq!(raced.pam_starts, 0);
+        assert_eq!(
+            raced.secret_deliveries, 0,
+            "a proof lost before challenge issuance must deliver no secret"
+        );
+        assert!(raced.proof_attempts >= 1);
+        assert_eq!(raced.status_label, "LOGIN UNAVAILABLE");
     }
 
     fn present_greeter_session(uid: u32, seat: &str) -> LiveSession {

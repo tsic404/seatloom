@@ -14,20 +14,30 @@ use std::time::{Duration, Instant};
 
 use seatloom_core::input_device::{DeviceOpener, InputSource};
 use seatloom_core::{
-    BackendDecision, BackendError, BackendFrame, DeviceEvent, DropReason, HeadlessBackend,
-    InputKind, OutputConfig, PresentationBackend, RouteDecision, ScanoutStopEvidence, SeatConfig,
-    SystemClock,
+    Authenticator, BackendDecision, BackendError, BackendFrame, DeviceEvent, DropReason,
+    GreeterPhase, HeadlessBackend, InputKind, OutputConfig, PamRuntimeView, PresentationBackend,
+    RouteDecision, RuntimeViewFile, ScanoutStopEvidence, SeatConfig, SessionLauncher, SystemClock,
 };
 use seatloomd::anchor::{
     pidfd_open, AnchorRequest, PeerCredentials, StartupRecord, StartupRegistry,
 };
-use seatloomd::display_manager::{DisplayCommandQueue, DisplayManagerConfig, DisplayOutput};
+use seatloomd::authority::{
+    AuthorityExecutable, ManagedAuthorityAuthenticator, ManagedSessionLauncher, SessionEntryGate,
+};
+use seatloomd::deployment::DeploymentConfig;
+use seatloomd::display_manager::{
+    DisplayCommandQueue, DisplayManagerConfig, DisplayOutput, SubmissionConfig,
+};
 use seatloomd::logind::{LogindClient, LogindEvent, PauseKind};
-use seatloomd::managed::{handle_managed_event, spawn_managed_input_worker, ManagedInputOpener};
+use seatloomd::managed::{
+    handle_managed_event, managed_attempt_acceptance_probe, managed_authority_proof,
+    spawn_managed_input_worker, ManagedInputOpener,
+};
 use seatloomd::managed_session::{
     ManagedEvent, ManagedSeatSession, PauseCompletion, SeatDevicePlan,
 };
 use seatloomd::multi_seat::{SeatRuntime, SeatSpec};
+use sha2::{Digest, Sha256};
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
@@ -1979,4 +1989,421 @@ fn cooperative_pause_without_a_stop_scan_ack_isolates_and_answers_within_the_dea
     commands.revoke_consumer(consumer);
     session.lock().expect("session").close();
     runtime.block_on(server.close()).expect("close server");
+}
+
+fn shared_pam_library() -> Option<PathBuf> {
+    [
+        "/usr/lib/libpam.so.0",
+        "/lib/x86_64-linux-gnu/libpam.so.0",
+        "/usr/lib/x86_64-linux-gnu/libpam.so.0",
+        "/lib64/libpam.so.0",
+        "/usr/lib64/libpam.so.0",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn rewrite_deployment_config(
+    config_path: &Path,
+    mutate: impl FnOnce(&mut serde_json::Value),
+) -> DeploymentConfig {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config_path).expect("read config"))
+            .expect("config json");
+    mutate(&mut value);
+    let text = value.to_string();
+    std::fs::write(config_path, &text).expect("write config");
+    std::fs::set_permissions(
+        config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("config mode");
+    DeploymentConfig::parse(&text).expect("deployment config")
+}
+
+fn stub_pam_library_without_confdir(dir: &Path) -> Option<PathBuf> {
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let source = dir.join("stub_pam_no_confdir.c");
+    let output = dir.join("libpam_no_confdir.so");
+    std::fs::write(
+        &source,
+        r#"
+#include <stddef.h>
+typedef struct pam_handle pam_handle_t;
+int pam_start(const char *s, const char *u, const void *c, pam_handle_t **h) { (void)s; (void)u; (void)c; *h = NULL; return 0; }
+int pam_end(pam_handle_t *h, int s) { (void)h; (void)s; return 0; }
+int pam_authenticate(pam_handle_t *h, int f) { (void)h; (void)f; return 0; }
+int pam_acct_mgmt(pam_handle_t *h, int f) { (void)h; (void)f; return 0; }
+int pam_setcred(pam_handle_t *h, int f) { (void)h; (void)f; return 0; }
+int pam_open_session(pam_handle_t *h, int f) { (void)h; (void)f; return 0; }
+int pam_close_session(pam_handle_t *h, int f) { (void)h; (void)f; return 0; }
+"#,
+    )
+    .ok()?;
+    let status = std::process::Command::new(compiler)
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&output)
+        .arg(&source)
+        .status()
+        .ok()?;
+    status.success().then_some(output)
+}
+
+fn formal_submission_deployment(
+    dir: &Path,
+) -> Option<(DeploymentConfig, PathBuf, PathBuf, PathBuf)> {
+    let library = shared_pam_library()?;
+    let library_bytes = std::fs::read(&library).expect("library bytes");
+    let module = dir.join("pam_fixture.so");
+    std::fs::write(&module, b"fixture module").expect("module");
+    let policy = dir.join("seatloom");
+    let policy_text = format!(
+        "auth required {}\naccount required {}\n",
+        module.display(),
+        module.display()
+    );
+    std::fs::write(&policy, &policy_text).expect("policy");
+    let entry = dir.join("luwe-session");
+    std::fs::write(&entry, b"#!/bin/sh\nexit 0\n").expect("entry");
+    std::fs::set_permissions(&entry, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("entry mode");
+    let service_uid = nix::unistd::Uid::effective().as_raw();
+    let view = PamRuntimeView {
+        library: RuntimeViewFile::new(&library, sha256_hex(&library_bytes)),
+        service_policy: RuntimeViewFile::new(&policy, sha256_hex(policy_text.as_bytes())),
+        included_policies: Vec::new(),
+        modules: vec![RuntimeViewFile::new(&module, sha256_hex(b"fixture module"))],
+    };
+    let value = serde_json::json!({
+        "generation": "gen-1",
+        "anchor_executable": "/usr/local/bin/seatloomd",
+        "anchor_entry": "session-bootstrap",
+        "user_session_entry": entry.to_string_lossy(),
+        "seat_unit_template": "seatloom-session-anchor@%i.service",
+        "service_account": "seatloom",
+        "service_uid": service_uid,
+        "greeter_pam_service": "seatloom-greeter",
+        "user_pam_service": "seatloom",
+        "user_pam_runtime_view": serde_json::to_value(&view).expect("view"),
+        "greeter_pam_stack_verified": true,
+        "channel_path": "/run/seatloom/runtime/anchor.sock",
+        "channel_mode": 0o600,
+        "systemd_version_min": 255,
+        "logind_version_min": 255,
+        "session_start_timeout_ms": 5000,
+        "login_accept_timeout_ms": 3000,
+        "take_control_timeout_ms": 1000,
+        "avatar_authority": "org.freedesktop.Accounts",
+        "avatar_formats": ["png"],
+        "avatar_max_bytes": 262144,
+        "avatar_max_pixels": 512,
+        "release_tier": "managed",
+        "seats": [
+            {"logical_seat": "left", "system_seat": "seat-a", "card": "/dev/dri/card0"}
+        ]
+    });
+    let config = DeploymentConfig::parse(&value.to_string()).expect("deployment config");
+    let config_path = dir.join("deployment.json");
+    std::fs::write(&config_path, value.to_string()).expect("write config");
+    std::fs::set_permissions(
+        &config_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("config mode");
+    Some((config, config_path, entry, module))
+}
+
+struct FormalManagedSubmission {
+    pam_starts: usize,
+    secret_deliveries: usize,
+    proof_attempts: usize,
+    phase: GreeterPhase,
+    challenge_before: Option<(u64, u32)>,
+    challenge_after: Option<(u64, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormalAuthorityFault {
+    None,
+    Removed,
+    TamperedPolicy,
+    RelativeModule,
+    MissingCapability,
+}
+
+fn run_formal_managed_submission(fault: FormalAuthorityFault) -> FormalManagedSubmission {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    data.lock()
+        .expect("mock data")
+        .device_paths
+        .insert((1, 5), PathBuf::from("/dev/zero"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let Some((mut config, config_path, entry, module)) = formal_submission_deployment(dir.path())
+    else {
+        panic!("formal submitted path test requires libpam.so.0");
+    };
+    match fault {
+        FormalAuthorityFault::RelativeModule => {
+            let module_name = module
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("module name");
+            let relative_text =
+                format!("auth required {module_name}\naccount required {module_name}\n");
+            let policy_path = dir.path().join("seatloom");
+            std::fs::write(&policy_path, relative_text.as_bytes()).expect("relative policy");
+            let digest = sha256_hex(relative_text.as_bytes());
+            config = rewrite_deployment_config(&config_path, |value| {
+                value["user_pam_runtime_view"]["service_policy"]["sha256"] =
+                    serde_json::Value::String(digest);
+            });
+        }
+        FormalAuthorityFault::MissingCapability => {
+            let stub = stub_pam_library_without_confdir(dir.path())
+                .expect("missing capability test requires a C compiler");
+            let stub_bytes = std::fs::read(&stub).expect("stub bytes");
+            let stub_path = stub.to_string_lossy().into_owned();
+            let stub_digest = sha256_hex(&stub_bytes);
+            config = rewrite_deployment_config(&config_path, |value| {
+                value["user_pam_runtime_view"]["library"]["path"] =
+                    serde_json::Value::String(stub_path);
+                value["user_pam_runtime_view"]["library"]["sha256"] =
+                    serde_json::Value::String(stub_digest);
+            });
+        }
+        FormalAuthorityFault::None
+        | FormalAuthorityFault::Removed
+        | FormalAuthorityFault::TamperedPolicy => {}
+    }
+    let (session, _events, server) = open_proven_session(&bus, &runtime, &data);
+    let opener = Arc::new(ManagedInputOpener::new(session.clone()));
+    let input = ScriptedInputHandle::new(opener.clone(), vec![PathBuf::from("/dev/zero")]);
+    input.open_initial();
+    assert!(session.lock().expect("session").input_shares_live());
+    let input_ready = session.lock().expect("session").input_ready_flag();
+
+    let managed_auth = Arc::new(ManagedAuthorityAuthenticator::new(
+        config_path.clone(),
+        AuthorityExecutable::for_binary(env!("CARGO_BIN_EXE_seatloomd")),
+        &config,
+    ));
+    let entry_gate = SessionEntryGate::new();
+    let launcher = Arc::new(ManagedSessionLauncher::with_entry_gate(
+        config_path.clone(),
+        Vec::new(),
+        entry_gate.clone(),
+    ));
+    let display_config = DisplayManagerConfig {
+        host_label: "testhost".to_string(),
+        seat_name: "left".to_string(),
+        pam_service: config.user_pam_service.clone(),
+        session_command: Some(entry.clone()),
+        session_args: Vec::new(),
+        input_available: true,
+        rescue_available: false,
+        osk_available: false,
+        preparation_timeout: Duration::from_secs(5),
+        auth_timeout: Duration::from_secs(5),
+        login_accept_timeout: Duration::from_millis(config.login_accept_timeout_ms),
+        config_generation: config.generation.clone(),
+    };
+    let mut seat = SeatRuntime::start(
+        SeatSpec {
+            seat_id: 1,
+            name: "left".to_string(),
+        },
+        SeatConfig {
+            seat_id: 1,
+            outputs: vec![OutputConfig::standard("primary", 640, 480)],
+        },
+        vec![DisplayOutput {
+            output_id: 1,
+            width: 640,
+            height: 480,
+        }],
+        Box::new(StubBackend::new()),
+        dir.path().join("producer.sock"),
+        dir.path().join("control.sock"),
+        nix::unistd::Uid::effective().as_raw(),
+        true,
+        Some((
+            display_config,
+            Some(managed_auth.clone() as Arc<dyn Authenticator>),
+            Some(launcher.clone() as Arc<dyn SessionLauncher>),
+            true,
+        )),
+        false,
+        None,
+        None,
+    )
+    .expect("managed display runtime");
+    let display = seat.display().expect("display manager");
+    {
+        let mut manager = display.lock().expect("display manager");
+        let load_path = config_path.clone();
+        manager.set_submission_config_source(Arc::new(move || {
+            DeploymentConfig::load(&load_path)
+                .ok()
+                .map(|config| SubmissionConfig {
+                    generation: config.generation,
+                    login_accept_timeout: Duration::from_millis(config.login_accept_timeout_ms),
+                    pam_service: config.user_pam_service,
+                    user_session_entry: config.user_session_entry.to_string_lossy().into_owned(),
+                    fixed_entry: config.user_session_entry.to_string_lossy().into_owned(),
+                })
+        }));
+        manager.set_attempt_acceptance_probe(managed_attempt_acceptance_probe(
+            config_path.clone(),
+            entry.clone(),
+            "left".to_string(),
+            "seat-a".to_string(),
+            entry_gate.clone(),
+        ));
+        manager.set_authority_proof(managed_authority_proof(Some(
+            managed_auth.clone() as Arc<dyn Authenticator>
+        )));
+        let ready = input_ready.clone();
+        manager.set_input_probe(Arc::new(move || ready.load(Ordering::SeqCst)));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = spawn_managed_input_worker(
+        1,
+        Box::new(input.source()),
+        opener.clone(),
+        seat.input_sink(),
+        stop.clone(),
+        session.clone(),
+    );
+    wait_until("input worker enabled input", || {
+        seat.engine().lock().expect("engine").input_enabled()
+    });
+    wait_until("initial form challenge", || {
+        display
+            .lock()
+            .expect("display manager")
+            .view()
+            .challenge()
+            .is_some()
+    });
+    let challenge_before = seat
+        .engine()
+        .lock()
+        .expect("engine")
+        .system()
+        .trusted_challenge();
+    if fault == FormalAuthorityFault::Removed {
+        std::fs::remove_file(&module).expect("remove authority runtime fact");
+    }
+    if fault == FormalAuthorityFault::TamperedPolicy {
+        let policy = dir.path().join("seatloom");
+        let tampered = format!(
+            "auth required {}\naccount required {}\n# tampered runtime view\n",
+            module.display(),
+            module.display()
+        );
+        std::fs::write(&policy, tampered).expect("tamper authority runtime policy");
+    }
+
+    // Type the account and secret through the managed input worker and the
+    // trusted-challenge route, then submit.
+    let path = Path::new("/dev/zero");
+    for code in [30u32, 38, 23, 46, 18, 28, 45, 28] {
+        assert!(input.push_key(path, code));
+    }
+    wait_until("submission outcome", || {
+        managed_auth.pam_starts() > 0
+            || display.lock().expect("display manager").greeter_phase() == GreeterPhase::Unavailable
+    });
+    let phase = display.lock().expect("display manager").greeter_phase();
+    let challenge_after = seat
+        .engine()
+        .lock()
+        .expect("engine")
+        .system()
+        .trusted_challenge();
+    let outcome = FormalManagedSubmission {
+        pam_starts: managed_auth.pam_starts(),
+        secret_deliveries: managed_auth.secret_deliveries(),
+        proof_attempts: managed_auth.proof_attempts(),
+        phase,
+        challenge_before,
+        challenge_after,
+    };
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+    seat.stop();
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+    drop(seat);
+    outcome
+}
+
+#[test]
+fn formal_managed_path_submits_through_trusted_input_and_refuses_lost_authority() {
+    let positive = run_formal_managed_submission(FormalAuthorityFault::None);
+    assert_eq!(positive.pam_starts, 1);
+    assert_eq!(positive.secret_deliveries, 1);
+    assert!(positive.proof_attempts >= 1);
+    let negative = run_formal_managed_submission(FormalAuthorityFault::Removed);
+    assert_eq!(negative.pam_starts, 0);
+    assert_eq!(negative.secret_deliveries, 0);
+    assert!(negative.proof_attempts >= 1);
+    assert_eq!(negative.phase, GreeterPhase::Unavailable);
+    assert_eq!(
+        negative.challenge_after, negative.challenge_before,
+        "a missing authority fact must issue no new authentication challenge"
+    );
+}
+
+#[test]
+fn formal_managed_path_refuses_relative_module_resolution_before_challenge() {
+    let negative = run_formal_managed_submission(FormalAuthorityFault::RelativeModule);
+    assert_eq!(negative.pam_starts, 0);
+    assert_eq!(negative.secret_deliveries, 0);
+    assert!(negative.proof_attempts >= 1);
+    assert_eq!(negative.phase, GreeterPhase::Unavailable);
+    assert_eq!(
+        negative.challenge_after, negative.challenge_before,
+        "a relative module reference must issue no new authentication challenge"
+    );
+}
+
+#[test]
+fn formal_managed_path_refuses_missing_pam_start_capability_before_challenge() {
+    let negative = run_formal_managed_submission(FormalAuthorityFault::MissingCapability);
+    assert_eq!(negative.pam_starts, 0);
+    assert_eq!(negative.secret_deliveries, 0);
+    assert!(negative.proof_attempts >= 1);
+    assert_eq!(negative.phase, GreeterPhase::Unavailable);
+    assert_eq!(
+        negative.challenge_after, negative.challenge_before,
+        "missing PAM start capability must issue no new authentication challenge"
+    );
+}
+
+#[test]
+fn formal_managed_path_refuses_tampered_policy_view_before_challenge() {
+    let negative = run_formal_managed_submission(FormalAuthorityFault::TamperedPolicy);
+    assert_eq!(negative.pam_starts, 0);
+    assert_eq!(negative.secret_deliveries, 0);
+    assert!(negative.proof_attempts >= 1);
+    assert_eq!(negative.phase, GreeterPhase::Unavailable);
+    assert_eq!(
+        negative.challenge_after, negative.challenge_before,
+        "a tampered policy view must issue no new authentication challenge"
+    );
 }

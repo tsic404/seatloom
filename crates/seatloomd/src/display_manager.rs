@@ -15,9 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
-    Authenticator, DeviceResumeProof, Engine, GreeterAction, GreeterChallenge, GreeterPhase,
-    GreeterPurpose, ProcessSessionLauncher, SeatState, SessionLaunch, SessionLauncher,
-    TrustedLayerKind,
+    Authenticator, AuthorityBinding, DeviceResumeProof, Engine, GreeterAction, GreeterChallenge,
+    GreeterPhase, GreeterPurpose, ProcessSessionLauncher, SeatState, SessionLaunch,
+    SessionLauncher, TrustedLayerKind,
 };
 
 use crate::cleanup::{AuthResultOutcome, CleanupExecutor, SessionLease};
@@ -261,6 +261,7 @@ struct AttemptOwner {
     form_challenge: GreeterChallenge,
     form_attempt_id: u64,
     seat: Option<SeatBinding>,
+    authority_binding: Option<AuthorityBinding>,
     phase: AttemptPhase,
     binding: Option<AuthResultBinding>,
     worker_pending: bool,
@@ -343,6 +344,8 @@ fn validate_submission_config(config: &SubmissionConfig) -> Result<(), &'static 
 
 type VtCommit = dyn Fn(bool, bool) -> Result<(), &'static str> + Send + Sync;
 pub type SubmissionConfigSource = Arc<dyn Fn() -> Option<SubmissionConfig> + Send + Sync>;
+pub type AuthorityProof = Arc<dyn Fn(&AuthorityBinding) -> AcceptanceProbeResult + Send + Sync>;
+pub type AttemptAcceptanceProbe = Arc<dyn Fn(u64) -> AcceptanceProbeResult + Send + Sync>;
 
 pub struct DisplayManager {
     committer: SeatEffectCommitter,
@@ -369,6 +372,9 @@ pub struct DisplayManager {
     consumer_token: Option<u64>,
     buffered_events: VecDeque<StartEvent>,
     acceptance_probe: Option<Arc<dyn Fn() -> AcceptanceProbeResult + Send + Sync>>,
+    attempt_acceptance_probe: Option<AttemptAcceptanceProbe>,
+    authority_proof: Option<AuthorityProof>,
+    auth: Option<Arc<dyn Authenticator>>,
     config_source: Option<SubmissionConfigSource>,
     starter_config: Arc<Mutex<Option<SubmissionConfigSource>>>,
     orphans: Vec<AttemptSnapshot>,
@@ -522,6 +528,9 @@ impl DisplayManager {
             consumer_token: None,
             buffered_events: VecDeque::new(),
             acceptance_probe: None,
+            attempt_acceptance_probe: None,
+            authority_proof: None,
+            auth: auth.clone(),
             config_source: None,
             starter_config,
             orphans,
@@ -548,6 +557,16 @@ impl DisplayManager {
         probe: Arc<dyn Fn() -> AcceptanceProbeResult + Send + Sync>,
     ) {
         self.acceptance_probe = Some(probe);
+    }
+
+    pub fn set_attempt_acceptance_probe(&mut self, probe: AttemptAcceptanceProbe) {
+        self.attempt_acceptance_probe = Some(probe);
+    }
+
+    /// Install the C-71-B1 proof closure evaluated at submission for the
+    /// attempt's Seat/View/attempt/config/deadline binding.
+    pub fn set_authority_proof(&mut self, proof: AuthorityProof) {
+        self.authority_proof = Some(proof);
     }
 
     pub fn set_submission_config_source(&mut self, source: SubmissionConfigSource) {
@@ -1108,6 +1127,7 @@ impl DisplayManager {
             form_challenge,
             form_attempt_id,
             seat: None,
+            authority_binding: None,
             phase: AttemptPhase::Verifying,
             binding: None,
             worker_pending: false,
@@ -1119,7 +1139,7 @@ impl DisplayManager {
             view_action: AttemptView::Expire,
             negative: None,
         });
-        self.spawn_acceptance_monitor(handle, fallback, deadline);
+        self.spawn_acceptance_monitor(handle, fallback, deadline, view_generation, form_attempt_id);
         self.enforce_attempt_status();
     }
 
@@ -1155,13 +1175,19 @@ impl DisplayManager {
         handle: AttemptHandle,
         fallback: SubmissionConfig,
         initial_deadline: Instant,
+        view_generation: u64,
+        form_attempt_id: u64,
     ) {
         let authority = self.authority.clone();
         let config_source = self.config_source.clone();
         let probe = self.acceptance_probe.clone();
+        let attempt_probe = self.attempt_acceptance_probe.clone();
+        let authority_proof = self.authority_proof.clone();
+        let auth = self.auth.clone();
         let has_authenticator = self.has_authenticator;
         let cleanup = self.cleanup.clone();
         let engine = self.committer.engine();
+        let seat_id = self.authority.seat_id();
         #[cfg(test)]
         let on_revoked = self.on_acceptance_revoked.clone();
         let _ = thread::Builder::new()
@@ -1173,8 +1199,17 @@ impl DisplayManager {
                         hook();
                     }
                 };
+                let invalidate_authority = || {
+                    if authority_proof.is_some() {
+                        if let Some(auth) = auth.as_ref() {
+                            auth.invalidate_authority(form_attempt_id);
+                        }
+                    }
+                };
                 let mut established: Option<SubmissionConfig> = None;
                 let mut last_deadline = initial_deadline;
+                let mut deadline_monotonic_ns: Option<u64> = None;
+                let mut seat_generation: Option<u32> = None;
                 loop {
                     if !authority.is_live(handle) {
                         return;
@@ -1190,16 +1225,19 @@ impl DisplayManager {
                     // reported at or after it.
                     if authority.now() >= last_deadline {
                         authority.revoke_pre_challenge(handle, Disposition::Expired);
+                        invalidate_authority();
                         notify_revoked();
                         return;
                     }
                     let Some(config) = live else {
                         authority.revoke_pre_challenge(handle, Disposition::Rejected);
+                        invalidate_authority();
                         notify_revoked();
                         return;
                     };
                     if validate_submission_config(&config).is_err() {
                         authority.revoke_pre_challenge(handle, Disposition::Rejected);
+                        invalidate_authority();
                         notify_revoked();
                         return;
                     }
@@ -1207,10 +1245,12 @@ impl DisplayManager {
                         if bound != &config {
                             if authority.now() >= last_deadline {
                                 authority.revoke_pre_challenge(handle, Disposition::Expired);
+                                invalidate_authority();
                                 notify_revoked();
                                 return;
                             }
                             authority.revoke_pre_challenge(handle, Disposition::Rejected);
+                            invalidate_authority();
                             notify_revoked();
                             return;
                         }
@@ -1219,23 +1259,28 @@ impl DisplayManager {
                             Some(deadline) => {
                                 established = Some(config.clone());
                                 last_deadline = deadline;
+                                deadline_monotonic_ns =
+                                    Some(crate::authority::monotonic_ns_at(deadline));
                             }
                             None => return,
                         }
                     }
                     if authority.now() >= last_deadline {
                         authority.revoke_pre_challenge(handle, Disposition::Expired);
+                        invalidate_authority();
                         notify_revoked();
                         return;
                     }
                     if !has_authenticator || !cleanup.is_healthy() {
                         authority.revoke_pre_challenge(handle, Disposition::Rejected);
+                        invalidate_authority();
                         notify_revoked();
                         return;
                     }
-                    let probe_result = match &probe {
-                        Some(probe) => probe(),
-                        None => AcceptanceProbeResult::Accepted,
+                    let probe_result = match (&attempt_probe, &probe) {
+                        (Some(probe), _) => probe(form_attempt_id),
+                        (None, Some(probe)) => probe(),
+                        (None, None) => AcceptanceProbeResult::Accepted,
                     };
                     if !authority.is_live(handle) {
                         return;
@@ -1243,6 +1288,7 @@ impl DisplayManager {
                     let deadline = authority.deadline(handle).unwrap_or(last_deadline);
                     if authority.now() >= deadline {
                         authority.revoke_pre_challenge(handle, Disposition::Expired);
+                        invalidate_authority();
                         notify_revoked();
                         return;
                     }
@@ -1253,6 +1299,7 @@ impl DisplayManager {
                         }
                         AcceptanceProbeResult::Rejected(_) => {
                             authority.revoke_pre_challenge(handle, Disposition::Rejected);
+                            invalidate_authority();
                             notify_revoked();
                             return;
                         }
@@ -1261,25 +1308,89 @@ impl DisplayManager {
                                 .snapshot(handle)
                                 .is_some_and(|snapshot| snapshot.accepted)
                             {
-                                let Some(engine_guard) =
-                                    crate::starter::lock_until_clock(&engine, deadline, || {
-                                        authority.now()
-                                    })
-                                else {
-                                    authority.revoke_pre_challenge(handle, Disposition::Expired);
-                                    notify_revoked();
-                                    return;
-                                };
-                                let seat_generation =
-                                    engine_guard.system().lifecycle().seat_generation();
-                                drop(engine_guard);
-                                if !authority.attach_seat_generation(handle, seat_generation) {
-                                    authority.revoke_pre_challenge(handle, Disposition::Rejected);
-                                    notify_revoked();
-                                    return;
+                                // Seat generation is part of the C-71-B1
+                                // binding, fixed before the live authority
+                                // proof; pending acceptance never waits behind
+                                // a held Engine lock.
+                                if seat_generation.is_none() {
+                                    let Some(engine_guard) =
+                                        crate::starter::lock_until_clock(&engine, deadline, || {
+                                            authority.now()
+                                        })
+                                    else {
+                                        authority
+                                            .revoke_pre_challenge(handle, Disposition::Expired);
+                                        invalidate_authority();
+                                        notify_revoked();
+                                        return;
+                                    };
+                                    let generation =
+                                        engine_guard.system().lifecycle().seat_generation();
+                                    drop(engine_guard);
+                                    if !authority.attach_seat_generation(handle, generation) {
+                                        authority
+                                            .revoke_pre_challenge(handle, Disposition::Rejected);
+                                        invalidate_authority();
+                                        notify_revoked();
+                                        return;
+                                    }
+                                    seat_generation = Some(generation);
                                 }
-                                if !authority.is_live(handle) || authority.now() >= deadline {
-                                    authority.revoke_pre_challenge(handle, Disposition::Expired);
+                                let binding = AuthorityBinding {
+                                    seat_id,
+                                    seat_generation: seat_generation.expect("seat generation"),
+                                    view_generation,
+                                    attempt_id: form_attempt_id,
+                                    config_generation: established
+                                        .as_ref()
+                                        .expect("established config")
+                                        .generation
+                                        .clone(),
+                                    pam_service: established
+                                        .as_ref()
+                                        .expect("established config")
+                                        .pam_service
+                                        .clone(),
+                                    deadline_monotonic_ns: deadline_monotonic_ns.expect("deadline"),
+                                };
+                                if let Some(proof) = &authority_proof {
+                                    if !authority.attach_authority_binding(handle, binding.clone())
+                                        && authority.authority_binding(handle).as_ref()
+                                            != Some(&binding)
+                                    {
+                                        authority
+                                            .revoke_pre_challenge(handle, Disposition::Rejected);
+                                        invalidate_authority();
+                                        notify_revoked();
+                                        return;
+                                    }
+                                    match proof(&binding) {
+                                        AcceptanceProbeResult::Pending => {
+                                            thread::sleep(Duration::from_millis(5));
+                                            continue;
+                                        }
+                                        AcceptanceProbeResult::Rejected(_) => {
+                                            authority.revoke_pre_challenge(
+                                                handle,
+                                                Disposition::Rejected,
+                                            );
+                                            invalidate_authority();
+                                            notify_revoked();
+                                            return;
+                                        }
+                                        AcceptanceProbeResult::Accepted => {}
+                                    }
+                                }
+                                let still_current = match &config_source {
+                                    Some(source) => source().as_ref() == established.as_ref(),
+                                    None => true,
+                                };
+                                if !still_current
+                                    || !authority.is_live(handle)
+                                    || authority.now() >= deadline
+                                {
+                                    authority.revoke_pre_challenge(handle, Disposition::Rejected);
+                                    invalidate_authority();
                                     notify_revoked();
                                     return;
                                 }
@@ -1360,6 +1471,7 @@ impl DisplayManager {
                     seat_generation,
                 });
             }
+            attempt.authority_binding = snapshot.authority_binding.clone();
         }
         self.start_accepted_auth(false);
     }
@@ -1457,6 +1569,34 @@ impl DisplayManager {
         let form_challenge = attempt.form_challenge;
         let form_attempt_id = attempt.form_attempt_id;
         let handle = attempt.handle;
+        let authority_binding = attempt.authority_binding.clone();
+        if self.authority_proof.is_some() && authority_binding.is_none() {
+            self.authority
+                .revoke_pre_challenge(handle, Disposition::Rejected);
+            self.invalidate_attempt(Vec::new(), AttemptView::Reject);
+            return;
+        }
+        if self.config_source.is_some() {
+            let current = self.config_source.as_ref().and_then(|source| source());
+            if current.as_ref() != Some(&config) {
+                self.authority
+                    .revoke_pre_challenge(handle, Disposition::Stale);
+                self.invalidate_attempt(Vec::new(), AttemptView::Stale);
+                return;
+            }
+        }
+        if let Some(binding) = &authority_binding {
+            let live = self
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.verify_authority(binding));
+            if !live {
+                self.authority
+                    .revoke_pre_challenge(handle, Disposition::Rejected);
+                self.invalidate_attempt(Vec::new(), AttemptView::Reject);
+                return;
+            }
+        }
         let Some(form_account) = self.authority.frozen_account(handle) else {
             self.authority
                 .revoke_pre_challenge(handle, Disposition::Stale);
@@ -1481,12 +1621,19 @@ impl DisplayManager {
             handle: Some(handle),
             view_generation,
         };
+        let authority_live: Option<Box<dyn Fn() -> bool>> = authority_binding.as_ref().map(|ab| {
+            let ab = ab.clone();
+            let auth = self.auth.clone();
+            Box::new(move || auth.as_ref().is_some_and(|auth| auth.verify_authority(&ab)))
+                as Box<dyn Fn() -> bool>
+        });
         let _ = block;
         let outcome = self.committer.commit_begin_auth_nonblocking(
             &mut self.view,
             &binding,
             Some(&self.authority),
             None,
+            authority_live.as_deref(),
         );
         match outcome {
             crate::effect::BeginAuthOutcome::Started(start) => {
@@ -1503,6 +1650,7 @@ impl DisplayManager {
                 };
                 let recorded = self.authority.record_binding(handle, result_binding);
                 let probe = self.acceptance_probe.clone();
+                let attempt_probe = self.attempt_acceptance_probe.clone();
                 let has_authenticator = self.has_authenticator;
                 let sent = if let Some(attempt) = self.attempt.as_mut() {
                     attempt.phase = AttemptPhase::Running;
@@ -1522,15 +1670,19 @@ impl DisplayManager {
                                     form_challenge,
                                     attempt_id: form_attempt_id,
                                     account: form_account,
+                                    authority_binding: authority_binding.clone(),
                                     probe: Some(Arc::new(move || {
                                         if !has_authenticator {
                                             return AcceptanceProbeResult::Rejected(
                                                 "login authority unavailable",
                                             );
                                         }
-                                        match &probe {
-                                            Some(probe) => probe(),
-                                            None => AcceptanceProbeResult::Accepted,
+                                        match &attempt_probe {
+                                            Some(probe) => probe(form_attempt_id),
+                                            None => match &probe {
+                                                Some(probe) => probe(),
+                                                None => AcceptanceProbeResult::Accepted,
+                                            },
                                         }
                                     })),
                                 },
@@ -1597,6 +1749,11 @@ impl DisplayManager {
             self.handoff_resources(extra_resources);
             return;
         };
+        if self.authority_proof.is_some() && attempt.authority_binding.is_some() {
+            if let Some(auth) = self.auth.as_ref() {
+                auth.invalidate_authority(attempt.form_attempt_id);
+            }
+        }
         if matches!(
             attempt.phase,
             AttemptPhase::Invalidated | AttemptPhase::Settling
@@ -2483,6 +2640,20 @@ impl DisplayManager {
             .config
             .pam_service
             .clone();
+        let config_generation = self
+            .attempt
+            .as_ref()
+            .expect("attempt")
+            .config
+            .generation
+            .clone();
+        let fixed_entry = self
+            .attempt
+            .as_ref()
+            .expect("attempt")
+            .config
+            .fixed_entry
+            .clone();
         let publication = self.form_gate(false);
         let outcome = self.committer.commit_auth_result(
             &binding,
@@ -2543,6 +2714,8 @@ impl DisplayManager {
                     login_generation: session_job.login_generation,
                     domain: session_job.domain,
                     pam_service,
+                    config_generation,
+                    fixed_entry,
                 };
                 if let Some(starter) = &self.starter {
                     let _ = starter.try_send(StartRequest::Session {
@@ -5685,6 +5858,99 @@ mod tests {
             challenge_before
         );
         assert_eq!(fixture.auth.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn lost_authority_proof_at_the_final_gate_issues_no_challenge_secret_or_pam() {
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth.clone());
+        fixture.manager.start().expect("start");
+        let authority = RevocationAuthority::for_seat(1);
+        let form = authority.open_form(false, false);
+        let mut view = FormView::new(authority.clone(), form);
+        let challenge = GreeterChallenge {
+            id: 1,
+            generation: 1,
+        };
+        view.set_challenge(Some(challenge));
+        view.set_account("alice");
+        assert!(view.advance_to_secret());
+        for character in "hunter2".chars() {
+            view.type_char(character);
+        }
+        assert!(view.can_submit());
+        let challenge_before = fixture
+            .engine
+            .lock()
+            .expect("engine")
+            .system()
+            .trusted_challenge();
+        let seat = {
+            let engine = fixture.engine.lock().expect("engine");
+            SeatBinding {
+                seat_id: engine.seat_id(),
+                seat_generation: engine.system().lifecycle().seat_generation(),
+            }
+        };
+        let owner = authority.register_owner();
+        let config = submission_config("deployment", Duration::from_secs(5));
+        let submitted_at = authority.now();
+        let handle = authority
+            .begin_attempt(
+                owner,
+                AttemptSpec {
+                    seat_generation: Some(seat.seat_generation),
+                    view_generation: 0,
+                    purpose: GreeterPurpose::Login,
+                    form_challenge: challenge,
+                    form_attempt_id: view.attempt_id(),
+                    form_handle: form,
+                    submitted_at,
+                    initial_timeout: Duration::from_secs(5),
+                    initial_config: config.clone(),
+                },
+            )
+            .expect("attempt handle");
+        assert!(authority.mark_accepted(handle));
+        let deadline = authority.deadline(handle).expect("deadline");
+        let binding = SubmitAuthBinding {
+            deadline,
+            seat,
+            purpose: GreeterPurpose::Login,
+            form_challenge: challenge,
+            attempt_id: view.attempt_id(),
+            account: "alice".to_string(),
+            config,
+            handle: Some(handle),
+            view_generation: 0,
+        };
+        let proof_live = || false;
+        let outcome = fixture.manager.committer().commit_begin_auth_nonblocking(
+            &mut view,
+            &binding,
+            Some(&authority),
+            None,
+            Some(&proof_live),
+        );
+        assert!(
+            matches!(outcome, BeginAuthOutcome::Rejected(_)),
+            "a lost authority proof must reject before challenge issuance"
+        );
+        assert_eq!(
+            fixture
+                .engine
+                .lock()
+                .expect("engine")
+                .system()
+                .trusted_challenge(),
+            challenge_before
+        );
+        assert_eq!(fixture.auth.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.auth.credential_effects.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.auth.session_effects.load(Ordering::SeqCst), 0);
     }
 
     #[test]

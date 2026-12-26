@@ -7,12 +7,14 @@
 //! only reader.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
 use nix::unistd::User;
+use serde::{Deserialize, Serialize};
 
+use crate::authority::{AuthorityBinding, AuthorityProofOutcome};
 use crate::dl::DynLib;
 
 const PAM_SUCCESS: c_int = 0;
@@ -69,6 +71,13 @@ impl Secret {
         self.bytes.clear();
     }
 
+    /// Move the credential bytes out for the one private channel delivery to
+    /// the live PAM execution instance. Callers must zeroize the returned
+    /// buffer after it is no longer needed.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
@@ -88,7 +97,7 @@ impl Drop for Secret {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthPurpose {
     Login,
     Unlock,
@@ -107,9 +116,16 @@ pub struct AuthRequest {
     /// PAM service declared by the accepted protected deployment config.
     /// Empty falls back to the service the authenticator was created with.
     pub pam_service: String,
+    /// The accepted attempt's View generation.
+    pub view_generation: u64,
+    /// The accepted attempt's opaque attempt reference.
+    pub attempt_id: u64,
+    /// The protected deployment config generation the attempt was accepted
+    /// against.
+    pub config_generation: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserIdentity {
     pub name: String,
     pub uid: u32,
@@ -151,6 +167,11 @@ pub trait AuthPermit {
 /// stop, then wait outside every lock.
 pub trait PendingAuthentication: Send {
     fn finish(self: Box<Self>, permit: &mut dyn AuthPermit) -> AuthDecision;
+    /// Access the concrete local PAM transaction for one live execution
+    /// instance; other implementations return `None`.
+    fn pam_pending(&mut self) -> Option<&mut PamPending> {
+        None
+    }
 }
 
 pub trait Authenticator: Send + Sync {
@@ -169,6 +190,20 @@ pub trait Authenticator: Send + Sync {
         self.service_name()
             .is_some_and(|service| !service.is_empty())
     }
+    /// C-71-B1 availability proof bound to one accepted attempt. Production
+    /// PAM authorities fail closed unless a live supervised execution instance
+    /// proves the current runtime view for this exact binding.
+    fn prove_authority(&self, _binding: &AuthorityBinding) -> AuthorityProofOutcome {
+        AuthorityProofOutcome::Unavailable("no live login authority proof".to_string())
+    }
+    /// Re-check the same proof before issuing a challenge, delivering the
+    /// secret or accepting the result.
+    fn verify_authority(&self, _binding: &AuthorityBinding) -> bool {
+        false
+    }
+    /// Terminate the proof for an attempt that was cancelled, expired or
+    /// failed. A started PAM transaction is cleaned up by its own instance.
+    fn invalidate_authority(&self, _attempt_id: u64) {}
 }
 
 #[repr(C)]
@@ -266,6 +301,13 @@ fn free_response_array(array: *mut PamResponse, count: usize) {
 
 type FnStart =
     unsafe extern "C" fn(*const c_char, *const c_char, *const PamConv, *mut *mut c_void) -> c_int;
+type FnStartConfdir = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const PamConv,
+    *const c_char,
+    *mut *mut c_void,
+) -> c_int;
 type FnEnd = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnAuth = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnSetCred = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
@@ -274,8 +316,9 @@ type FnCloseSession = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnGetEnvList = unsafe extern "C" fn(*mut c_void) -> *mut *mut c_char;
 
 struct LibPam {
-    _lib: DynLib,
+    _lib: Arc<DynLib>,
     start: FnStart,
+    start_confdir: Option<FnStartConfdir>,
     end: FnEnd,
     authenticate: FnAuth,
     acct_mgmt: FnAuth,
@@ -292,12 +335,18 @@ unsafe impl Sync for LibPam {}
 
 impl LibPam {
     fn load(library: &str) -> Result<Self, String> {
-        let lib = DynLib::open(library)?;
+        let lib = Arc::new(DynLib::open(library)?);
+        Self::from_loaded(lib)
+    }
+
+    fn from_loaded(lib: Arc<DynLib>) -> Result<Self, String> {
         // SAFETY: every symbol is resolved with the signature declared by
         // <security/pam_appl.h>.
         unsafe {
+            let start_confdir = lib.sym("pam_start_confdir").ok();
             Ok(LibPam {
                 start: lib.sym("pam_start")?,
+                start_confdir,
                 end: lib.sym("pam_end")?,
                 authenticate: lib.sym("pam_authenticate")?,
                 acct_mgmt: lib.sym("pam_acct_mgmt")?,
@@ -311,29 +360,75 @@ impl LibPam {
     }
 }
 
+/// Resolve every PAM entry point required to start and run a verified
+/// human-login transaction without calling any PAM function. A library that
+/// lacks `pam_start_confdir` or any dispatch entry is not a ready execution
+/// instance for the declared runtime view.
+pub(crate) fn verify_pam_entry_capabilities(library: &Arc<DynLib>) -> Result<(), String> {
+    let loaded = LibPam::from_loaded(library.clone())?;
+    if loaded.start_confdir.is_none() {
+        return Err(
+            "PAM library lacks pam_start_confdir for the verified runtime view".to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub struct PamSession {
-    lib: Arc<LibPam>,
-    handle: *mut c_void,
-    open: bool,
-    // PAM may invoke the conversation callback during close_session or
-    // setcred, so the appdata must outlive the handle until pam_end.
-    _conversation: Box<ConversationData>,
+    inner: PamSessionInner,
+}
+
+enum PamSessionInner {
+    Local {
+        lib: Arc<LibPam>,
+        handle: *mut c_void,
+        open: bool,
+        // PAM may invoke the conversation callback during close_session or
+        // setcred, so the appdata must outlive the handle until pam_end.
+        _conversation: Box<ConversationData>,
+    },
+    Remote {
+        close: Option<Box<dyn FnOnce() + Send>>,
+    },
 }
 
 unsafe impl Send for PamSession {}
 
 impl PamSession {
-    pub fn close(&mut self) {
-        if !self.open {
-            return;
+    /// Wrap a session handle whose PAM transaction lives in the supervised
+    /// execution instance; `close` talks only to that instance.
+    pub fn remote(close: Box<dyn FnOnce() + Send>) -> Self {
+        PamSession {
+            inner: PamSessionInner::Remote { close: Some(close) },
         }
-        self.open = false;
-        // SAFETY: the handle is live until `pam_end` below; close the session
-        // before deleting credentials and ending the PAM transaction.
-        unsafe {
-            let _ = (self.lib.close_session)(self.handle, 0);
-            let _ = (self.lib.setcred)(self.handle, PAM_DELETE_CRED);
-            let _ = (self.lib.end)(self.handle, PAM_SUCCESS);
+    }
+
+    pub fn close(&mut self) {
+        let current = std::mem::replace(&mut self.inner, PamSessionInner::Remote { close: None });
+        match current {
+            PamSessionInner::Local {
+                lib,
+                handle,
+                open,
+                _conversation,
+            } => {
+                if !open {
+                    return;
+                }
+                // SAFETY: the handle is live until `pam_end` below; close the
+                // session before deleting credentials and ending the PAM
+                // transaction.
+                unsafe {
+                    let _ = (lib.close_session)(handle, 0);
+                    let _ = (lib.setcred)(handle, PAM_DELETE_CRED);
+                    let _ = (lib.end)(handle, PAM_SUCCESS);
+                }
+            }
+            PamSessionInner::Remote { close } => {
+                if let Some(close) = close {
+                    close();
+                }
+            }
         }
     }
 }
@@ -348,6 +443,7 @@ pub struct PamAuthenticator {
     library: String,
     lib: std::sync::OnceLock<Arc<LibPam>>,
     service: CString,
+    confdir: Option<CString>,
 }
 
 impl PamAuthenticator {
@@ -370,6 +466,7 @@ impl PamAuthenticator {
             library: "libpam.so.0".to_string(),
             lib: std::sync::OnceLock::new(),
             service,
+            confdir: None,
         })
     }
 
@@ -379,8 +476,61 @@ impl PamAuthenticator {
             library: library.to_string(),
             lib: std::sync::OnceLock::new(),
             service,
+            confdir: None,
         };
         let _ = authenticator.library()?;
+        Ok(authenticator)
+    }
+
+    /// Build the PAM authority from a library object the caller already
+    /// verified and loaded. When a policy view is supplied, PAM must start
+    /// from that exact directory under the declared service name instead of
+    /// falling back to the platform default service stack. The view is a
+    /// process-local sealed view whose `<service>` entry is redirected to the
+    /// verified effective policy descriptor, so both the bytes PAM reads and
+    /// the transaction's `PAM_SERVICE` identity stay bound to the declared
+    /// deployment service.
+    pub fn from_loaded_library(
+        library: Arc<DynLib>,
+        service: &str,
+        policy_view: Option<(&Path, &str)>,
+    ) -> Result<Self, String> {
+        let service = CString::new(service).map_err(|_| "invalid PAM service name".to_string())?;
+        if service.as_bytes().is_empty()
+            || service.as_bytes().contains(&b'/')
+            || service
+                .as_bytes()
+                .iter()
+                .any(|byte| byte.is_ascii_whitespace())
+        {
+            return Err("invalid PAM service name".to_string());
+        }
+        let confdir = match policy_view {
+            Some((path, entry)) => {
+                let confdir = CString::new(path.as_os_str().as_encoded_bytes())
+                    .map_err(|_| "invalid PAM configuration directory".to_string())?;
+                let policy_entry =
+                    CString::new(entry).map_err(|_| "invalid PAM policy entry".to_string())?;
+                if policy_entry.as_bytes() != service.as_bytes() {
+                    return Err("PAM policy entry must match the declared PAM service".to_string());
+                }
+                Some(confdir)
+            }
+            None => None,
+        };
+        let loaded = Arc::new(LibPam::from_loaded(library)?);
+        if confdir.is_some() && loaded.start_confdir.is_none() {
+            return Err(
+                "PAM library lacks pam_start_confdir for the verified runtime view".to_string(),
+            );
+        }
+        let authenticator = PamAuthenticator {
+            library: String::new(),
+            lib: std::sync::OnceLock::new(),
+            service,
+            confdir,
+        };
+        let _ = authenticator.lib.set(loaded);
         Ok(authenticator)
     }
 
@@ -423,48 +573,107 @@ impl Drop for PamPending {
     }
 }
 
-impl PendingAuthentication for PamPending {
-    fn finish(mut self: Box<Self>, permit: &mut dyn AuthPermit) -> AuthDecision {
-        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
-        if handle.is_null() {
+impl PamPending {
+    pub fn authenticate(&mut self) -> AuthDecision {
+        if self.handle.is_null() {
             return AuthDecision::Unavailable("pam transaction ended".to_string());
         }
         // SAFETY: the handle is live and owned by this pending transaction.
-        let auth = unsafe { (self.lib.authenticate)(handle, 0) };
+        let auth = unsafe { (self.lib.authenticate)(self.handle, 0) };
         if auth != PAM_SUCCESS {
-            end(&self.lib, handle, auth);
+            self.end_with(auth);
             return classify_direct(auth);
         }
-        let acct = unsafe { (self.lib.acct_mgmt)(handle, 0) };
+        let acct = unsafe { (self.lib.acct_mgmt)(self.handle, 0) };
         if acct != PAM_SUCCESS {
-            end(&self.lib, handle, acct);
+            self.end_with(acct);
             return classify_direct(acct);
         }
-        let identity = match User::from_name(&self.account) {
-            Ok(Some(user)) => UserIdentity {
-                name: user.name,
-                uid: user.uid.as_raw(),
-                gid: user.gid.as_raw(),
-                home: user.dir,
-                shell: user.shell,
-                pam_env: Vec::new(),
+        match User::from_name(&self.account) {
+            Ok(Some(user)) => AuthDecision::Success {
+                identity: UserIdentity {
+                    name: user.name,
+                    uid: user.uid.as_raw(),
+                    gid: user.gid.as_raw(),
+                    home: user.dir,
+                    shell: user.shell,
+                    pam_env: Vec::new(),
+                },
+                session: None,
             },
             Ok(None) => {
-                end(&self.lib, handle, PAM_USER_UNKNOWN);
-                return AuthDecision::Denied;
+                self.end_with(PAM_USER_UNKNOWN);
+                AuthDecision::Denied
             }
             Err(err) => {
-                end(&self.lib, handle, PAM_SYSTEM_ERR_CODE);
-                return AuthDecision::Unavailable(format!("user lookup: {err}"));
+                self.end_with(PAM_SYSTEM_ERR_CODE);
+                AuthDecision::Unavailable(format!("user lookup: {err}"))
             }
+        }
+    }
+
+    pub fn establish_cred(&mut self) -> c_int {
+        if self.handle.is_null() {
+            return PAM_ABORT;
+        }
+        // SAFETY: the handle is live until the transaction ends.
+        unsafe { (self.lib.setcred)(self.handle, PAM_ESTABLISH_CRED) }
+    }
+
+    pub fn delete_cred(&mut self) -> c_int {
+        if self.handle.is_null() {
+            return PAM_ABORT;
+        }
+        // SAFETY: the handle is live until the transaction ends.
+        unsafe { (self.lib.setcred)(self.handle, PAM_DELETE_CRED) }
+    }
+
+    pub fn open_session(&mut self) -> c_int {
+        if self.handle.is_null() {
+            return PAM_ABORT;
+        }
+        // SAFETY: the handle is live until the transaction ends.
+        unsafe { (self.lib.open_session)(self.handle, 0) }
+    }
+
+    pub fn close_session(&mut self) -> c_int {
+        if self.handle.is_null() {
+            return PAM_ABORT;
+        }
+        // SAFETY: the handle is live until the transaction ends.
+        unsafe { (self.lib.close_session)(self.handle, 0) }
+    }
+
+    pub fn read_environment(&mut self) -> Vec<(String, String)> {
+        if self.handle.is_null() {
+            return Vec::new();
+        }
+        read_environment(&self.lib, self.handle)
+    }
+
+    pub fn end_with(&mut self, status: c_int) -> c_int {
+        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
+        if handle.is_null() {
+            return PAM_SUCCESS;
+        }
+        // SAFETY: the handle was returned by `pam_start` and has not ended.
+        unsafe { (self.lib.end)(handle, status) }
+    }
+}
+
+impl PendingAuthentication for PamPending {
+    fn pam_pending(&mut self) -> Option<&mut PamPending> {
+        Some(self)
+    }
+
+    fn finish(mut self: Box<Self>, permit: &mut dyn AuthPermit) -> AuthDecision {
+        let identity = match self.authenticate() {
+            AuthDecision::Success { identity, .. } => identity,
+            decision => return decision,
         };
         if self.purpose == AuthPurpose::Unlock {
             let allowed = permit.permit(AuthStage::Session, &mut || 0).is_some();
-            end(
-                &self.lib,
-                handle,
-                if allowed { PAM_SUCCESS } else { PAM_ABORT },
-            );
+            self.end_with(if allowed { PAM_SUCCESS } else { PAM_ABORT });
             if !allowed {
                 return AuthDecision::Unavailable("attempt is no longer current".to_string());
             }
@@ -473,51 +682,46 @@ impl PendingAuthentication for PamPending {
                 session: None,
             };
         }
-        let setcred = {
-            let lib = self.lib.clone();
-            let mut establish = || unsafe { (lib.setcred)(handle, PAM_ESTABLISH_CRED) };
-            match permit.permit(AuthStage::Credentials, &mut establish) {
-                Some(result) => result,
-                None => {
-                    end(&self.lib, handle, PAM_ABORT);
-                    return AuthDecision::Unavailable("attempt is no longer current".to_string());
-                }
+        let setcred = match permit.permit(AuthStage::Credentials, &mut || self.establish_cred()) {
+            Some(result) => result,
+            None => {
+                self.end_with(PAM_ABORT);
+                return AuthDecision::Unavailable("attempt is no longer current".to_string());
             }
         };
         if setcred != PAM_SUCCESS && setcred != PAM_IGNORE {
-            end(&self.lib, handle, setcred);
+            self.end_with(setcred);
             return classify_direct(setcred);
         }
-        let opened = {
-            let lib = self.lib.clone();
-            let mut open = || unsafe { (lib.open_session)(handle, 0) };
-            match permit.permit(AuthStage::Session, &mut open) {
-                Some(result) => result,
-                None => {
-                    // The credentials were established before the attempt was
-                    // withdrawn; delete them and never open the session.
-                    let _ = unsafe { (self.lib.setcred)(handle, PAM_DELETE_CRED) };
-                    end(&self.lib, handle, PAM_ABORT);
-                    return AuthDecision::Unavailable("attempt is no longer current".to_string());
-                }
+        let opened = match permit.permit(AuthStage::Session, &mut || self.open_session()) {
+            Some(result) => result,
+            None => {
+                // The credentials were established before the attempt was
+                // withdrawn; delete them and never open the session.
+                let _ = self.delete_cred();
+                self.end_with(PAM_ABORT);
+                return AuthDecision::Unavailable("attempt is no longer current".to_string());
             }
         };
         if opened != PAM_SUCCESS && opened != PAM_IGNORE {
-            let _ = unsafe { (self.lib.setcred)(handle, PAM_DELETE_CRED) };
-            end(&self.lib, handle, opened);
+            let _ = self.delete_cred();
+            self.end_with(opened);
             return classify_direct(opened);
         }
-        let pam_env = read_environment(&self.lib, handle);
+        let pam_env = self.read_environment();
+        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
         AuthDecision::Success {
             identity: UserIdentity {
                 pam_env,
                 ..identity
             },
             session: Some(PamSession {
-                lib: self.lib.clone(),
-                handle,
-                open: true,
-                _conversation: self.data.take().expect("conversation data"),
+                inner: PamSessionInner::Local {
+                    lib: self.lib.clone(),
+                    handle,
+                    open: true,
+                    _conversation: self.data.take().expect("conversation data"),
+                },
             }),
         }
     }
@@ -866,10 +1070,38 @@ impl Authenticator for PamAuthenticator {
         } else {
             &requested_service
         };
+        if self.confdir.is_some() && service.as_bytes() != self.service.as_bytes() {
+            return Err("PAM request service does not match the verified runtime view".to_string());
+        }
         // SAFETY: the service and account are valid C strings; `conv` and its
         // appdata live inside the returned pending transaction.
-        let status =
-            unsafe { (lib.start)(service.as_ptr(), account_c.as_ptr(), &conv, &mut handle) };
+        let status = match &self.confdir {
+            Some(confdir) => {
+                let Some(start_confdir) = lib.start_confdir else {
+                    return Err(
+                        "PAM library lacks pam_start_confdir for the verified runtime view"
+                            .to_string(),
+                    );
+                };
+                // SAFETY: service, account and confdir are valid C strings;
+                // conv and its appdata live inside the returned pending
+                // transaction.
+                unsafe {
+                    start_confdir(
+                        service.as_ptr(),
+                        account_c.as_ptr(),
+                        &conv,
+                        confdir.as_ptr(),
+                        &mut handle,
+                    )
+                }
+            }
+            None => {
+                // SAFETY: service and account are valid C strings; conv and
+                // its appdata live inside the returned pending transaction.
+                unsafe { (lib.start)(service.as_ptr(), account_c.as_ptr(), &conv, &mut handle) }
+            }
+        };
         if status != PAM_SUCCESS || handle.is_null() {
             if !handle.is_null() {
                 end(lib, handle, status);
@@ -1019,6 +1251,9 @@ mod tests {
                 challenge_generation: 1,
                 purpose: AuthPurpose::Login,
                 pam_service: String::new(),
+                view_generation: 1,
+                attempt_id: 1,
+                config_generation: "gen-1".to_string(),
             });
             assert!(started.is_err());
         }
@@ -1074,8 +1309,9 @@ mod tests {
         // host PAM installation.
         let library = DynLib::open("libc.so.6").expect("libc handle");
         Arc::new(LibPam {
-            _lib: library,
+            _lib: Arc::new(library),
             start: stub_start,
+            start_confdir: None,
             end: stub_end,
             authenticate: stub_auth,
             acct_mgmt: stub_auth,
