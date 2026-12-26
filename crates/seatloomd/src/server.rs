@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -50,6 +50,28 @@ type Writers = Arc<Mutex<HashMap<u64, Sender<WriterCommand>>>>;
 pub type TrustedInputQueue = Arc<Mutex<Vec<TrustedInputEvent>>>;
 const MAX_TRUSTED_INPUT: usize = 64;
 
+/// Per-device admission for managed trusted input. An event is bound to the
+/// open instance (`source`) captured for its `device_id` before the poll, and
+/// final delivery and readiness publication re-check that same open instance
+/// under the Engine lock. A pause, revocation or fd replacement rotates only
+/// the affected device's token, so stale events from that open instance can
+/// never be re-signed as current while healthy devices keep their own token.
+pub trait InputAdmission: Send + Sync {
+    /// Token of the live, unpaused open instance bound to `device_id`.
+    fn source_for_device(&self, device_id: u64) -> Option<u64>;
+
+    /// Snapshot of every live `device_id` to its source token, captured before
+    /// a poll so an instance replaced during polling is not re-signed.
+    fn source_snapshot(&self) -> BTreeMap<u64, u64>;
+
+    /// True only when `source` is still the live open instance for `device_id`.
+    fn delivery_allowed(&self, device_id: u64, source: u64) -> bool;
+
+    /// True only when the poll observed devices under tokens that are still
+    /// live and the Seat has at least one proven share.
+    fn readiness_allowed(&self, devices: usize, sources: &BTreeMap<u64, u64>) -> bool;
+}
+
 /// Route device input through the engine and deliver it to the recipient the
 /// route chose: the active producer connection or the trusted-challenge queue.
 #[derive(Clone)]
@@ -78,6 +100,18 @@ impl DeviceInputSink {
     /// Publish the effective input state and deliver any capability-change
     /// events the engine produced for already-connected producers.
     pub fn set_input_enabled(&self, enabled: bool) -> bool {
+        self.set_input_enabled_admitted(enabled, None, 0, &BTreeMap::new())
+    }
+
+    /// Publish input readiness only when the poll's per-device sources still
+    /// match the live open instances for this Seat.
+    pub fn set_input_enabled_admitted(
+        &self,
+        enabled: bool,
+        admission: Option<&dyn InputAdmission>,
+        devices: usize,
+        sources: &BTreeMap<u64, u64>,
+    ) -> bool {
         let gate = self.effect_gate();
         // Take the Engine lock before the effect-commit gate. A commit that
         // waits for the Engine must not hold the gate while it waits, or a
@@ -86,7 +120,9 @@ impl DeviceInputSink {
         let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
         // Readiness is a terminal publication: a sealed seat never reports
         // input enabled, even if the input source still holds devices.
-        let enabled = enabled && !Self::sealed(&engine, gate.as_deref());
+        let enabled = enabled
+            && !Self::sealed(&engine, gate.as_deref())
+            && admission.is_none_or(|admission| admission.readiness_allowed(devices, sources));
         let deliveries = engine.set_input_enabled(enabled);
         // Enqueue before releasing the engine lock: every event id is allocated
         // under this lock, so holding it across the send is what keeps the
@@ -104,11 +140,31 @@ impl DeviceInputSink {
     /// Route one libinput event. Every queued delivery is consumed so the
     /// engine's per-recipient queues cannot accumulate across polls.
     pub fn deliver(&self, seat_id: u64, event: &DeviceEvent) -> Option<RouteDecision> {
+        self.deliver_admitted(seat_id, event, None, None)
+    }
+
+    /// Route one libinput event only when the open instance captured for its
+    /// `device_id` is still the live share for this Seat.
+    pub fn deliver_admitted(
+        &self,
+        seat_id: u64,
+        event: &DeviceEvent,
+        admission: Option<&dyn InputAdmission>,
+        source: Option<u64>,
+    ) -> Option<RouteDecision> {
         let gate = self.effect_gate();
         let mut engine = self.engine.lock().expect("engine lock");
         let _commit = gate.as_ref().map(|gate| gate.lock_effect_commit());
         if Self::sealed(&engine, gate.as_deref()) {
             return Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed));
+        }
+        if let Some(admission) = admission {
+            let device_id = event_device_id(event);
+            let allowed =
+                source.is_some_and(|source| admission.delivery_allowed(device_id, source));
+            if !allowed {
+                return None;
+            }
         }
         let decision = engine.route_device_event(seat_id, event);
         let deliveries = engine.take_device_input_deliveries();
@@ -189,6 +245,14 @@ impl DeviceInputSink {
             }
         }
         decision
+    }
+}
+
+fn event_device_id(event: &DeviceEvent) -> u64 {
+    match event {
+        DeviceEvent::Added { device_id }
+        | DeviceEvent::Removed { device_id }
+        | DeviceEvent::Input { device_id, .. } => *device_id,
     }
 }
 
@@ -1448,20 +1512,47 @@ pub fn pump_input(
     seat_id: u64,
     timeout: Duration,
 ) -> Result<usize, BackendError> {
+    pump_input_admitted(source, sink, seat_id, timeout, None)
+}
+
+/// One polling step of the managed input worker: capture the per-device source
+/// snapshot before the poll, deliver each event only under the source that
+/// produced it, then publish readiness only if every observed source is still
+/// live. A device added during the poll takes its token at delivery time and is
+/// therefore never re-signed from an older open instance.
+pub fn pump_input_admitted(
+    source: &mut dyn InputSource,
+    sink: &DeviceInputSink,
+    seat_id: u64,
+    timeout: Duration,
+    admission: Option<&dyn InputAdmission>,
+) -> Result<usize, BackendError> {
+    let sources = admission
+        .map(InputAdmission::source_snapshot)
+        .unwrap_or_default();
     let events = match source.poll(timeout) {
         Ok(events) => events,
         Err(err) => {
             // A poll failure must not skip state publication: a device that
             // disappeared may be exactly why the poll failed.
-            sink.set_input_enabled(source.device_count() > 0);
+            let devices = source.device_count();
+            sink.set_input_enabled_admitted(devices > 0, admission, devices, &sources);
             return Err(err);
         }
     };
     for event in &events {
-        let _ = sink.deliver(seat_id, event);
+        let device_id = event_device_id(event);
+        let source_token = match event {
+            DeviceEvent::Input { .. } => sources.get(&device_id).copied(),
+            DeviceEvent::Added { .. } | DeviceEvent::Removed { .. } => sources
+                .get(&device_id)
+                .copied()
+                .or_else(|| admission.and_then(|admission| admission.source_for_device(device_id))),
+        };
+        let _ = sink.deliver_admitted(seat_id, event, admission, source_token);
     }
     let devices = source.device_count();
-    sink.set_input_enabled(devices > 0);
+    sink.set_input_enabled_admitted(devices > 0, admission, devices, &sources);
     Ok(devices)
 }
 
@@ -1993,5 +2084,144 @@ mod tests {
         assert!(trusted.lock().expect("trusted").is_empty());
         let mut engine = engine.lock().expect("engine");
         assert!(engine.take_trusted_input().is_empty());
+    }
+
+    struct TokenAdmission {
+        sources: Mutex<BTreeMap<u64, u64>>,
+        ready: AtomicBool,
+    }
+
+    impl TokenAdmission {
+        fn new(sources: &[(u64, u64)]) -> Self {
+            Self {
+                sources: Mutex::new(sources.iter().copied().collect()),
+                ready: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl InputAdmission for TokenAdmission {
+        fn source_for_device(&self, device_id: u64) -> Option<u64> {
+            self.sources
+                .lock()
+                .expect("token sources")
+                .get(&device_id)
+                .copied()
+        }
+
+        fn source_snapshot(&self) -> BTreeMap<u64, u64> {
+            self.sources.lock().expect("token sources").clone()
+        }
+
+        fn delivery_allowed(&self, device_id: u64, source: u64) -> bool {
+            self.ready.load(Ordering::SeqCst) && self.source_for_device(device_id) == Some(source)
+        }
+
+        fn readiness_allowed(&self, devices: usize, sources: &BTreeMap<u64, u64>) -> bool {
+            devices > 0
+                && self.ready.load(Ordering::SeqCst)
+                && sources
+                    .iter()
+                    .all(|(device_id, source)| self.source_for_device(*device_id) == Some(*source))
+        }
+    }
+
+    struct BatchSource {
+        events: Vec<DeviceEvent>,
+        devices: usize,
+        rotate_device: Option<(Arc<TokenAdmission>, u64, u64)>,
+    }
+
+    impl InputSource for BatchSource {
+        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DeviceEvent>, BackendError> {
+            if let Some((admission, device_id, token)) = self.rotate_device.take() {
+                admission
+                    .sources
+                    .lock()
+                    .expect("token sources")
+                    .insert(device_id, token);
+            }
+            Ok(std::mem::take(&mut self.events))
+        }
+
+        fn device_count(&self) -> usize {
+            self.devices
+        }
+    }
+
+    #[test]
+    fn input_admission_binds_each_event_to_its_device_open_instance() {
+        let (engine, writers, trusted, _commands) = fixture();
+        engine
+            .lock()
+            .expect("engine")
+            .display_manager_ready(true, true);
+        let sink = DeviceInputSink {
+            engine: engine.clone(),
+            writers,
+            trusted: trusted.clone(),
+            gate: Arc::new(Mutex::new(None)),
+        };
+        // Bind both device ids in the Engine so the only drop under test is
+        // the admission decision.
+        assert!(sink
+            .deliver(1, &DeviceEvent::Added { device_id: 10 })
+            .is_none());
+        assert!(sink
+            .deliver(1, &DeviceEvent::Added { device_id: 11 })
+            .is_none());
+        let admission = Arc::new(TokenAdmission::new(&[(10, 2), (11, 1)]));
+        let mut source = BatchSource {
+            events: vec![
+                DeviceEvent::Input {
+                    device_id: 10,
+                    kind: InputKind::Keyboard,
+                    payload: Some(InputPayload::Key {
+                        code: 30,
+                        pressed: true,
+                    }),
+                },
+                DeviceEvent::Input {
+                    device_id: 11,
+                    kind: InputKind::Keyboard,
+                    payload: Some(InputPayload::Key {
+                        code: 31,
+                        pressed: true,
+                    }),
+                },
+            ],
+            devices: 2,
+            // The snapshot is taken before poll; rotating device 11 during
+            // poll must reject only that device's event, not the whole batch.
+            rotate_device: Some((admission.clone(), 11, 2)),
+        };
+        let devices = pump_input_admitted(
+            &mut source,
+            &sink,
+            1,
+            Duration::ZERO,
+            Some(admission.as_ref()),
+        )
+        .expect("pump");
+        assert_eq!(devices, 2);
+        let queued = trusted.lock().expect("trusted");
+        assert_eq!(queued.len(), 1, "only the still-live device may deliver");
+        assert_eq!(queued[0].device_id, 10);
+        assert_eq!(queued[0].code, 30);
+        drop(queued);
+        assert!(
+            !engine.lock().expect("engine").input_enabled(),
+            "a poll containing a rotated source must not publish readiness"
+        );
+
+        // With every observed source still live, readiness is published.
+        let live = TokenAdmission::new(&[(10, 2), (11, 2)]);
+        let mut quiet = BatchSource {
+            events: Vec::new(),
+            devices: 2,
+            rotate_device: None,
+        };
+        pump_input_admitted(&mut quiet, &sink, 1, Duration::ZERO, Some(&live)).expect("pump");
+        assert!(engine.lock().expect("engine").input_enabled());
     }
 }

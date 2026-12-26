@@ -1,14 +1,18 @@
 //! TC-R6 platform-contract round: run the production logind client against a
 //! controlled logind D-Bus authority on an isolated test bus.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_int;
 use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use seatloom_core::input_device::{DeviceOpener, InputSource};
 use seatloom_core::{
     BackendDecision, BackendError, BackendFrame, DeviceEvent, DropReason, HeadlessBackend,
     InputKind, OutputConfig, PresentationBackend, RouteDecision, ScanoutStopEvidence, SeatConfig,
@@ -19,7 +23,7 @@ use seatloomd::anchor::{
 };
 use seatloomd::display_manager::{DisplayCommandQueue, DisplayManagerConfig, DisplayOutput};
 use seatloomd::logind::{LogindClient, LogindEvent, PauseKind};
-use seatloomd::managed::handle_managed_event;
+use seatloomd::managed::{handle_managed_event, spawn_managed_input_worker, ManagedInputOpener};
 use seatloomd::managed_session::{
     ManagedEvent, ManagedSeatSession, PauseCompletion, SeatDevicePlan,
 };
@@ -84,6 +88,7 @@ struct MockData {
     sessions: Vec<(String, String)>,
     seats: Vec<(String, String)>,
     pause_complete_at: Option<Instant>,
+    device_paths: BTreeMap<(u32, u32), PathBuf>,
 }
 
 fn new_mock_data() -> Arc<Mutex<MockData>> {
@@ -191,8 +196,16 @@ impl MockSession {
 
     async fn take_device(&self, major: u32, minor: u32) -> zbus::fdo::Result<(ZOwnedFd, bool)> {
         record(&self.data, format!("TakeDevice({major},{minor})"));
-        let file = std::fs::File::open("/dev/null")
-            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
+        let path = self
+            .data
+            .lock()
+            .expect("mock data")
+            .device_paths
+            .get(&(major, minor))
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("/dev/null"));
+        let file =
+            std::fs::File::open(path).map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
         let fd: OwnedFd = file.into();
         Ok((ZOwnedFd::from(fd), false))
     }
@@ -922,13 +935,17 @@ impl PresentationBackend for StubBackend {
 }
 
 fn managed_pause_runtime(dir: &Path, uid: u32) -> SeatRuntime {
+    managed_runtime(dir, uid, true, false)
+}
+
+fn managed_runtime(dir: &Path, uid: u32, auto_poll: bool, input_available: bool) -> SeatRuntime {
     let display_config = DisplayManagerConfig {
         host_label: String::new(),
         seat_name: SEAT_NAME.to_string(),
         pam_service: "seatloom".to_string(),
         session_command: None,
         session_args: Vec::new(),
-        input_available: false,
+        input_available,
         rescue_available: false,
         osk_available: false,
         preparation_timeout: Duration::from_secs(5),
@@ -955,7 +972,7 @@ fn managed_pause_runtime(dir: &Path, uid: u32) -> SeatRuntime {
         dir.join("control.sock"),
         uid,
         true,
-        Some((display_config, None, None, true)),
+        Some((display_config, None, None, auto_poll)),
         false,
         None,
         None,
@@ -1254,6 +1271,408 @@ fn pause_entry_seals_the_effect_latch_before_waiting_for_the_session_lock() {
     let _ = handle.join().expect("pause handler");
     session.lock().expect("session").close();
     runtime.block_on(server.close()).expect("close server");
+}
+
+struct ScriptedInputState {
+    opener: Arc<ManagedInputOpener>,
+    paths: Vec<PathBuf>,
+    active: BTreeMap<PathBuf, (u64, Option<OwnedFd>)>,
+    events: VecDeque<DeviceEvent>,
+}
+
+#[derive(Clone)]
+struct ScriptedInputHandle {
+    inner: Arc<Mutex<ScriptedInputState>>,
+}
+
+impl ScriptedInputHandle {
+    fn new(opener: Arc<ManagedInputOpener>, paths: Vec<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ScriptedInputState {
+                opener,
+                paths,
+                active: BTreeMap::new(),
+                events: VecDeque::new(),
+            })),
+        }
+    }
+
+    fn source(&self) -> ScriptedInputSource {
+        ScriptedInputSource {
+            inner: self.inner.clone(),
+        }
+    }
+
+    fn open_initial(&self) {
+        self.resume();
+    }
+
+    fn resume(&self) {
+        let (opener, paths) = {
+            let state = self.inner.lock().expect("scripted input");
+            (state.opener.clone(), state.paths.clone())
+        };
+        for path in paths {
+            if let Ok((fd, id)) = opener.open_device_with_id(&path) {
+                let id = id as u64;
+                let mut state = self.inner.lock().expect("scripted input");
+                state.active.insert(path, (id, Some(fd)));
+                state.events.push_back(DeviceEvent::Added { device_id: id });
+            }
+        }
+    }
+
+    fn suspend(&self) {
+        let (opener, active) = {
+            let mut state = self.inner.lock().expect("scripted input");
+            (state.opener.clone(), std::mem::take(&mut state.active))
+        };
+        for (_path, (id, fd)) in active {
+            drop(fd);
+            let _ = DeviceOpener::close_device(opener.as_ref(), id as c_int);
+        }
+    }
+
+    fn push_key(&self, path: &Path, code: u32) -> bool {
+        let mut state = self.inner.lock().expect("scripted input");
+        let Some((id, _)) = state.active.get(path) else {
+            return false;
+        };
+        let device_id = *id;
+        state.events.push_back(DeviceEvent::Input {
+            device_id,
+            kind: InputKind::Keyboard,
+            payload: Some(seatloom_core::InputPayload::Key {
+                code,
+                pressed: true,
+            }),
+        });
+        true
+    }
+
+    fn active_id(&self, path: &Path) -> Option<u64> {
+        self.inner
+            .lock()
+            .expect("scripted input")
+            .active
+            .get(path)
+            .map(|(id, _)| *id)
+    }
+
+    fn pending_events(&self) -> usize {
+        self.inner.lock().expect("scripted input").events.len()
+    }
+}
+
+struct ScriptedInputSource {
+    inner: Arc<Mutex<ScriptedInputState>>,
+}
+
+impl InputSource for ScriptedInputSource {
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DeviceEvent>, BackendError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let events: Vec<DeviceEvent> = {
+                let mut state = self.inner.lock().expect("scripted input");
+                state.events.drain(..).collect()
+            };
+            if !events.is_empty() || Instant::now() >= deadline {
+                return Ok(events);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn device_count(&self) -> usize {
+        self.inner.lock().expect("scripted input").active.len()
+    }
+
+    fn suspend(&mut self) {
+        ScriptedInputHandle {
+            inner: self.inner.clone(),
+        }
+        .suspend();
+    }
+
+    fn resume(&mut self) {
+        ScriptedInputHandle {
+            inner: self.inner.clone(),
+        }
+        .resume();
+    }
+}
+
+fn wait_until(label: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "condition '{label}' was not reached in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn managed_input_worker_pauses_resumes_and_drops_stale_open_instances() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    data.lock()
+        .expect("mock data")
+        .device_paths
+        .insert((1, 5), PathBuf::from("/dev/zero"));
+    let (session, events, server) = open_proven_session(&bus, &runtime, &data);
+    let identity = session.lock().expect("session").identity();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let opener = Arc::new(ManagedInputOpener::new(session.clone()));
+    let input = ScriptedInputHandle::new(opener.clone(), vec![PathBuf::from("/dev/zero")]);
+    input.open_initial();
+    assert!(session.lock().expect("session").input_shares_live());
+    let seat = managed_runtime(
+        dir.path(),
+        nix::unistd::Uid::effective().as_raw(),
+        false,
+        true,
+    );
+    let engine = seat.engine();
+    let gate = seat.gate().expect("display manager gate");
+    let commands = seat.commands();
+    let display = seat.display().expect("display manager");
+    let ready = session.lock().expect("session").input_ready_flag();
+    display
+        .lock()
+        .expect("display manager")
+        .set_input_probe(Arc::new(move || ready.load(Ordering::SeqCst)));
+
+    let admission = session.lock().expect("session").input_admission();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = spawn_managed_input_worker(
+        1,
+        Box::new(input.source()),
+        opener.clone(),
+        seat.input_sink(),
+        stop.clone(),
+        session.clone(),
+    );
+
+    wait_until("input shares live", || {
+        session.lock().expect("session").input_shares_live()
+    });
+    wait_until("initial added event drained", || {
+        input.pending_events() == 0
+    });
+    wait_until("engine input enabled", || {
+        engine.lock().expect("engine").input_enabled()
+    });
+    display.lock().expect("display manager").poll();
+    let challenge = engine.lock().expect("engine").system().trusted_challenge();
+    assert!(
+        challenge.is_some(),
+        "proven managed input must open the trusted form"
+    );
+
+    let path = Path::new("/dev/zero");
+    let old_id = input.active_id(path).expect("opened input device id");
+    let old_source = session
+        .lock()
+        .expect("session")
+        .input_share_binding(old_id)
+        .expect("input binding")
+        .2;
+    assert!(input.push_key(path, 30));
+    wait_until("healthy input reaches the trusted queue", || {
+        !seat.trusted_input().lock().expect("trusted").is_empty()
+    });
+    let first: Vec<_> = seat
+        .trusted_input()
+        .lock()
+        .expect("trusted")
+        .drain(..)
+        .collect();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].device_id, old_id);
+    assert_eq!(first[0].code, 30);
+
+    let emitter = runtime.block_on(async {
+        server
+            .object_server()
+            .interface::<_, MockSession>(SESSION_PATH)
+            .await
+            .expect("session interface")
+            .signal_emitter()
+            .clone()
+    });
+    let before_pause = Instant::now();
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 5, "pause"))
+        .expect("emit input cooperative pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                major: 1,
+                minor: 5,
+                kind: PauseKind::Pause,
+                ..
+            }
+        )
+    });
+    assert!(
+        handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event).is_none()
+    );
+    wait_until("input readiness withdrawn by pause", || {
+        !session.lock().expect("session").input_shares_live()
+    });
+    let ack = data
+        .lock()
+        .expect("mock data")
+        .pause_complete_at
+        .expect("input pause answer");
+    assert!(ack >= before_pause);
+    assert!(ack < before_pause + Duration::from_millis(500));
+    assert_eq!(
+        calls(&data)
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,5)")
+            .count(),
+        1
+    );
+    let stale = seat.input_sink().deliver_admitted(
+        1,
+        &DeviceEvent::Input {
+            device_id: old_id,
+            kind: InputKind::Keyboard,
+            payload: Some(seatloom_core::InputPayload::Key {
+                code: 30,
+                pressed: true,
+            }),
+        },
+        Some(admission.as_ref()),
+        Some(old_source),
+    );
+    assert!(
+        stale.is_none(),
+        "an event from the old open instance must not deliver after pause"
+    );
+
+    let replacement = std::fs::File::open("/dev/zero").expect("open /dev/zero");
+    runtime
+        .block_on(MockSession::resume_device(
+            &emitter,
+            1,
+            5,
+            ZOwnedFd::from(OwnedFd::from(replacement)),
+        ))
+        .expect("emit input resume");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::ResumeDevice {
+                major: 1,
+                minor: 5,
+                ..
+            }
+        )
+    });
+    assert!(
+        handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event).is_none()
+    );
+    assert!(
+        !session.lock().expect("session").input_shares_live(),
+        "a resume receipt alone must not restore readiness"
+    );
+    wait_until("resumed source installed", || {
+        input.active_id(path).is_some_and(|id| id != old_id)
+            && input.pending_events() == 0
+            && session.lock().expect("session").input_shares_live()
+    });
+    let new_id = input.active_id(path).expect("reopened input device id");
+    let new_source = session
+        .lock()
+        .expect("session")
+        .input_share_binding(new_id)
+        .expect("new input binding")
+        .2;
+    assert_ne!(new_source, old_source);
+    assert_eq!(
+        calls(&data)
+            .iter()
+            .filter(|call| *call == "TakeDevice(1,5)")
+            .count(),
+        1,
+        "resume must consume the platform fd instead of taking another device"
+    );
+    let resumed_raw = input
+        .inner
+        .lock()
+        .expect("scripted input")
+        .active
+        .get(path)
+        .and_then(|(_, fd)| fd.as_ref())
+        .map(AsRawFd::as_raw_fd)
+        .expect("resumed fd is held by the source");
+    let stat = nix::sys::stat::fstat(resumed_raw).expect("fstat resumed fd");
+    assert_eq!(stat.st_rdev, nix::sys::stat::makedev(1, 5));
+    assert!(seat
+        .input_sink()
+        .deliver_admitted(
+            1,
+            &DeviceEvent::Input {
+                device_id: old_id,
+                kind: InputKind::Keyboard,
+                payload: None,
+            },
+            Some(admission.as_ref()),
+            Some(old_source),
+        )
+        .is_none());
+    assert!(input.push_key(path, 31));
+    wait_until("replacement input reaches the trusted queue", || {
+        seat.trusted_input()
+            .lock()
+            .expect("trusted")
+            .iter()
+            .any(|event| event.device_id == new_id && event.code == 31)
+    });
+    seat.trusted_input().lock().expect("trusted").clear();
+
+    runtime
+        .block_on(MockSession::pause_device(&emitter, 1, 5, "force"))
+        .expect("emit forced input pause");
+    let event = next_matching(&events, |event| {
+        matches!(
+            event,
+            LogindEvent::PauseDevice {
+                major: 1,
+                minor: 5,
+                kind: PauseKind::Force,
+                ..
+            }
+        )
+    });
+    assert!(
+        handle_managed_event(&engine, Some(&gate), &commands, &session, &identity, event).is_none()
+    );
+    assert!(!session.lock().expect("session").input_shares_live());
+    assert_eq!(
+        calls(&data)
+            .iter()
+            .filter(|call| *call == "PauseDeviceComplete(1,5)")
+            .count(),
+        1,
+        "a forced input pause gets no cooperative answer"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+    drop(seat);
 }
 
 #[test]

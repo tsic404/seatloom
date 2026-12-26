@@ -5,16 +5,18 @@
 //! logind Session through an independent per-Seat logind connection. The DRM
 //! backend receives the proven `TakeDevice` fd; there is no direct-open or
 //! libseat fallback on the managed path. This entry covers startup admission,
-//! effective-unit binding and restart reconciliation, and each proven Seat
-//! runs a per-Seat authority event worker for cooperative pause and resume.
-//! Per-Seat input shares, retirement isolation and VT handoff remain separate
-//! work.
+//! effective-unit binding and restart reconciliation. Each proven Seat runs a
+//! per-Seat authority event worker for cooperative pause and resume and a
+//! managed input worker that opens trusted input through `TakeDevice`.
+//! Retirement isolation and VT handoff remain separate work.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::c_int;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -47,6 +49,7 @@ use crate::managed_session::{
     ManagedEvent, ManagedSeatIdentity, ManagedSeatSession, PauseCompletion, SeatDevicePlan,
 };
 use crate::multi_seat::{SeatRuntime, SeatSpec, SeatSupervisor};
+use crate::server::{pump_input_admitted, DeviceInputSink};
 use crate::starter::StartGate;
 
 pub struct AnchorGuard {
@@ -1999,14 +2002,20 @@ struct RunningSeat {
     session: Arc<Mutex<ManagedSeatSession>>,
     anchor: Option<AnchorGuard>,
     worker: Option<JoinHandle<()>>,
+    input_worker: Option<JoinHandle<()>>,
+    input_stop: Arc<AtomicBool>,
 }
 
 impl RunningSeat {
     /// Close the proven device/control session and then let the anchor guard
-    /// shut down its exact supervised unit instance. The event worker observes
-    /// the closed session and exits.
+    /// shut down its exact supervised unit instance. The event and input
+    /// workers observe the closed session and exit.
     fn close(&mut self) {
+        self.input_stop.store(true, Ordering::SeqCst);
         self.session.lock().expect("managed session").close();
+        if let Some(input_worker) = self.input_worker.take() {
+            let _ = input_worker.join();
+        }
         self.anchor.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -2385,15 +2394,25 @@ fn start_managed_seat(
         .collect::<Vec<_>>();
     let producer_path = seat_path(ctx.producer_socket, seat.seat_id, ctx.total_seats);
     let control_path = internal_control_path(ctx.control_socket, seat.seat_id);
+    let (input_source, input_opener) = open_managed_input(
+        &deployment_seat.system_seat,
+        seat.session.clone(),
+        quarantined,
+    );
+    let input_available = seat
+        .session
+        .lock()
+        .expect("managed session")
+        .input_shares_live();
     let display_config = DisplayManagerConfig {
         host_label: String::new(),
         seat_name: deployment_seat.logical_seat.clone(),
         pam_service: ctx.config.user_pam_service.clone(),
         session_command: Some(ctx.config.user_session_entry.clone()),
         session_args: ctx.session_args.to_vec(),
-        // This narrowed entry has no trusted input production path, so the
-        // Greeter form stays closed rather than claiming a reachable surface.
-        input_available: false,
+        // The initial surface opens only when TakeDevice input shares were
+        // proven for this Seat; the probe keeps readiness live afterwards.
+        input_available,
         rescue_available: false,
         osk_available: false,
         preparation_timeout: Duration::from_secs(15),
@@ -2451,7 +2470,12 @@ fn start_managed_seat(
                     fixed_entry: config.user_session_entry.to_string_lossy().into_owned(),
                 })
         }));
-        manager.set_input_probe(Arc::new(|| false));
+        let input_ready = seat
+            .session
+            .lock()
+            .expect("managed session")
+            .input_ready_flag();
+        manager.set_input_probe(Arc::new(move || input_ready.load(Ordering::SeqCst)));
         // Submission acceptance probes the current human login authority and
         // its fixed session entry, not the device anchor or a cached device
         // active flag: the anchor Session is never a user desktop entry.
@@ -2473,12 +2497,199 @@ fn start_managed_seat(
         identity,
         seat.events,
     );
+    let input_stop = Arc::new(AtomicBool::new(false));
+    let input_worker = match (input_source, input_opener) {
+        (Some(source), Some(opener)) => Some(spawn_managed_input_worker(
+            seat.seat_id,
+            Box::new(source),
+            opener,
+            runtime.input_sink(),
+            input_stop.clone(),
+            seat.session.clone(),
+        )),
+        _ => None,
+    };
     supervisor.add(runtime);
     Ok(RunningSeat {
         session: seat.session,
         anchor: Some(seat.anchor),
         worker: Some(worker),
+        input_worker,
+        input_stop,
     })
+}
+
+/// Opens trusted input devices through this Seat's controlled logind Session
+/// (`TakeDevice`) and binds each actual open-instance id to its admission
+/// token. An internal suspend keeps the authority share so a later resume can
+/// consume the replacement fd through this same opener.
+pub struct ManagedInputOpener {
+    session: Arc<Mutex<ManagedSeatSession>>,
+    next_device_id: AtomicU32,
+    devices: Mutex<HashMap<u32, (u32, u32)>>,
+    suspended: AtomicBool,
+}
+
+impl ManagedInputOpener {
+    pub fn new(session: Arc<Mutex<ManagedSeatSession>>) -> Self {
+        Self {
+            session,
+            next_device_id: AtomicU32::new(1),
+            devices: Mutex::new(HashMap::new()),
+            suspended: AtomicBool::new(false),
+        }
+    }
+
+    fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::SeqCst);
+    }
+
+    fn suspended(&self) -> bool {
+        self.suspended.load(Ordering::SeqCst)
+    }
+}
+
+impl seatloom_core::input_device::DeviceOpener for ManagedInputOpener {
+    fn open_device_with_id(
+        &self,
+        path: &Path,
+    ) -> Result<(OwnedFd, c_int), seatloom_core::BackendError> {
+        let mut session = self.session.lock().expect("managed session");
+        let (fd, major, minor, source) = session
+            .take_input_device(path)
+            .map_err(|err| seatloom_core::BackendError::Unavailable(err.to_string()))?;
+        let id = self.next_device_id.fetch_add(1, Ordering::SeqCst);
+        self.devices
+            .lock()
+            .expect("managed input devices")
+            .insert(id, (major, minor));
+        session
+            .input_state()
+            .bind_device(u64::from(id), major, minor, source);
+        Ok((fd, id as c_int))
+    }
+
+    fn close_device(&self, device_id: c_int) -> Result<(), seatloom_core::BackendError> {
+        let id = device_id as u32;
+        let binding = self
+            .devices
+            .lock()
+            .expect("managed input devices")
+            .remove(&id);
+        let mut session = self.session.lock().expect("managed session");
+        session.input_state().unbind_device(u64::from(id));
+        if let Some((major, minor)) = binding {
+            if self.suspended.load(Ordering::SeqCst) {
+                session.detach_input_device(major, minor);
+            } else {
+                session.release_input_device(major, minor);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_managed_input(
+    system_seat: &str,
+    session: Arc<Mutex<ManagedSeatSession>>,
+    quarantined: bool,
+) -> (
+    Option<seatloom_core::input_device::LibInputSource>,
+    Option<Arc<ManagedInputOpener>>,
+) {
+    if quarantined {
+        return (None, None);
+    }
+    let opener = Arc::new(ManagedInputOpener::new(session));
+    match seatloom_core::input_device::LibInputSource::open_with_device_opener(
+        system_seat,
+        Some(opener.clone() as Arc<dyn seatloom_core::input_device::DeviceOpener>),
+    ) {
+        Ok(source) => (Some(source), Some(opener)),
+        Err(err) => {
+            eprintln!(
+                "seatloomd: seat {system_seat}: managed libinput unavailable: {err}; input routing disabled"
+            );
+            (None, None)
+        }
+    }
+}
+
+pub fn spawn_managed_input_worker(
+    seat_id: u64,
+    mut source: Box<dyn seatloom_core::input_device::InputSource>,
+    opener: Arc<ManagedInputOpener>,
+    sink: DeviceInputSink,
+    shutdown: Arc<AtomicBool>,
+    session: Arc<Mutex<ManagedSeatSession>>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(format!("seatloomd-managed-input-{seat_id}"))
+        .spawn(move || {
+            let admission = session.lock().expect("managed session").input_admission();
+            while !shutdown.load(Ordering::SeqCst) {
+                let (suspend, resume, closed) = {
+                    let guard = session.lock().expect("managed session");
+                    (
+                        guard.take_input_suspend_request(),
+                        guard.take_input_resume_request(),
+                        guard.is_closed(),
+                    )
+                };
+                if closed {
+                    break;
+                }
+                if resume {
+                    if !opener.suspended() {
+                        opener.set_suspended(true);
+                        source.suspend();
+                        session
+                            .lock()
+                            .expect("managed session")
+                            .mark_input_suspended(true);
+                    }
+                    source.resume();
+                    opener.set_suspended(false);
+                    session
+                        .lock()
+                        .expect("managed session")
+                        .mark_input_suspended(false);
+                } else if suspend && !opener.suspended() {
+                    opener.set_suspended(true);
+                    source.suspend();
+                    session
+                        .lock()
+                        .expect("managed session")
+                        .mark_input_suspended(true);
+                }
+                let lost = {
+                    let guard = session.lock().expect("managed session");
+                    guard.is_closed() || guard.is_revoked() || guard.is_isolated()
+                };
+                if lost {
+                    sink.set_input_enabled_admitted(
+                        false,
+                        Some(admission.as_ref()),
+                        0,
+                        &BTreeMap::new(),
+                    );
+                    break;
+                }
+                if pump_input_admitted(
+                    source.as_mut(),
+                    &sink,
+                    seat_id,
+                    Duration::from_millis(50),
+                    Some(admission.as_ref()),
+                )
+                .is_err()
+                {
+                    sink.set_input_enabled(false);
+                }
+            }
+            sink.set_input_enabled(false);
+        })
+        .expect("spawn managed input worker")
 }
 
 /// Spawn the per-Seat logind event worker. Every event is handled on the same
@@ -2619,6 +2830,49 @@ pub fn handle_managed_event(
             seal_and_isolate(engine, gate, session);
             None
         }
+        ManagedEvent::InputCooperativePause {
+            major,
+            minor,
+            generation,
+            timeout_ms,
+            received_at,
+        } => {
+            // The input worker needs the Session mutex to mark the old open
+            // instance suspended, so this branch must wait without holding it.
+            drop(guard);
+            let (deadline, answer, wait) = {
+                let guard = session.lock().expect("managed session");
+                (
+                    guard
+                        .pending_input_pause_deadline(major, minor)
+                        .unwrap_or_else(|| received_at + Duration::from_millis(timeout_ms)),
+                    guard.input_pause_answer_handle(),
+                    guard.input_wait_handle(),
+                )
+            };
+            // Wait only while the input worker closes the old open instance;
+            // the platform answer is still issued once within the original
+            // signal deadline even when that proof never arrives.
+            let proved = loop {
+                if wait.is_suspended() {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let completion = match lock_session_until(session, deadline) {
+                Some(mut guard) => guard.complete_input_pause(major, minor, deadline, proved),
+                None => answer.answer_once(generation, major, minor, deadline),
+            };
+            if !proved || completion == PauseCompletion::Isolated {
+                seal_and_isolate(engine, gate, session);
+            }
+            None
+        }
+        ManagedEvent::InputRevoked { .. } => None,
+        ManagedEvent::InputResumed { .. } => None,
         ManagedEvent::ResumeCandidate { generation, .. } => {
             let duplicate = guard.duplicate_device_fd();
             drop(guard);
