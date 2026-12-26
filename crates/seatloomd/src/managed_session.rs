@@ -811,6 +811,7 @@ pub struct ManagedSeatSession {
     isolated: bool,
     revoked: bool,
     closed: bool,
+    release_settled: bool,
     current_owner_verified: bool,
 }
 
@@ -996,6 +997,7 @@ impl ManagedSeatSession {
             isolated: false,
             revoked: false,
             closed: false,
+            release_settled: false,
             current_owner_verified: true,
         })
     }
@@ -1075,6 +1077,18 @@ impl ManagedSeatSession {
 
     pub fn device_node(&self) -> &DeviceNode {
         &self.device
+    }
+
+    pub fn seat_path(&self) -> &str {
+        &self.seat_path
+    }
+
+    /// True only when the device/control release for this generation is
+    /// proven, either because control was never taken or because both
+    /// release calls succeeded. A failed or unperformed release keeps the
+    /// old ledger unsettled instead of reporting the resources settled.
+    pub fn release_settled(&self) -> bool {
+        self.release_settled
     }
 
     pub fn identity(&self) -> ManagedSeatIdentity {
@@ -1955,16 +1969,25 @@ impl ManagedSeatSession {
 
     fn release_device_and_control(&mut self) {
         if self.control_held {
-            let _ = self.authority.release_device(
-                &self.owner,
-                &self.session_path,
-                self.device.major,
-                self.device.minor,
-            );
-            let _ = self
+            let device_ok = self
                 .authority
-                .release_control(&self.owner, &self.session_path);
+                .release_device(
+                    &self.owner,
+                    &self.session_path,
+                    self.device.major,
+                    self.device.minor,
+                )
+                .is_ok();
+            let control_ok = self
+                .authority
+                .release_control(&self.owner, &self.session_path)
+                .is_ok();
             self.control_held = false;
+            if device_ok && control_ok {
+                self.release_settled = true;
+            }
+        } else {
+            self.release_settled = true;
         }
         if let Some(device) = self.device_state.as_mut() {
             device.active = false;

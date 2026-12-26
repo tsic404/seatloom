@@ -151,10 +151,10 @@ cannot substitute another file. Required keys:
 | `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card` |
 | `release_tier`, `avatar_authority`, `avatar_formats`, `avatar_max_bytes`, `avatar_max_pixels` | release tier and avatar profile bounds |
 
-This narrowed entry does not enable VT allocation or retirement isolation. A
-deployment config that still carries `vt_allocation`,
-`vt_timeout_ms`, `pause_timeout_ms` or a per-seat `vt` is rejected as
-`unconfigured` instead of silently ignoring the request.
+This narrowed entry does not enable VT allocation. A deployment config that
+still carries `vt_allocation`, `vt_timeout_ms`, `pause_timeout_ms` or a
+per-seat `vt` is rejected as `unconfigured` instead of silently ignoring the
+request.
 
 ### Managed device sessions and anchors
 
@@ -162,17 +162,44 @@ Configured Seats are candidates only: `seatloomd` connects to the current
 logind owner and requires `ListSeats` to list the configured `system_seat`
 before it starts an anchor instance or opens a device session for that Seat.
 A missing or unknown seat is refused without disturbing seats that were
-already proven. This narrowed entry reconciles seats at startup only; it does
-not adopt a later `SeatNew` or retire on `SeatRemoved`, so those platform
-lifecycle events are left to a later entry instead of running a half-open
-lifecycle path.
+already proven. An authority-bound lifecycle subscription stays alive even
+with zero proven Seats: it re-reads the current Seat directory after every
+subscribe or resubscribe, adopts a listed configured Seat that is not running
+under a fresh monotonic routing id, and accepts `SeatNew`/`SeatRemoved` only
+from the current logind owner and manager object after checking the current
+authority. An authority-confirmed removal withdraws the public route at
+acceptance and starts one 500 ms missing-proof budget. Every Seat in the
+confirmed batch has its route withdrawn and its observable isolation verdict
+recorded before stop-scanout, session release or worker joins begin. The
+Engine is quarantined as soon as its lock is available; if the lock stays
+contended, the lock-free effect latch sealed at acceptance is the observable
+isolation verdict, so blocked cleanup of one Seat cannot postpone another.
+Every producer socket `sendmsg`, trusted-input push, readiness transition and
+DRM atomic commit takes the same per-Seat write-port gate after preparation and
+before the irreversible write, so a seal that acquires the gate first publishes
+nothing. A DRM commit releases the write-port gate immediately after
+`drmModeAtomicCommit`; `wait_flip` and plane evidence run afterwards as the
+completion receipt, and missing evidence isolates the output without recycling
+its framebuffers or tickets. A write that won the gate before the seal remains
+in the old ledger and does not extend the shared isolation budget. Retirement
+closes the write-port gate without waiting: a free gate is recorded as
+write-port closed (`fail-closed` proven), while an occupied gate is recorded as
+write-port unknown and quarantined, keeps its generation, device and tickets,
+and leaves cleanup and same-domain candidates unsettled.
+Retired Seats keep their sealed Engine, closed session, anchor and unsettled
+trusted record; a later candidate sharing a still-unsettled or quarantined
+control domain starts isolated, and a same-name Seat gets a new generation
+rather than reusing the old ledger. Seat removal itself never requests
+closing the live login or terminates user processes.
 
 Each proven Seat subscribes to its own authority-bound logind event stream. A
 cooperative pause seals the effect latch before any wait, stops scanout and
 answers `PauseDeviceComplete` once within the signal's single deadline; a
 `force`, `gone`, owner change or stream loss isolates the Seat instead. A
-`ResumeDevice` installs only a newly proven device fd, and a failed or
-unproven pause leaves the Seat isolated.
+`ResumeDevice` installs only a newly proven device fd, and a proven resume
+commits the new generation's safe surface while the temporary pause latch is
+still set before reopening the gate. A permanent force seal refuses that frame
+and keeps the gate closed; a failed or unproven pause leaves the Seat isolated.
 
 Each proven Seat also opens trusted input devices through its controlled
 logind Session (`TakeDevice`) and a managed libinput opener. A cooperative
@@ -491,8 +518,8 @@ for that card. Two logical Seats mapped to the same underlying DRM card are
 both isolated under C-89 instead of being presented as independent. The
 non-managed logical-Seat path still defers Seat removal and retirement-query
 semantics to TSI-5334; the managed `--display-manager` path checks logind
-`ListSeats` at startup as described above and does not subscribe to later
-`SeatNew`/`SeatRemoved` events in this narrowed entry.
+`ListSeats` at startup and subscribes to later `SeatNew`/`SeatRemoved` events
+on the authority-bound lifecycle watcher described above.
 
 With one Seat the producer socket is `--producer-socket`; with several, each
 Seat uses `<producer-socket>.seat-<id>`. The single public control socket
@@ -503,7 +530,9 @@ empty envelope on `seat_status` (no `seat_id`) returns a per-Seat `seats`
 record list. VT handoff is not enabled in this build: `SeatVtYield`,
 `SeatVtResume` and `DisplayVtYield` return `unavailable` without changing the
 Seat state rather than accepting caller-supplied proofs or fabricating a
-kernel VT. Seat removal and retirement-query semantics remain deferred.
+kernel VT. Seat removal and retirement-query semantics remain deferred for the
+non-managed path; the managed path retires on confirmed removal as described
+above.
 Credentials move only from the trusted
 form into the bound PAM challenge; they are zeroized on failure, cancellation
 and timeout and never enter the environment, command line, diagnostics or
@@ -566,11 +595,12 @@ binding, trusted-record reconciliation and PAM acceptance) on an isolated
 D-Bus test bus with a controlled logind authority (T evidence). They do not
 prove real PAM/logind, two physical device chains and screens, a declared VT
 or an independent rescue path. Per-Seat trusted input shares are
-enabled through the managed opener; retirement isolation and VT handoff are
-not enabled in this entry and belong to separate work. The listed D/U
-fixtures remain release
-prerequisites: without them the managed tier is not reported ready and
-acceptance is not claimed.
+enabled through the managed opener and managed retirement isolation runs on
+the authority-bound lifecycle watcher; VT handoff is not enabled in this
+entry and belongs to separate work. The listed D/U fixtures (real PAM/logind,
+two physical devices and screens, a declared VT and an independent rescue path)
+remain release prerequisites: without them the managed tier is not reported
+ready and acceptance is not claimed.
 
 ## Capability gating
 

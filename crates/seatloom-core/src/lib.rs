@@ -33,9 +33,10 @@ pub use auth::{
 };
 pub use authority::{AuthorityBinding, AuthorityProofOutcome, PamRuntimeView, RuntimeViewFile};
 pub use backend::{
-    BackendDecision, BackendError, BackendFrame, EvidenceBackend, FlipCompletion, FlipEvidence,
-    HeadlessBackend, PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend,
-    RejectingBackend, ScanoutStopEvidence, SystemLayer, TrustedLayerDescriptor, VblankStamp,
+    BackendDecision, BackendError, BackendFrame, CommitError, CommitGate, CommitMode,
+    CommitRefusal, EvidenceBackend, FlipCompletion, FlipEvidence, HeadlessBackend, OpenCommitGate,
+    PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend, RejectingBackend,
+    ScanoutStopEvidence, SystemLayer, TrustedLayerDescriptor, VblankStamp, OPEN_COMMIT_GATE,
 };
 pub use capability::{Evidence, GateDecision, SpecStatus, Tier, TierSpec};
 pub use credential::{CredentialClaims, CredentialError, CredentialSigner};

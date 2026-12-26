@@ -8,7 +8,12 @@
 //! effective-unit binding and restart reconciliation. Each proven Seat runs a
 //! per-Seat authority event worker for cooperative pause and resume and a
 //! managed input worker that opens trusted input through `TakeDevice`.
-//! Retirement isolation and VT handoff remain separate work.
+//! Seat discovery, authority-confirmed retirement and the bounded 500 ms
+//! missing-proof isolation run on a dedicated authority-bound lifecycle
+//! watcher: acceptance withdraws the public route at once and either the
+//! Engine or the lock-free effect latch publishes isolation inside the
+//! budget, independent of a blocked stop-scan or worker join. VT handoff
+//! remains separate work.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_int;
@@ -17,14 +22,14 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
     Authenticator, AuthorityBinding, DrmKmsBackend, DrmKmsDevice, Engine, GreeterSessionClose,
-    HeadlessBackend, OutputConfig, SeatConfig, SeatDevice, SessionLauncher, SystemClock,
+    HeadlessBackend, OutputConfig, SeatConfig, SeatDevice, SeatState, SessionLauncher, SystemClock,
     VerifiedSessionEntry,
 };
 
@@ -52,7 +57,15 @@ use crate::managed_session::{
 };
 use crate::multi_seat::{SeatRuntime, SeatSpec, SeatSupervisor};
 use crate::server::{pump_input_admitted, DeviceInputSink};
-use crate::starter::StartGate;
+use crate::starter::{StartGate, WritePortClose};
+
+type AuthoritySeatsProbe =
+    dyn Fn() -> Result<(String, Vec<(String, String)>), String> + Send + Sync;
+
+/// R3/R5 missing-proof isolation budget for a Seat that is being retired or
+/// quarantined: the public route is removed at acceptance and the bounded
+/// stop-scanout proof must finish inside this window.
+const MISSING_PROOF_ISOLATION_BUDGET: Duration = Duration::from_millis(500);
 
 pub struct AnchorGuard {
     child: Option<Child>,
@@ -385,11 +398,36 @@ impl Drop for AnchorGuard {
 struct OpenedSeat {
     deployment_index: usize,
     seat_id: u64,
+    system_seat: String,
     session: Arc<Mutex<ManagedSeatSession>>,
     events: Receiver<LogindEvent>,
     anchor: AnchorGuard,
     duplicate_fd: Option<OwnedFd>,
     domain: String,
+    trusted_record: TrustedStartupRecord,
+}
+
+/// Seat-level logind lifecycle signal forwarded by the daemon's
+/// authority-bound watcher; the coordinator validates it against the current
+/// authority before deciding whether it affects an accepted Seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeatLifecycleEvent {
+    SeatNew {
+        sender: Option<String>,
+        manager_path: String,
+        seat_path: String,
+        seat_name: String,
+    },
+    SeatRemoved {
+        sender: Option<String>,
+        manager_path: String,
+        seat_path: String,
+        seat_name: String,
+    },
+    /// A new logind subscription replaced an earlier (possibly disconnected)
+    /// one. The handler re-reads the current directory and reconciles any
+    /// discovery or removal gap before accepting new signals.
+    Resubscribed,
 }
 
 fn live_process_from_record(pid: Option<u32>, start_time: Option<u64>) -> Option<LiveProcess> {
@@ -629,6 +667,7 @@ struct LocalReconcileFacts {
     device_shares_settled: Option<bool>,
     copies_settled: Option<bool>,
     scanout: Option<ScanoutSettlement>,
+    write_port_unknown: bool,
 }
 
 fn is_missing_session_error(err: &crate::logind::LogindError) -> bool {
@@ -1920,6 +1959,11 @@ pub fn run_managed_daemon(
     let shared = shared_control_domains(&shared_inputs);
 
     let mut supervisor = SeatSupervisor::new(control_socket.clone(), authority_uid);
+    let (lifecycle_tx, lifecycle_rx) = std::sync::mpsc::channel::<SeatLifecycleEvent>();
+    let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+    let mut retired: Vec<RetiredSeat> = Vec::new();
+    let mut next_seat_id = total_seats as u64 + 1;
+    let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let context = ManagedRuntimeContext {
         config: &config,
         config_path,
@@ -1932,22 +1976,47 @@ pub fn run_managed_daemon(
         session_launcher: &session_launcher,
         session_args: &session_args,
         clock: &clock,
+        registry: &registry,
+        logind_address: logind_address.as_deref(),
+        authority_seats: None,
+        store: Some(&store),
+        systemd: Some(&systemd),
     };
-    let mut running: Vec<RunningSeat> = Vec::new();
+    // Seat discovery and retirement run on an authority-bound subscription,
+    // not on subscriptions owned by already-proven seats: a machine with no
+    // live managed Seat yet, or after every seat worker exited, must still
+    // observe new and removed Seats.
+    let lifecycle_stop = Arc::new(AtomicBool::new(false));
+    let lifecycle_watcher = spawn_lifecycle_watcher(
+        logind_address.clone(),
+        Duration::from_millis(config.take_control_timeout_ms),
+        lifecycle_tx.clone(),
+        lifecycle_stop.clone(),
+    );
     for seat in opened {
         let quarantined = shared.contains(&seat.seat_id);
         match start_managed_seat(&context, &mut supervisor, seat, quarantined) {
-            Ok(running_seat) => running.push(running_seat),
+            Ok(running_seat) => {
+                domains
+                    .entry(running_seat.domain.clone())
+                    .or_default()
+                    .insert(running_seat.seat_id);
+                running.insert(running_seat.seat_id, running_seat);
+            }
             Err((name, err)) => eprintln!("seatloomd: seat {name}: {err}"),
         }
     }
 
+    // Zero proven Seats is not a fatal startup error: the authority-bound
+    // lifecycle watcher must stay alive so a later SeatNew can discover and
+    // start the first Seat. Public control stays available and reports no
+    // Seats until one is proven.
     if let Err(err) = supervisor.start_public_control() {
         drop(channel);
-        for seat in &mut running {
-            seat.close();
-        }
         supervisor.stop();
+        lifecycle_stop.store(true, Ordering::SeqCst);
+        let _ = lifecycle_watcher.join();
+        finalize_running_seat_records(&context, &mut running);
         return Err(format!("public control endpoint failed: {err}"));
     }
     if let Some(path) = ready_file {
@@ -1974,13 +2043,68 @@ pub fn run_managed_daemon(
         }
     }
     while !STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        match lifecycle_rx.try_recv() {
+            Ok(event) => handle_seat_lifecycle(
+                &context,
+                &mut supervisor,
+                &mut running,
+                &mut domains,
+                &mut retired,
+                &mut next_seat_id,
+                event,
+            ),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+    lifecycle_stop.store(true, Ordering::SeqCst);
+    let _ = lifecycle_watcher.join();
     drop(channel);
-    for seat in &mut running {
-        seat.close();
-    }
     supervisor.stop();
+    // Seal and close the managed session before joining workers: a normal
+    // shutdown must never join a worker while the old device generation can
+    // still commit or hold a blocked release, and each record is only
+    // removed after the reconciliation criteria hold.
+    finalize_running_seat_records(&context, &mut running);
+    for seat in &retired {
+        // Retirement already sealed the lock-free latch and closed the
+        // session; a contended Engine lock must not turn closeout into an
+        // unbounded wait or hide the retained ledger.
+        if let Ok(mut guard) = seat.engine.try_lock() {
+            guard.seal_effects();
+        }
+        if let Ok(mut session) = seat.session.try_lock() {
+            session.close();
+        }
+        eprintln!(
+            "seatloomd: retained seat ledger {} ({}) path {} domain {} quarantined={} unavailable_after_ms={} isolation_after_ms={} engine_quarantined={} lock_free_isolation={} write_port_closed_after_ms={} write_port_unknown_after_ms={} scanout_stopped={} anchor_retained={} record={}",
+            seat.seat_id,
+            seat.system_seat,
+            seat.seat_path,
+            seat.domain,
+            seat.quarantined,
+            seat.unavailable_at
+                .saturating_duration_since(seat.accepted_at)
+                .as_millis(),
+            seat.quarantined_at
+                .saturating_duration_since(seat.accepted_at)
+                .as_millis(),
+            seat.engine_quarantined_at.is_some(),
+            seat.lock_free_isolation,
+            seat.write_port_closed_at
+                .map(|at| at.saturating_duration_since(seat.accepted_at).as_millis())
+                .unwrap_or(0),
+            seat.write_port_unknown_at
+                .map(|at| at.saturating_duration_since(seat.accepted_at).as_millis())
+                .unwrap_or(0),
+            seat.scanout_stopped,
+            seat.anchor.is_some(),
+            seat.trusted_record
+                .as_ref()
+                .map(|record| record.unit_instance.as_str())
+                .unwrap_or("none")
+        );
+    }
     Ok(())
 }
 
@@ -1997,32 +2121,123 @@ struct ManagedRuntimeContext<'a> {
     session_launcher: &'a Option<Arc<dyn SessionLauncher>>,
     session_args: &'a [String],
     clock: &'a Arc<SystemClock>,
+    registry: &'a Arc<Mutex<StartupRegistry>>,
+    logind_address: Option<&'a str>,
+    authority_seats: Option<&'a Arc<AuthoritySeatsProbe>>,
+    store: Option<&'a Arc<TrustedStartupStore>>,
+    systemd: Option<&'a Arc<dyn SystemdManager>>,
 }
 
 /// One managed Seat that has passed the proof chain and has a live runtime.
 struct RunningSeat {
+    seat_id: u64,
+    system_seat: String,
+    seat_path: String,
+    domain: String,
+    engine: Arc<Mutex<Engine>>,
+    gate: Option<Arc<StartGate>>,
     session: Arc<Mutex<ManagedSeatSession>>,
     anchor: Option<AnchorGuard>,
     worker: Option<JoinHandle<()>>,
     input_worker: Option<JoinHandle<()>>,
     input_stop: Arc<AtomicBool>,
+    trusted_record: Option<TrustedStartupRecord>,
+    local_scanout_stopped: bool,
+    local_release_settled: bool,
 }
 
 impl RunningSeat {
-    /// Close the proven device/control session and then let the anchor guard
-    /// shut down its exact supervised unit instance. The event and input
-    /// workers observe the closed session and exit.
-    fn close(&mut self) {
-        self.input_stop.store(true, Ordering::SeqCst);
+    /// Seal the effect gate, prove a bounded stop-scanout and close the
+    /// device/control session before joining any worker, so a normal shutdown
+    /// never waits behind an old generation that still commits or holds a
+    /// blocked release.
+    fn close_and_shutdown(&mut self) {
+        if let Some(gate) = self.gate.as_ref() {
+            gate.seal_effect_latch();
+            gate.force_seal();
+        }
+        if let Ok(mut guard) = self.engine.try_lock() {
+            guard.seal_effects();
+        }
+        if self.trusted_record.is_some() {
+            self.local_scanout_stopped = seal_and_stop_scanout(
+                &self.engine,
+                Instant::now() + MISSING_PROOF_ISOLATION_BUDGET,
+            );
+        }
         self.session.lock().expect("managed session").close();
+        self.local_release_settled = self
+            .session
+            .lock()
+            .expect("managed session")
+            .release_settled();
+        self.shutdown();
+        self.anchor.take();
+    }
+
+    /// Seal the old generation and close its session after the isolation
+    /// verdict is already observable. Never waits on the Engine lock: a
+    /// contended Engine may still be held by an old effect, and the lock-free
+    /// effect latch is already the published isolation verdict.
+    fn seal_and_close(&self) {
+        if let Some(gate) = self.gate.as_ref() {
+            gate.seal_effect_latch();
+            gate.force_seal();
+        }
+        if let Ok(mut guard) = self.engine.try_lock() {
+            guard.seal_effects();
+        }
+        self.session.lock().expect("managed session").close();
+    }
+
+    fn shutdown(&mut self) {
+        self.input_stop.store(true, Ordering::SeqCst);
         if let Some(input_worker) = self.input_worker.take() {
             let _ = input_worker.join();
         }
-        self.anchor.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
+}
+
+/// A Seat that left the running set keeps its sealed Engine and closed
+/// session in this ledger. Old-generation accounts are never silently
+/// dropped, and a later same-name Seat cannot reuse the old routing id.
+struct RetiredSeat {
+    seat_id: u64,
+    system_seat: String,
+    seat_path: String,
+    domain: String,
+    quarantined: bool,
+    /// Authority-confirmed removal/acceptance instant that anchors the 500 ms
+    /// missing-proof budget.
+    accepted_at: Instant,
+    /// Instant the public route was withdrawn.
+    unavailable_at: Instant,
+    /// Instant the isolation verdict became observable: engine quarantine when
+    /// the lock was acquired, otherwise the lock-free effect latch seal.
+    quarantined_at: Instant,
+    /// Present only when the engine lock was actually acquired and the
+    /// Engine itself was quarantined; `None` records a lock-free-only result.
+    engine_quarantined_at: Option<Instant>,
+    /// True when isolation was published by the lock-free effect latch
+    /// because the Engine lock could not be obtained inside the budget.
+    lock_free_isolation: bool,
+    /// Set when the real write-port gate was free and sealed under its lock,
+    /// proving that no writer is inside `sendmsg` or `drmModeAtomicCommit`.
+    write_port_closed_at: Option<Instant>,
+    /// Set when the write-port gate was occupied at retirement and the
+    /// in-flight write outcome cannot be proven closed.
+    write_port_unknown_at: Option<Instant>,
+    /// Separate from isolation: whether endpoint stop-scan-out was proven.
+    scanout_stopped: bool,
+    engine: Arc<Mutex<Engine>>,
+    session: Arc<Mutex<ManagedSeatSession>>,
+    /// The anchor guard is kept so acceptance itself never stops the live
+    /// anchor session; it is released only when the daemon shuts down.
+    anchor: Option<AnchorGuard>,
+    trusted_record: Option<TrustedStartupRecord>,
 }
 
 fn finalize_trusted_record(
@@ -2113,6 +2328,7 @@ fn cleanup_failed_attempt(
             device_shares_settled: before_control.then_some(true),
             copies_settled: before_control.then_some(true),
             scanout: before_control.then_some(ScanoutSettlement::Stopped),
+            write_port_unknown: false,
         },
     );
 }
@@ -2319,14 +2535,17 @@ fn open_managed_seat(
         );
         return Err(fail("proven TakeDevice fd is not active".to_string()));
     };
+    let trusted_record = record.lock().expect("trusted record").clone();
     Ok(OpenedSeat {
         deployment_index: index,
         seat_id,
+        system_seat: deployment_seat.system_seat.clone(),
         session,
         events,
         anchor,
         duplicate_fd: Some(duplicate_fd),
         domain,
+        trusted_record,
     })
 }
 
@@ -2463,6 +2682,8 @@ fn start_managed_seat(
             return Err((name, format!("runtime start failed: {err}")));
         }
     };
+    let engine = runtime.engine();
+    let gate = runtime.gate();
     if let Some(display) = runtime.display() {
         let mut manager = display.lock().expect("display manager");
         // Submission acceptance binds the whole current protected deployment
@@ -2502,8 +2723,8 @@ fn start_managed_seat(
     let identity = seat.session.lock().expect("managed session").identity();
     let worker = spawn_managed_worker(
         seat.seat_id,
-        runtime.engine(),
-        runtime.gate(),
+        engine.clone(),
+        gate.clone(),
         runtime.commands(),
         seat.session.clone(),
         identity,
@@ -2521,13 +2742,28 @@ fn start_managed_seat(
         )),
         _ => None,
     };
+    let seat_path = seat
+        .session
+        .lock()
+        .expect("managed session")
+        .seat_path()
+        .to_string();
     supervisor.add(runtime);
     Ok(RunningSeat {
+        seat_id: seat.seat_id,
+        system_seat: seat.system_seat,
+        seat_path,
+        domain: seat.domain,
+        engine,
+        gate,
         session: seat.session,
         anchor: Some(seat.anchor),
         worker: Some(worker),
         input_worker,
         input_stop,
+        trusted_record: Some(seat.trusted_record),
+        local_scanout_stopped: false,
+        local_release_settled: false,
     })
 }
 
@@ -2954,6 +3190,120 @@ fn seal_and_isolate(
     }
 }
 
+fn seal_and_stop_scanout(engine: &Arc<Mutex<Engine>>, deadline: Instant) -> bool {
+    let (targets, backend) = {
+        let mut guard = loop {
+            match engine.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return false,
+            }
+        };
+        guard.seal_effects();
+        let targets = guard
+            .output_ids()
+            .into_iter()
+            .filter_map(|output_id| {
+                guard
+                    .output_generation(output_id)
+                    .map(|generation| (output_id, generation))
+            })
+            .collect::<Vec<_>>();
+        (targets, guard.backend_handle())
+    };
+    // The backend stop runs on its own worker so a blocked kernel call can
+    // never postpone the bounded isolation deadline; on timeout the Engine is
+    // quarantined immediately and the late worker result is not settled.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_backend = backend.clone();
+    let worker_targets = targets.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("seatloomd-stop-scanout".to_string())
+        .spawn(move || {
+            let mut proved = true;
+            for (output_id, generation) in &worker_targets {
+                if worker_backend
+                    .lock()
+                    .expect("backend lock")
+                    .stop_scanout(*output_id, *generation)
+                    .is_err()
+                {
+                    proved = false;
+                }
+            }
+            let _ = done_tx.send(proved);
+        })
+    {
+        eprintln!("seatloomd: stop-scanout worker could not start: {err}");
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match done_rx.recv_timeout(remaining) {
+        Ok(true) => {
+            if let Ok(mut guard) = engine.try_lock() {
+                for (output_id, _) in &targets {
+                    guard.settle_scanout_stop(*output_id);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Ok(false) | Err(_) => {
+            if let Ok(mut guard) = engine.try_lock() {
+                guard.system_mut().quarantine();
+                for (output_id, _) in &targets {
+                    guard.quarantine_output(
+                        *output_id,
+                        seatloom_core::QuarantineReason::StopScanUnproven,
+                    );
+                }
+            } else {
+                seal_and_quarantine_bounded(engine, deadline);
+            }
+            false
+        }
+    }
+}
+
+/// Make the removal visible as quarantined within the accepted budget without
+/// waiting behind a backend stop or session release. The caller already
+/// sealed the lock-free effect latch, so any commit that acquires the Engine
+/// after this point observes the sealed state even if the Engine lock is
+/// contended until the deadline.
+fn seal_and_quarantine_bounded(engine: &Arc<Mutex<Engine>>, deadline: Instant) -> bool {
+    loop {
+        match engine.try_lock() {
+            Ok(mut guard) => {
+                quarantine_engine_guard(&mut guard);
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return false,
+        }
+    }
+}
+
+fn quarantine_engine_guard(guard: &mut Engine) {
+    guard.seal_effects();
+    if guard.system().state() != SeatState::Quarantined {
+        guard.system_mut().quarantine();
+    }
+    for output_id in guard.output_ids() {
+        guard.quarantine_output(output_id, seatloom_core::QuarantineReason::StopScanUnproven);
+    }
+}
+
 /// Verify the protected human-login entry with the same descriptor-bound
 /// check the launcher uses. Evaluated only after a user submission, never as
 /// a startup preflight.
@@ -3076,6 +3426,664 @@ pub fn managed_authority_proof(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_seat_lifecycle(
+    ctx: &ManagedRuntimeContext,
+    supervisor: &mut SeatSupervisor,
+    running: &mut BTreeMap<u64, RunningSeat>,
+    domains: &mut BTreeMap<String, BTreeSet<u64>>,
+    retired: &mut Vec<RetiredSeat>,
+    next_seat_id: &mut u64,
+    event: SeatLifecycleEvent,
+) {
+    let (owner, listed) = match lifecycle_authority(ctx) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("seatloomd: seat lifecycle authority unavailable: {err}");
+            return;
+        }
+    };
+    match event {
+        SeatLifecycleEvent::SeatNew {
+            sender,
+            manager_path,
+            seat_path,
+            seat_name,
+        } => {
+            if sender.as_deref() != Some(owner.as_str())
+                || manager_path != crate::logind::LOGIND_MANAGER_PATH
+            {
+                return;
+            }
+            if !listed
+                .iter()
+                .any(|(name, path)| name == &seat_name && path == &seat_path)
+            {
+                return;
+            }
+            adopt_lifecycle_seat(
+                ctx,
+                supervisor,
+                running,
+                domains,
+                retired,
+                next_seat_id,
+                &seat_name,
+                &seat_path,
+            );
+        }
+        SeatLifecycleEvent::Resubscribed => {
+            // Retirement gap: every running Seat whose current object is no
+            // longer listed by the authority is reconciled as removed.
+            let stale: Vec<u64> = running
+                .values()
+                .filter(|seat| {
+                    !listed
+                        .iter()
+                        .any(|(name, path)| name == &seat.system_seat && path == &seat.seat_path)
+                })
+                .map(|seat| seat.seat_id)
+                .collect();
+            // R3/R5 acceptance time: the current authority listing has just
+            // confirmed these Seats are absent. The 500 ms missing-proof
+            // window starts here, not after a blocked stop or worker join.
+            let accepted_at = Instant::now();
+            retire_running_seats(
+                supervisor,
+                running,
+                domains,
+                retired,
+                stale,
+                Some(ctx),
+                accepted_at,
+                false,
+            );
+            // Discovery gap: every listed configured Seat that is not running
+            // yet is reconciled through the same adopt path as SeatNew.
+            let missing: Vec<(String, String)> = listed
+                .iter()
+                .filter(|(name, path)| {
+                    ctx.config
+                        .seats
+                        .iter()
+                        .any(|seat| &seat.system_seat == name)
+                        && !running
+                            .values()
+                            .any(|seat| &seat.system_seat == name && &seat.seat_path == path)
+                })
+                .cloned()
+                .collect();
+            for (seat_name, seat_path) in missing {
+                adopt_lifecycle_seat(
+                    ctx,
+                    supervisor,
+                    running,
+                    domains,
+                    retired,
+                    next_seat_id,
+                    &seat_name,
+                    &seat_path,
+                );
+            }
+        }
+        SeatLifecycleEvent::SeatRemoved {
+            sender,
+            manager_path,
+            seat_path,
+            seat_name,
+        } => {
+            if sender.as_deref() != Some(owner.as_str())
+                || manager_path != crate::logind::LOGIND_MANAGER_PATH
+            {
+                return;
+            }
+            // A removal is only confirmed when the current authority no
+            // longer lists this Seat object at this path.
+            if listed
+                .iter()
+                .any(|(name, path)| name == &seat_name && path == &seat_path)
+            {
+                return;
+            }
+            // The authority-confirmed removal and acceptance of this
+            // generation is the single 500 ms budget origin.
+            let accepted_at = Instant::now();
+            let targets: Vec<u64> = running
+                .iter()
+                .filter(|(_, seat)| seat.system_seat == seat_name && seat.seat_path == seat_path)
+                .map(|(seat_id, _)| *seat_id)
+                .collect();
+            retire_running_seats(
+                supervisor,
+                running,
+                domains,
+                retired,
+                targets,
+                Some(ctx),
+                accepted_at,
+                false,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adopt_lifecycle_seat(
+    ctx: &ManagedRuntimeContext,
+    supervisor: &mut SeatSupervisor,
+    running: &mut BTreeMap<u64, RunningSeat>,
+    domains: &mut BTreeMap<String, BTreeSet<u64>>,
+    retired: &mut Vec<RetiredSeat>,
+    next_seat_id: &mut u64,
+    seat_name: &str,
+    seat_path: &str,
+) {
+    if running
+        .values()
+        .any(|seat| seat.system_seat == seat_name && seat.seat_path == seat_path)
+    {
+        return;
+    }
+    let Some((index, deployment_seat)) = ctx
+        .config
+        .seats
+        .iter()
+        .enumerate()
+        .find(|(_, seat)| seat.system_seat == seat_name)
+    else {
+        return;
+    };
+    // An older instance of the same name that was never observed as removed
+    // must not share routing ids with the new generation.
+    let stale: Vec<u64> = running
+        .values()
+        .filter(|seat| seat.system_seat == seat_name)
+        .map(|seat| seat.seat_id)
+        .collect();
+    quarantine_running_seats(
+        supervisor,
+        running,
+        domains,
+        retired,
+        stale,
+        Some(ctx),
+        Instant::now(),
+    );
+    // Each discovered Seat gets a fresh monotonic routing id so a request
+    // captured for an earlier instance never matches it.
+    let seat_id = *next_seat_id;
+    *next_seat_id += 1;
+    let (Some(store), Some(systemd)) = (ctx.store, ctx.systemd) else {
+        eprintln!("seatloomd: seat {seat_name}: trusted startup record context unavailable");
+        return;
+    };
+    let opened = match open_managed_seat(
+        ctx.config,
+        ctx.config_path,
+        ctx.registry,
+        store,
+        systemd,
+        ctx.logind_address,
+        index,
+        deployment_seat,
+        seat_id,
+        None,
+    ) {
+        Ok(seat) => seat,
+        Err((name, err)) => {
+            eprintln!("seatloomd: seat {name}: {err}");
+            return;
+        }
+    };
+    // Any domain still holding an unsettled retired ledger stays isolated:
+    // a later candidate sharing it must not be treated as independent.
+    let shared = candidate_shared_domains(ctx, seat_id, &opened.domain, running, retired);
+    // A Seat added to an already-running or still-quarantined shared control
+    // domain cannot get a independent write/scanout scope. Isolate the
+    // affected group and keep its ledger; this is not a Seat removal.
+    let existing: Vec<u64> = running
+        .keys()
+        .copied()
+        .filter(|existing_id| shared.contains(existing_id))
+        .collect();
+    quarantine_running_seats(
+        supervisor,
+        running,
+        domains,
+        retired,
+        existing,
+        Some(ctx),
+        Instant::now(),
+    );
+    match start_managed_seat(ctx, supervisor, opened, shared.contains(&seat_id)) {
+        Ok(running_seat) => {
+            domains
+                .entry(running_seat.domain.clone())
+                .or_default()
+                .insert(running_seat.seat_id);
+            running.insert(running_seat.seat_id, running_seat);
+        }
+        Err((name, err)) => eprintln!("seatloomd: seat {name}: {err}"),
+    }
+}
+
+/// A retired Seat still holds an unsettled ledger while its trusted startup
+/// record remains persisted; a settled removal deletes that record.
+fn retired_ledger_unsettled(ctx: &ManagedRuntimeContext, seat: &RetiredSeat) -> bool {
+    let Some(record) = seat.trusted_record.as_ref() else {
+        return false;
+    };
+    match ctx.store {
+        // Only an authoritative `Ok(None)` proves the record is gone. A
+        // permission, digest or I/O error is missing evidence, not a clean
+        // ledger.
+        Some(store) => !matches!(store.read(&record.unit_instance), Ok(None)),
+        None => true,
+    }
+}
+
+/// Shared control-domain membership for one candidate Seat, including
+/// running Seats and retired Seats whose old ledger is still unsettled. A
+/// domain that has left `running` but still owes reconciliation must isolate
+/// any later candidate on the same verified domain.
+fn candidate_shared_domains(
+    ctx: &ManagedRuntimeContext,
+    candidate_seat_id: u64,
+    candidate_domain: &str,
+    running: &BTreeMap<u64, RunningSeat>,
+    retired: &[RetiredSeat],
+) -> BTreeSet<u64> {
+    let retired_unsettled: Vec<(u64, String)> = retired
+        .iter()
+        .filter(|seat| {
+            seat.quarantined
+                || seat.write_port_unknown_at.is_some()
+                || retired_ledger_unsettled(ctx, seat)
+        })
+        .map(|seat| (seat.seat_id, seat.domain.clone()))
+        .collect();
+    shared_control_domains(
+        &[(candidate_seat_id, candidate_domain.to_string())]
+            .into_iter()
+            .chain(
+                running
+                    .values()
+                    .map(|seat| (seat.seat_id, seat.domain.clone())),
+            )
+            .chain(retired_unsettled)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn lifecycle_authority(
+    ctx: &ManagedRuntimeContext,
+) -> Result<(String, Vec<(String, String)>), String> {
+    if let Some(probe) = ctx.authority_seats {
+        return probe();
+    }
+    let client = connect_managed_logind(
+        ctx.logind_address,
+        Duration::from_millis(ctx.config.take_control_timeout_ms),
+    )?;
+    let owner = client
+        .current_owner()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "logind has no current owner".to_string())?;
+    let listed = client.list_seats(&owner).map_err(|err| err.to_string())?;
+    Ok((owner, listed))
+}
+
+/// Bridge the daemon's own logind subscription into seat lifecycle events.
+/// The subscription is independent of every managed seat worker so discovery
+/// and removal keep working before the first seat is proven and after all
+/// seat workers exit. Sender and object validation happen in the receiver
+/// against the current authority, never from this raw signal alone.
+fn bridge_lifecycle_event(event: LogindEvent, lifecycle: &Sender<SeatLifecycleEvent>) {
+    match event {
+        LogindEvent::SeatNew {
+            sender,
+            manager_path,
+            seat_path,
+            seat_name,
+        } => {
+            let _ = lifecycle.send(SeatLifecycleEvent::SeatNew {
+                sender,
+                manager_path,
+                seat_path,
+                seat_name,
+            });
+        }
+        LogindEvent::SeatRemoved {
+            sender,
+            manager_path,
+            seat_path,
+            seat_name,
+        } => {
+            let _ = lifecycle.send(SeatLifecycleEvent::SeatRemoved {
+                sender,
+                manager_path,
+                seat_path,
+                seat_name,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn wait_for_lifecycle_retry(stop: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn spawn_lifecycle_watcher(
+    logind_address: Option<String>,
+    timeout: Duration,
+    lifecycle: Sender<SeatLifecycleEvent>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("seatloomd-lifecycle".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let client = match connect_managed_logind(logind_address.as_deref(), timeout) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        eprintln!("seatloomd: lifecycle logind connection failed: {err}");
+                        wait_for_lifecycle_retry(&stop, Duration::from_millis(200));
+                        continue;
+                    }
+                };
+                let events = match client.start_events() {
+                    Ok(events) => events,
+                    Err(err) => {
+                        eprintln!("seatloomd: lifecycle subscription failed: {err}");
+                        wait_for_lifecycle_retry(&stop, Duration::from_millis(200));
+                        continue;
+                    }
+                };
+                // Re-read the current Seat directory after every subscribe so
+                // a signal missed between subscriptions is reconciled.
+                let _ = lifecycle.send(SeatLifecycleEvent::Resubscribed);
+                while !stop.load(Ordering::SeqCst) {
+                    match events.recv_timeout(Duration::from_millis(100)) {
+                        Ok(event) => bridge_lifecycle_event(event, &lifecycle),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+        })
+        .expect("spawn lifecycle watcher")
+}
+
+struct WithdrawnSeat {
+    seat: RunningSeat,
+    runtime: Option<SeatRuntime>,
+    accepted_at: Instant,
+    unavailable_at: Instant,
+    quarantined: bool,
+}
+
+struct RetirePending {
+    seat: RunningSeat,
+    runtime: Option<SeatRuntime>,
+    accepted_at: Instant,
+    unavailable_at: Instant,
+    write_port_closed_at: Option<Instant>,
+    write_port_unknown_at: Option<Instant>,
+    quarantined: bool,
+}
+
+/// Withdraw one Seat from the live routing table without waiting for a gate
+/// seal, stop-scanout, session release or worker join.
+#[allow(clippy::too_many_arguments)]
+fn withdraw_running_seat(
+    supervisor: &mut SeatSupervisor,
+    running: &mut BTreeMap<u64, RunningSeat>,
+    domains: &mut BTreeMap<String, BTreeSet<u64>>,
+    seat_id: u64,
+    accepted_at: Instant,
+    quarantined: bool,
+) -> Option<WithdrawnSeat> {
+    let seat = running.remove(&seat_id)?;
+    if let Some(members) = domains.get_mut(&seat.domain) {
+        members.remove(&seat_id);
+    }
+    // The public route is withdrawn before any cleanup wait, so R5 cannot
+    // observe the old Seat while the old ledger is unsettled.
+    let runtime = supervisor.remove(seat_id);
+    let unavailable_at = Instant::now();
+    Some(WithdrawnSeat {
+        seat,
+        runtime,
+        accepted_at,
+        unavailable_at,
+        quarantined,
+    })
+}
+
+/// Attempt an Engine quarantine without waiting. A contended Engine lock
+/// keeps the already-sealed lock-free effect latch as the observable
+/// isolation verdict, and never delays other Seats in the same batch.
+fn try_quarantine_engine(engine: &Arc<Mutex<Engine>>) -> bool {
+    let Ok(mut guard) = engine.try_lock() else {
+        return false;
+    };
+    quarantine_engine_guard(&mut guard);
+    true
+}
+
+/// Retire a batch of removed or stale Seats under one acceptance deadline.
+/// Every Seat is withdrawn and given an observable isolation verdict before
+/// any stop-scanout, session release or worker join can obstruct another.
+#[allow(clippy::too_many_arguments)]
+fn retire_running_seats<I>(
+    supervisor: &mut SeatSupervisor,
+    running: &mut BTreeMap<u64, RunningSeat>,
+    domains: &mut BTreeMap<String, BTreeSet<u64>>,
+    retired: &mut Vec<RetiredSeat>,
+    seat_ids: I,
+    runtime: Option<&ManagedRuntimeContext>,
+    accepted_at: Instant,
+    quarantined: bool,
+) where
+    I: IntoIterator<Item = u64>,
+{
+    let deadline = accepted_at + MISSING_PROOF_ISOLATION_BUDGET;
+    let withdrawn: Vec<WithdrawnSeat> = seat_ids
+        .into_iter()
+        .filter_map(|seat_id| {
+            withdraw_running_seat(
+                supervisor,
+                running,
+                domains,
+                seat_id,
+                accepted_at,
+                quarantined,
+            )
+        })
+        .collect();
+    if withdrawn.is_empty() {
+        return;
+    }
+    // Every removed Seat loses its public route before the batch seals any
+    // effect gate, so the first Seat's seal cannot delay another Seat's
+    // unavailable verdict.
+    let mut pending: Vec<RetirePending> = Vec::with_capacity(withdrawn.len());
+    for work in withdrawn {
+        let (write_port_closed_at, write_port_unknown_at) = match work.seat.gate.as_ref() {
+            Some(gate) => match gate.close_write_port_without_wait() {
+                WritePortClose::Closed { at } => (Some(at), None),
+                WritePortClose::Busy { at } => (None, Some(at)),
+            },
+            None => (None, Some(Instant::now())),
+        };
+        pending.push(RetirePending {
+            seat: work.seat,
+            runtime: work.runtime,
+            accepted_at: work.accepted_at,
+            unavailable_at: work.unavailable_at,
+            write_port_closed_at,
+            write_port_unknown_at,
+            quarantined: work.quarantined,
+        });
+    }
+    let mut cleanup: Vec<(RetirePending, usize)> = Vec::with_capacity(pending.len());
+    for mut work in pending {
+        let engine_quarantined_at = try_quarantine_engine(&work.seat.engine).then(Instant::now);
+        let isolation_at = work
+            .write_port_closed_at
+            .or(work.write_port_unknown_at)
+            .unwrap_or_else(Instant::now);
+        let quarantined_at = engine_quarantined_at.unwrap_or(isolation_at);
+        let quarantined = work.quarantined || work.write_port_unknown_at.is_some();
+        let index = retired.len();
+        retired.push(RetiredSeat {
+            seat_id: work.seat.seat_id,
+            system_seat: work.seat.system_seat.clone(),
+            seat_path: work.seat.seat_path.clone(),
+            domain: work.seat.domain.clone(),
+            quarantined,
+            accepted_at: work.accepted_at,
+            unavailable_at: work.unavailable_at,
+            quarantined_at,
+            engine_quarantined_at,
+            lock_free_isolation: engine_quarantined_at.is_none(),
+            write_port_closed_at: work.write_port_closed_at,
+            write_port_unknown_at: work.write_port_unknown_at,
+            scanout_stopped: false,
+            engine: work.seat.engine.clone(),
+            session: work.seat.session.clone(),
+            anchor: work.seat.anchor.take(),
+            trusted_record: work.seat.trusted_record.take(),
+        });
+        cleanup.push((work, index));
+    }
+    // Cleanup is bounded by the same acceptance deadline and runs only after
+    // the entire batch has its observable isolation conclusion.
+    for (mut work, index) in cleanup {
+        let scanout_stopped = if retired[index].trusted_record.is_some() {
+            seal_and_stop_scanout(&retired[index].engine, deadline)
+        } else {
+            false
+        };
+        retired[index].scanout_stopped = scanout_stopped;
+        work.seat.seal_and_close();
+        if let Some(mut seat_runtime) = work.runtime.take() {
+            seat_runtime.stop();
+        }
+        work.seat.shutdown();
+        let release_settled = work
+            .seat
+            .session
+            .lock()
+            .expect("managed session")
+            .release_settled();
+        let copies_settled = work
+            .seat
+            .engine
+            .try_lock()
+            .map(|guard| guard.copies_settled())
+            .unwrap_or(false);
+        let _ = cleanup_retired_record(
+            runtime,
+            retired[index].trusted_record.as_ref(),
+            LocalReconcileFacts {
+                device_shares_settled: Some(release_settled),
+                copies_settled: Some(copies_settled),
+                scanout: Some(if scanout_stopped {
+                    ScanoutSettlement::Stopped
+                } else {
+                    ScanoutSettlement::Unproven
+                }),
+                write_port_unknown: retired[index].write_port_unknown_at.is_some(),
+            },
+        );
+    }
+}
+
+/// Quarantine a group of affected or stale Seats under one acceptance
+/// deadline, keeping their sealed ledgers for reconciliation.
+fn quarantine_running_seats<I>(
+    supervisor: &mut SeatSupervisor,
+    running: &mut BTreeMap<u64, RunningSeat>,
+    domains: &mut BTreeMap<String, BTreeSet<u64>>,
+    retired: &mut Vec<RetiredSeat>,
+    seat_ids: I,
+    runtime: Option<&ManagedRuntimeContext>,
+    accepted_at: Instant,
+) where
+    I: IntoIterator<Item = u64>,
+{
+    retire_running_seats(
+        supervisor,
+        running,
+        domains,
+        retired,
+        seat_ids,
+        runtime,
+        accepted_at,
+        true,
+    );
+}
+
+fn cleanup_retired_record(
+    runtime: Option<&ManagedRuntimeContext>,
+    record: Option<&TrustedStartupRecord>,
+    local: LocalReconcileFacts,
+) -> ReconcileOutcome {
+    if local.write_port_unknown {
+        return ReconcileOutcome::Quarantine;
+    }
+    match (runtime, record) {
+        (Some(runtime), Some(record)) => match (runtime.store, runtime.systemd) {
+            (Some(store), Some(systemd)) => finalize_trusted_record(
+                runtime.config,
+                store,
+                systemd.as_ref(),
+                runtime.logind_address,
+                runtime.registry,
+                record,
+                local,
+            ),
+            _ => ReconcileOutcome::Quarantine,
+        },
+        _ => ReconcileOutcome::Quarantine,
+    }
+}
+
+fn finalize_running_seat_records(
+    ctx: &ManagedRuntimeContext,
+    running: &mut BTreeMap<u64, RunningSeat>,
+) {
+    for seat in running.values_mut() {
+        seat.close_and_shutdown();
+        if let Some(record) = &seat.trusted_record {
+            let copies_settled = seat
+                .engine
+                .try_lock()
+                .map(|guard| guard.copies_settled())
+                .unwrap_or(false);
+            let _ = cleanup_retired_record(
+                Some(ctx),
+                Some(record),
+                LocalReconcileFacts {
+                    device_shares_settled: Some(seat.local_release_settled),
+                    copies_settled: Some(copies_settled),
+                    scanout: Some(if seat.local_scanout_stopped {
+                        ScanoutSettlement::Stopped
+                    } else {
+                        ScanoutSettlement::Unproven
+                    }),
+                    write_port_unknown: false,
+                },
+            );
+        }
+    }
+}
+
 fn connect_managed_logind(
     logind_address: Option<&str>,
     timeout: Duration,
@@ -3122,13 +4130,22 @@ mod tests {
     use crate::display_manager::{
         DisplayCommandQueue, DisplayManager, DisplayManagerConfig, DisplayOutput,
     };
+    use crate::managed_session::tests::{accepted_anchor, plan, session_fixture, FakeLogind};
+    use crate::multi_seat::tests::{start_runtime, stub_backend};
     use crate::server::TrustedInputQueue;
     use seatloom_core::credential::CredentialSigner;
-    use seatloom_core::{EngineConfig, ManualClock, StaticProcessVerifier};
+    use seatloom_core::{
+        BackendDecision, BackendError, BackendFrame, DeviceEvent, EngineConfig, FirstFrameProof,
+        HeadlessBackend, InputKind, InputPayload, IssueRequest, LoginGrant, ManualClock,
+        PresentationBackend, RouteDecision, RouteFacts, RouteTarget, ScanoutStopEvidence,
+        StaticProcessVerifier, SystemClock, SystemLayer,
+    };
+    use seatloom_sdk::{Client, ConnectOptions, EventKind};
     use std::collections::HashMap;
     use std::collections::VecDeque;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{mpsc, Condvar};
     use std::thread;
 
     struct FakeSystemd {
@@ -3676,6 +4693,2424 @@ mod tests {
             ]
         });
         DeploymentConfig::parse(&body.to_string()).expect("deployment config")
+    }
+
+    const SEAT_PATH: &str = "/org/freedesktop/login1/seat/seat-a";
+
+    fn open_session(
+        seat: &str,
+        device_plan: &SeatDevicePlan,
+    ) -> (FakeLogind, Arc<Mutex<ManagedSeatSession>>) {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let session = session_fixture("c1", seat, SEAT_PATH, uid);
+        let authority = FakeLogind::new(":1.7", session, SEAT_PATH);
+        let anchor = accepted_anchor("c1", seat, uid);
+        let opened = ManagedSeatSession::open(Arc::new(authority.clone()), &anchor, device_plan)
+            .expect("open managed session");
+        (authority, Arc::new(Mutex::new(opened)))
+    }
+
+    fn runtime_context<'a>(
+        config: &'a DeploymentConfig,
+        outputs: &'a [OutputConfig],
+        registry: &'a Arc<Mutex<StartupRegistry>>,
+        clock: &'a Arc<SystemClock>,
+    ) -> ManagedRuntimeContext<'a> {
+        ManagedRuntimeContext {
+            config,
+            config_path: Path::new("/etc/seatloom/deployment.json"),
+            total_seats: config.seats.len(),
+            outputs,
+            producer_socket: Path::new("/run/seatloom/runtime/producer.sock"),
+            control_socket: Path::new("/run/seatloom/runtime/control.sock"),
+            authority_uid: nix::unistd::Uid::effective().as_raw(),
+            auth: &None,
+            session_launcher: &None,
+            session_args: &[],
+            clock,
+            registry,
+            logind_address: None,
+            authority_seats: None,
+            store: None,
+            systemd: None,
+        }
+    }
+
+    fn lifecycle_probe(
+        owner: &'static str,
+        seats: Arc<Mutex<Vec<(String, String)>>>,
+    ) -> Arc<AuthoritySeatsProbe> {
+        Arc::new(move || {
+            Ok((
+                owner.to_string(),
+                seats.lock().expect("lifecycle seats").clone(),
+            ))
+        })
+    }
+
+    fn running_seat(
+        runtime: &SeatRuntime,
+        session: Arc<Mutex<ManagedSeatSession>>,
+        domain: &str,
+    ) -> RunningSeat {
+        RunningSeat {
+            seat_id: 1,
+            system_seat: "seat-a".to_string(),
+            seat_path: SEAT_PATH.to_string(),
+            domain: domain.to_string(),
+            engine: runtime.engine(),
+            gate: runtime.gate(),
+            session,
+            anchor: None,
+            worker: None,
+            input_worker: None,
+            input_stop: Arc::new(AtomicBool::new(false)),
+            trusted_record: None,
+            local_scanout_stopped: false,
+            local_release_settled: false,
+        }
+    }
+
+    fn connect_desktop_producer(runtime: &SeatRuntime) -> Client {
+        let own_pid = std::process::id();
+        let own_start_time = crate::proc::process_start_time(own_pid).expect("start time");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let credential = {
+            let engine = runtime.engine();
+            let mut engine = engine.lock().expect("engine");
+            if engine.system().state() == SeatState::Checking {
+                engine.display_manager_ready(true, true);
+            }
+            engine
+                .grant_login(LoginGrant {
+                    login_instance: 1,
+                    login_generation: 1,
+                    domain: 1,
+                    seat: runtime.seat_id(),
+                    uid: own_uid,
+                    authorized_outputs: None,
+                })
+                .expect("grant login");
+            assert_eq!(
+                engine.system().state(),
+                SeatState::Preparing,
+                "the granted login must prepare the seat"
+            );
+            engine
+                .issue_credential(IssueRequest {
+                    login_instance: 1,
+                    login_generation: 1,
+                    process_pid: own_pid,
+                    process_start_time: own_start_time,
+                    role: 1,
+                    purpose: 1,
+                    domain: 1,
+                    seat: runtime.seat_id(),
+                })
+                .expect("producer credential")
+        };
+        runtime.set_input_enabled(true);
+        let client = Client::connect(ConnectOptions::new(runtime.producer_path(), credential))
+            .expect("producer connects");
+        let producer_id = client.producer().producer_id;
+        let engine = runtime.engine();
+        let mut engine = engine.lock().expect("engine");
+        let step = engine.system_mut().first_frame_presented(
+            FirstFrameProof::current(true, true, true, true, true),
+            RouteFacts {
+                domain: 1,
+                producer_id,
+                authorization_generation: 1,
+            },
+        );
+        assert_eq!(
+            step.state,
+            SeatState::Desktop,
+            "the proven first frame must open the ordinary producer route"
+        );
+        drop(engine);
+        client
+    }
+
+    fn input_key_event() -> DeviceEvent {
+        DeviceEvent::Input {
+            device_id: 77,
+            kind: InputKind::Keyboard,
+            payload: Some(InputPayload::Key {
+                code: 30,
+                pressed: true,
+            }),
+        }
+    }
+
+    fn next_input_event(client: &Client, timeout: Duration) -> Option<EventKind> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match client.next_event(Some(remaining)) {
+                Ok(event) if matches!(event.kind, EventKind::Input { .. }) => {
+                    return Some(event.kind)
+                }
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    struct ProbeStopBackend {
+        inner: HeadlessBackend,
+        socket: PathBuf,
+        observed: Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+        generation: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl PresentationBackend for ProbeStopBackend {
+        fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
+            self.inner.submit(frame, storage)
+        }
+
+        fn submit_system(
+            &mut self,
+            output_id: u64,
+            output_generation: u32,
+            layers: &[SystemLayer],
+        ) -> BackendDecision {
+            self.inner
+                .submit_system(output_id, output_generation, layers)
+        }
+
+        fn stop_scanout(
+            &mut self,
+            output_id: u64,
+            output_generation: u32,
+        ) -> Result<ScanoutStopEvidence, BackendError> {
+            use std::io::Write;
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
+                let request = serde_json::json!({
+                    "op": "seat_status",
+                    "seat_id": 1,
+                    "seat_generation": self.generation.load(Ordering::SeqCst),
+                });
+                let body = serde_json::to_vec(&request).expect("request");
+                crate::control::write_frame(&mut stream, &body).expect("write frame");
+                let _ = stream.flush();
+                if let Ok(Some(reply)) = crate::control::read_frame(&mut stream) {
+                    let response: crate::control::ControlResponse =
+                        serde_json::from_slice(&reply).expect("response");
+                    self.observed
+                        .lock()
+                        .expect("observed")
+                        .push(format!("{response:?}"));
+                }
+            } else {
+                self.observed
+                    .lock()
+                    .expect("observed")
+                    .push("connect-failed".to_string());
+            }
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            Ok(ScanoutStopEvidence {
+                output_id,
+                output_generation,
+                crtc_id: 1,
+                crtc_active: false,
+                planes: Vec::new(),
+                observed_at_ns: 1,
+            })
+        }
+
+        fn set_session_enabled(&mut self, _enabled: bool) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    struct BlockingStopBackend {
+        inner: HeadlessBackend,
+        entered: mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl PresentationBackend for BlockingStopBackend {
+        fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
+            self.inner.submit(frame, storage)
+        }
+
+        fn submit_system(
+            &mut self,
+            output_id: u64,
+            output_generation: u32,
+            layers: &[SystemLayer],
+        ) -> BackendDecision {
+            self.inner
+                .submit_system(output_id, output_generation, layers)
+        }
+
+        fn stop_scanout(
+            &mut self,
+            output_id: u64,
+            output_generation: u32,
+        ) -> Result<ScanoutStopEvidence, BackendError> {
+            let _ = self.entered.send(());
+            let (lock, cvar) = &*self.release;
+            let mut released = lock.lock().expect("stop release lock");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*released && Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, _) = cvar
+                    .wait_timeout(released, remaining)
+                    .expect("stop release wait");
+                released = next;
+            }
+            Ok(ScanoutStopEvidence {
+                output_id,
+                output_generation,
+                crtc_id: 1,
+                crtc_active: false,
+                planes: Vec::new(),
+                observed_at_ns: 1,
+            })
+        }
+
+        fn set_session_enabled(&mut self, _enabled: bool) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    fn public_control_response(
+        socket: &Path,
+        seat_id: u64,
+        seat_generation: u32,
+    ) -> crate::control::ControlResponse {
+        use std::io::Write;
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(socket).expect("connect public control");
+        let request = serde_json::json!({
+            "op": "seat_status",
+            "seat_id": seat_id,
+            "seat_generation": seat_generation,
+        });
+        let body = serde_json::to_vec(&request).expect("request");
+        crate::control::write_frame(&mut stream, &body).expect("write frame");
+        let _ = stream.flush();
+        let reply = crate::control::read_frame(&mut stream)
+            .expect("read frame")
+            .expect("control reply");
+        serde_json::from_slice(&reply).expect("control response")
+    }
+
+    #[test]
+    fn seat_lifecycle_binds_authority_object_and_keeps_the_retired_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            dir.path().join("control.sock"),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        running.insert(1u64, running_seat(&runtime, session.clone(), "gpu-0"));
+        supervisor.add(runtime);
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-0".to_string(), BTreeSet::from([1u64]));
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let listed = Arc::new(Mutex::new(vec![(
+            "seat-a".to_string(),
+            SEAT_PATH.to_string(),
+        )]));
+        let probe = lifecycle_probe(":1.7", listed.clone());
+        let mut context = runtime_context(&config, &outputs, &registry, &clock);
+        context.authority_seats = Some(&probe);
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let mut next_seat_id = 2u64;
+        // A duplicate SeatNew for the same exact object is a no-op.
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::SeatNew {
+                sender: Some(":1.7".to_string()),
+                manager_path: crate::logind::LOGIND_MANAGER_PATH.to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+        );
+        assert!(supervisor.seat(1).is_some());
+        assert_eq!(running.len(), 1);
+
+        // A SeatRemoved from another sender or another object path is ignored.
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::SeatRemoved {
+                sender: Some(":1.99".to_string()),
+                manager_path: crate::logind::LOGIND_MANAGER_PATH.to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+        );
+        assert!(supervisor.seat(1).is_some());
+        assert_eq!(running.len(), 1);
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::SeatRemoved {
+                sender: Some(":1.7".to_string()),
+                manager_path: crate::logind::LOGIND_MANAGER_PATH.to_string(),
+                seat_path: "/org/freedesktop/login1/seat/stale".to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+        );
+        assert!(supervisor.seat(1).is_some());
+        assert!(retired.is_empty());
+
+        // While the current authority still lists the Seat object, the
+        // removal signal is not confirmed and changes nothing.
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::SeatRemoved {
+                sender: Some(":1.7".to_string()),
+                manager_path: crate::logind::LOGIND_MANAGER_PATH.to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+        );
+        assert!(supervisor.seat(1).is_some());
+
+        // Once the authority no longer lists that Seat object, retirement
+        // seals the Seat, removes its route and retains the old ledger.
+        listed.lock().expect("listed").clear();
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::SeatRemoved {
+                sender: Some(":1.7".to_string()),
+                manager_path: crate::logind::LOGIND_MANAGER_PATH.to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+        );
+        assert!(running.is_empty());
+        assert!(supervisor.seat(1).is_none());
+        assert!(domains
+            .get("gpu-0")
+            .is_some_and(|members| members.is_empty()));
+        assert!(session.lock().expect("session").is_closed());
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].seat_id, 1);
+        assert!(!retired[0].quarantined);
+        assert!(retired[0]
+            .engine
+            .lock()
+            .expect("engine")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+    }
+
+    #[test]
+    fn shared_group_is_quarantined_without_touching_an_independent_seat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend_a, _) = stub_backend();
+        let (backend_b, _) = stub_backend();
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (_auth_a, session_a) = open_session("seat-a", &plan());
+        let (_auth_b, session_b) = open_session("seat-b", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            dir.path().join("control.sock"),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-shared");
+        seat_a.seat_id = 1;
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-shared".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+
+        retire_running_seats(
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            [1u64],
+            None,
+            Instant::now(),
+            true,
+        );
+
+        assert!(supervisor.seat(1).is_none());
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(retired
+            .iter()
+            .any(|seat| seat.seat_id == 1 && seat.quarantined));
+        assert!(supervisor.seat(2).is_some());
+        assert!(!session_b.lock().expect("session b").is_closed());
+        assert!(domains.get("gpu-b").is_some_and(|set| set.contains(&2)));
+    }
+
+    #[test]
+    fn resubscription_reconciles_a_missed_seat_removal_against_the_current_authority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            dir.path().join("control.sock"),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        running.insert(1u64, running_seat(&runtime, session.clone(), "gpu-0"));
+        supervisor.add(runtime);
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-0".to_string(), BTreeSet::from([1u64]));
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let listed = Arc::new(Mutex::new(vec![(
+            "seat-a".to_string(),
+            SEAT_PATH.to_string(),
+        )]));
+        let probe = lifecycle_probe(":1.7", listed.clone());
+        let mut context = runtime_context(&config, &outputs, &registry, &clock);
+        context.authority_seats = Some(&probe);
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let mut next_seat_id = 2u64;
+        // The signal carrying the removal was lost while the subscription was
+        // down; re-subscribing reconciles against the current directory.
+        listed.lock().expect("listed").clear();
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::Resubscribed,
+        );
+        assert!(running.is_empty(), "the gap removal must retire the Seat");
+        assert!(supervisor.seat(1).is_none());
+        assert!(retired.iter().any(|seat| seat.seat_id == 1));
+        assert!(session.lock().expect("session").is_closed());
+        assert!(retired[0]
+            .engine
+            .lock()
+            .expect("engine")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+    }
+
+    #[test]
+    fn retirement_withdraws_the_public_route_before_a_blocked_stop_and_isolates_in_budget() {
+        let (dir, store) = test_store();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let socket = dir.path().join("public.sock");
+        let generation = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let backend: Box<dyn PresentationBackend> = Box::new(ProbeStopBackend {
+            inner: HeadlessBackend::new(Arc::new(SystemClock)),
+            socket: socket.clone(),
+            observed: observed.clone(),
+            delay: Duration::from_secs(2),
+            generation: generation.clone(),
+        });
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let generation_b = runtime_b
+            .engine()
+            .lock()
+            .expect("engine b")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        generation.store(
+            runtime
+                .engine()
+                .lock()
+                .expect("engine")
+                .system()
+                .lifecycle()
+                .seat_generation(),
+            Ordering::SeqCst,
+        );
+        let (_authority, session) = open_session("seat-a", &plan());
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let mut supervisor =
+            SeatSupervisor::new(socket.clone(), nix::unistd::Uid::effective().as_raw());
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let unit_instance = "seatloom-session-anchor@seat\\x2da.service";
+        let record = supervised_record(unit_instance, 1, 1, 2, 2);
+        store.commit_and_read_back(&record).expect("commit record");
+        let mut seat = running_seat(&runtime, session.clone(), "gpu-0");
+        seat.trusted_record = Some(record);
+        running.insert(1u64, seat);
+        supervisor.add(runtime);
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        running.insert(2u64, seat_b);
+        supervisor.add(runtime_b);
+        let engine = running.get(&1).expect("running seat").engine.clone();
+        let engine_b = running
+            .get(&2)
+            .expect("the independent seat")
+            .engine
+            .clone();
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-0".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let listed = Arc::new(Mutex::new(vec![(
+            "seat-b".to_string(),
+            "/org/freedesktop/login1/seat/seat-b".to_string(),
+        )]));
+        let probe = lifecycle_probe(":1.7", listed);
+        let mut context = runtime_context(&config, &outputs, &registry, &clock);
+        context.authority_seats = Some(&probe);
+        let systemd: Arc<dyn SystemdManager> = Arc::new(FakeSystemd::new());
+        context.store = Some(&store);
+        context.systemd = Some(&systemd);
+        let mut next_seat_id = 3u64;
+        let accepted_at = Instant::now();
+        handle_seat_lifecycle(
+            &context,
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            &mut next_seat_id,
+            SeatLifecycleEvent::SeatRemoved {
+                sender: Some(":1.7".to_string()),
+                manager_path: crate::logind::LOGIND_MANAGER_PATH.to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+        );
+        let elapsed = accepted_at.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "a blocked stop-scanout must not stretch the 500 ms isolation budget: {elapsed:?}"
+        );
+        let retired_seat = retired.first().expect("retired seat");
+        assert!(retired_seat.accepted_at >= accepted_at);
+        assert!(retired_seat.unavailable_at >= retired_seat.accepted_at);
+        assert!(
+            retired_seat.quarantined_at
+                <= retired_seat.accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+            "isolation must be observable inside the accepted 500 ms budget"
+        );
+        assert!(retired_seat.engine_quarantined_at.is_some());
+        assert!(!retired_seat.scanout_stopped);
+        assert!(retired_seat.lock_free_isolation == retired_seat.engine_quarantined_at.is_none());
+        let seen = observed.lock().expect("observed").clone();
+        assert!(
+            seen.iter().any(|response| response.contains("unavailable")),
+            "the old public route must be unavailable before the stop proof: {seen:?}"
+        );
+        assert!(engine
+            .lock()
+            .expect("engine")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+        assert_eq!(
+            engine.lock().expect("engine").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(session.lock().expect("session").is_closed());
+        assert!(
+            store.read(unit_instance).expect("read").is_some(),
+            "the unsettled record must be retained, not deleted during retirement"
+        );
+        // An independent Seat keeps its route and authority unchanged.
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_some());
+        assert!(!session_b.lock().expect("session b").is_closed());
+        assert_ne!(
+            engine_b.lock().expect("engine b").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(!engine_b
+            .lock()
+            .expect("engine b")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+        let response = supervisor.route_control(serde_json::json!({
+            "op": "seat_status",
+            "seat_id": 2,
+            "seat_generation": generation_b,
+        }));
+        assert!(
+            !format!("{response:?}").contains("unavailable"),
+            "the independent seat must remain queryable: {response:?}"
+        );
+        supervisor.stop();
+    }
+
+    #[test]
+    fn same_batch_removal_isolates_every_seat_before_a_blocked_cleanup() {
+        let (dir, store) = test_store();
+        let public_socket = dir.path().join("public.sock");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let backend_a: Box<dyn PresentationBackend> = Box::new(BlockingStopBackend {
+            inner: HeadlessBackend::new(Arc::new(SystemClock)),
+            entered: entered_tx,
+            release: release.clone(),
+        });
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (backend_c, _) = stub_backend();
+        let runtime_c = start_runtime(dir.path(), 3, "seat-c", backend_c, false, false);
+        let (_auth_a, session_a) = open_session("seat-a", &plan());
+        let (_auth_b, session_b) = open_session("seat-b", &plan());
+        let (_auth_c, session_c) = open_session("seat-c", &plan());
+        let engine_a = runtime_a.engine();
+        let engine_b = runtime_b.engine();
+        let engine_c = runtime_c.engine();
+        let gate_b = runtime_b.gate().expect("seat b gate");
+        let gate_c = runtime_c.gate().expect("seat c gate");
+        let generation_b = engine_b
+            .lock()
+            .expect("engine b")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let generation_c = engine_c
+            .lock()
+            .expect("engine c")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let unit_a = "seatloom-session-anchor@seat\\x2da.service";
+        let unit_b = "seatloom-session-anchor@seat\\x2db.service";
+        let record_a = supervised_record(unit_a, 1, 1, 2, 2);
+        let record_b = supervised_record(unit_b, 1, 1, 2, 2);
+        store
+            .commit_and_read_back(&record_a)
+            .expect("commit record a");
+        store
+            .commit_and_read_back(&record_b)
+            .expect("commit record b");
+        let mut supervisor = SeatSupervisor::new(
+            public_socket.clone(),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-a");
+        seat_a.seat_id = 1;
+        seat_a.system_seat = "seat-a".to_string();
+        seat_a.seat_path = SEAT_PATH.to_string();
+        seat_a.trusted_record = Some(record_a);
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        seat_b.trusted_record = Some(record_b);
+        let mut seat_c = running_seat(&runtime_c, session_c.clone(), "gpu-c");
+        seat_c.seat_id = 3;
+        seat_c.system_seat = "seat-c".to_string();
+        seat_c.seat_path = "/org/freedesktop/login1/seat/seat-c".to_string();
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        running.insert(3, seat_c);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        supervisor.add(runtime_c);
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-a".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        domains.insert("gpu-c".to_string(), BTreeSet::from([3u64]));
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let listed = Arc::new(Mutex::new(vec![(
+            "seat-c".to_string(),
+            "/org/freedesktop/login1/seat/seat-c".to_string(),
+        )]));
+        let probe = lifecycle_probe(":1.7", listed);
+        let mut context = runtime_context(&config, &outputs, &registry, &clock);
+        context.authority_seats = Some(&probe);
+        let systemd: Arc<dyn SystemdManager> = Arc::new(FakeSystemd::new());
+        context.store = Some(&store);
+        context.systemd = Some(&systemd);
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let mut next_seat_id = 4u64;
+        let accepted_at = Instant::now();
+        thread::scope(|scope| {
+            let lifecycle = scope.spawn(|| {
+                handle_seat_lifecycle(
+                    &context,
+                    &mut supervisor,
+                    &mut running,
+                    &mut domains,
+                    &mut retired,
+                    &mut next_seat_id,
+                    SeatLifecycleEvent::Resubscribed,
+                );
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first removed Seat must reach the blocked stop-scanout");
+            // Seat A's cleanup is held open here. Seat B must already be
+            // withdrawn and isolated instead of waiting behind Seat A.
+            let response_b = public_control_response(&public_socket, 2, generation_b);
+            assert!(
+                format!("{response_b:?}").contains("unavailable"),
+                "the second removed Seat route must be withdrawn before the first stops: {response_b:?}"
+            );
+            assert!(
+                gate_b.effect_latch_sealed(),
+                "the second removed Seat latch must be sealed before the first stops"
+            );
+            {
+                let engine_b = engine_b.lock().expect("engine b");
+                assert_eq!(engine_b.system().state(), SeatState::Quarantined);
+                assert!(engine_b.system().lifecycle().effects_sealed());
+            }
+            let response_c = public_control_response(&public_socket, 3, generation_c);
+            assert!(
+                !format!("{response_c:?}").contains("unavailable"),
+                "the listed seat C must remain available: {response_c:?}"
+            );
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().expect("stop release") = true;
+                cvar.notify_all();
+            }
+            lifecycle.join().expect("lifecycle completion");
+        });
+        let elapsed = accepted_at.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "the shared isolation budget must cover the whole batch: {elapsed:?}"
+        );
+        assert_eq!(retired.len(), 2, "both removed Seats must enter the ledger");
+        for seat_id in [1u64, 2u64] {
+            let seat = retired
+                .iter()
+                .find(|seat| seat.seat_id == seat_id)
+                .expect("retired seat");
+            assert!(seat.accepted_at >= accepted_at);
+            assert!(seat.unavailable_at >= seat.accepted_at);
+            assert!(
+                seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+                "seat {seat_id} route withdrawal must stay inside the shared deadline"
+            );
+            assert!(
+                seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+                "seat {seat_id} isolation must stay inside the shared deadline"
+            );
+            assert!(seat.engine_quarantined_at.is_some());
+            assert!(!seat.lock_free_isolation);
+            assert!(seat.trusted_record.is_some());
+        }
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_none());
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(session_b.lock().expect("session b").is_closed());
+        assert!(engine_a
+            .lock()
+            .expect("engine a")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+        assert!(store.read(unit_a).expect("read a").is_some());
+        assert!(store.read(unit_b).expect("read b").is_some());
+        assert!(supervisor.seat(3).is_some());
+        assert!(running.contains_key(&3));
+        assert!(!session_c.lock().expect("session c").is_closed());
+        assert!(!gate_c.effect_latch_sealed());
+        assert_ne!(
+            engine_c.lock().expect("engine c").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(!engine_c
+            .lock()
+            .expect("engine c")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn same_batch_retirement_withdraws_every_route_before_a_contended_commit_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public_socket = dir.path().join("public.sock");
+        let (backend_a, _) = stub_backend();
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (backend_c, _) = stub_backend();
+        let runtime_c = start_runtime(dir.path(), 3, "seat-c", backend_c, false, false);
+        let (_authority_a, session_a) = open_session("seat-a", &plan());
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let (_authority_c, session_c) = open_session("seat-c", &plan());
+        let engine_a = runtime_a.engine();
+        let engine_b = runtime_b.engine();
+        let engine_c = runtime_c.engine();
+        let gate_a = runtime_a.gate().expect("seat a gate");
+        let gate_b = runtime_b.gate().expect("seat b gate");
+        let gate_c = runtime_c.gate().expect("seat c gate");
+        let generation_a = engine_a
+            .lock()
+            .expect("engine a")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let generation_b = engine_b
+            .lock()
+            .expect("engine b")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let generation_c = engine_c
+            .lock()
+            .expect("engine c")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let mut supervisor = SeatSupervisor::new(
+            public_socket.clone(),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-a");
+        seat_a.seat_id = 1;
+        seat_a.system_seat = "seat-a".to_string();
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        let mut seat_c = running_seat(&runtime_c, session_c.clone(), "gpu-c");
+        seat_c.seat_id = 3;
+        seat_c.system_seat = "seat-c".to_string();
+        seat_c.seat_path = "/org/freedesktop/login1/seat/seat-c".to_string();
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        running.insert(3, seat_c);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        supervisor.add(runtime_c);
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-a".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        domains.insert("gpu-c".to_string(), BTreeSet::from([3u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let accepted_at = Instant::now();
+
+        // Hold the first removed Seat's effect-commit gate to model a commit
+        // that is already inside its effect window. Both removed routes must
+        // still become unavailable before that seal can finish.
+        let mut both_withdrawn = false;
+        let mut listed_available = false;
+        let commit_gate = gate_a.lock_effect_commit();
+        thread::scope(|scope| {
+            let retirement = scope.spawn(|| {
+                retire_running_seats(
+                    &mut supervisor,
+                    &mut running,
+                    &mut domains,
+                    &mut retired,
+                    [1u64, 2u64],
+                    None,
+                    accepted_at,
+                    false,
+                );
+            });
+            let poll_deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < poll_deadline {
+                let first = public_control_response(&public_socket, 1, generation_a);
+                let second = public_control_response(&public_socket, 2, generation_b);
+                if format!("{first:?}").contains("unavailable")
+                    && format!("{second:?}").contains("unavailable")
+                {
+                    both_withdrawn = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let listed = public_control_response(&public_socket, 3, generation_c);
+            listed_available = !format!("{listed:?}").contains("unavailable");
+            drop(commit_gate);
+            retirement.join().expect("batch retirement");
+        });
+        assert!(
+            both_withdrawn,
+            "both removed routes must be withdrawn before the first gate seal finishes"
+        );
+        assert!(
+            listed_available,
+            "the listed seat C must remain available while others retire"
+        );
+
+        assert!(
+            accepted_at.elapsed() < Duration::from_millis(900),
+            "the shared isolation budget must cover the whole batch: {:?}",
+            accepted_at.elapsed()
+        );
+        assert_eq!(retired.len(), 2, "both removed Seats must enter the ledger");
+        for seat_id in [1u64, 2u64] {
+            let seat = retired
+                .iter()
+                .find(|seat| seat.seat_id == seat_id)
+                .expect("retired seat");
+            assert!(seat.unavailable_at >= seat.accepted_at);
+            assert!(
+                seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+                "seat {seat_id} route withdrawal must stay inside the shared deadline"
+            );
+            assert!(
+                seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+                "seat {seat_id} isolation must stay inside the shared deadline"
+            );
+            assert!(seat.engine_quarantined_at.is_some());
+            assert!(!seat.lock_free_isolation);
+        }
+        assert!(gate_a.effect_latch_sealed());
+        assert!(gate_b.effect_latch_sealed());
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_none());
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(session_b.lock().expect("session b").is_closed());
+        assert_eq!(
+            engine_a.lock().expect("engine a").system().state(),
+            SeatState::Quarantined
+        );
+        assert_eq!(
+            engine_b.lock().expect("engine b").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(supervisor.seat(3).is_some());
+        assert!(running.contains_key(&3));
+        assert!(!session_c.lock().expect("session c").is_closed());
+        assert!(!gate_c.effect_latch_sealed());
+        assert_ne!(
+            engine_c.lock().expect("engine c").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(!engine_c
+            .lock()
+            .expect("engine c")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn same_batch_retirement_isolates_every_seat_while_the_commit_gate_outlasts_the_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public_socket = dir.path().join("public.sock");
+        let (backend_a, _) = stub_backend();
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (backend_c, _) = stub_backend();
+        let runtime_c = start_runtime(dir.path(), 3, "seat-c", backend_c, false, false);
+        let (_authority_a, session_a) = open_session("seat-a", &plan());
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let (_authority_c, session_c) = open_session("seat-c", &plan());
+        let engine_a = runtime_a.engine();
+        let engine_b = runtime_b.engine();
+        let engine_c = runtime_c.engine();
+        let gate_a = runtime_a.gate().expect("seat a gate");
+        let gate_b = runtime_b.gate().expect("seat b gate");
+        let gate_c = runtime_c.gate().expect("seat c gate");
+        let generation_a = engine_a
+            .lock()
+            .expect("engine a")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let generation_b = engine_b
+            .lock()
+            .expect("engine b")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let generation_c = engine_c
+            .lock()
+            .expect("engine c")
+            .system()
+            .lifecycle()
+            .seat_generation();
+        let mut supervisor = SeatSupervisor::new(
+            public_socket.clone(),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-a");
+        seat_a.seat_id = 1;
+        seat_a.system_seat = "seat-a".to_string();
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        let mut seat_c = running_seat(&runtime_c, session_c.clone(), "gpu-c");
+        seat_c.seat_id = 3;
+        seat_c.system_seat = "seat-c".to_string();
+        seat_c.seat_path = "/org/freedesktop/login1/seat/seat-c".to_string();
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        running.insert(3, seat_c);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        supervisor.add(runtime_c);
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-a".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        domains.insert("gpu-c".to_string(), BTreeSet::from([3u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let accepted_at = Instant::now();
+        let budget_deadline = accepted_at + MISSING_PROOF_ISOLATION_BUDGET;
+        let commit_gate = gate_a.lock_effect_commit();
+
+        let mut isolation_observed_at = None;
+        let mut routes_removed = false;
+        let mut listed_available = false;
+        let mut listed_unchanged = false;
+        thread::scope(|scope| {
+            let retirement = scope.spawn(|| {
+                retire_running_seats(
+                    &mut supervisor,
+                    &mut running,
+                    &mut domains,
+                    &mut retired,
+                    [1u64, 2u64],
+                    None,
+                    accepted_at,
+                    false,
+                );
+            });
+            while Instant::now() < budget_deadline {
+                let sealed_a = gate_a.force_sealed() && gate_a.effect_latch_sealed();
+                let sealed_b = gate_b.force_sealed() && gate_b.effect_latch_sealed();
+                let engine_a_sealed = engine_a
+                    .try_lock()
+                    .map(|guard| {
+                        guard.system().state() == SeatState::Quarantined
+                            && guard.system().lifecycle().effects_sealed()
+                    })
+                    .unwrap_or(false);
+                let engine_b_sealed = engine_b
+                    .try_lock()
+                    .map(|guard| {
+                        guard.system().state() == SeatState::Quarantined
+                            && guard.system().lifecycle().effects_sealed()
+                    })
+                    .unwrap_or(false);
+                if sealed_a && sealed_b && engine_a_sealed && engine_b_sealed {
+                    isolation_observed_at = Some(Instant::now());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Keep the first removed Seat's commit gate held across the whole
+            // budget. Both removed Seats are already isolated, old commits
+            // observe the sealed gate when they acquire it, and the listed
+            // third Seat stays completely unchanged.
+            while Instant::now() < budget_deadline + Duration::from_millis(50) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            routes_removed = [(1u64, generation_a), (2u64, generation_b)]
+                .into_iter()
+                .all(|(seat_id, generation)| {
+                    let response = public_control_response(&public_socket, seat_id, generation);
+                    format!("{response:?}").contains("unavailable")
+                });
+            let listed = public_control_response(&public_socket, 3, generation_c);
+            listed_available = !format!("{listed:?}").contains("unavailable");
+            let listed_engine_unchanged = {
+                let guard = engine_c.lock().expect("engine c");
+                guard.system().state() != SeatState::Quarantined
+                    && !guard.system().lifecycle().effects_sealed()
+            };
+            listed_unchanged = !gate_c.force_sealed()
+                && !gate_c.effect_latch_sealed()
+                && !session_c.lock().expect("session c").is_closed()
+                && listed_engine_unchanged;
+            drop(commit_gate);
+            retirement.join().expect("batch retirement");
+        });
+        let observed_at = isolation_observed_at.expect(
+            "both removed Seats must publish a fail-closed isolation verdict inside the shared budget",
+        );
+        assert!(
+            observed_at <= budget_deadline,
+            "isolation must not wait behind the held commit gate: {observed_at:?} > {budget_deadline:?}"
+        );
+        assert!(routes_removed, "both removed routes must be unavailable");
+        assert!(listed_available, "the listed Seat C must remain available");
+        assert!(
+            listed_unchanged,
+            "the listed Seat C must remain unchanged while the first Seat's commit gate is held"
+        );
+
+        // After the contention releases, an old connection that acquires the
+        // same commit gate still observes a sealed effect gate.
+        {
+            let _commit = gate_a.lock_effect_commit();
+            assert!(
+                gate_a.force_sealed() || gate_a.effect_latch_sealed(),
+                "an old connection acquiring the commit gate must observe the seal"
+            );
+        }
+        assert!(gate_a.effect_latch_sealed());
+        assert!(gate_b.effect_latch_sealed());
+        assert!(gate_a.force_sealed());
+        assert!(gate_b.force_sealed());
+        assert_eq!(retired.len(), 2, "both removed Seats must enter the ledger");
+        for seat_id in [1u64, 2u64] {
+            let seat = retired
+                .iter()
+                .find(|seat| seat.seat_id == seat_id)
+                .expect("retired seat");
+            assert!(seat.unavailable_at >= seat.accepted_at);
+            assert!(
+                seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+                "seat {seat_id} route withdrawal must stay inside the shared deadline"
+            );
+            assert!(
+                seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+                "seat {seat_id} isolation must stay inside the shared deadline"
+            );
+            assert!(seat.engine_quarantined_at.is_some());
+            assert!(!seat.lock_free_isolation);
+        }
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_none());
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(session_b.lock().expect("session b").is_closed());
+        assert_eq!(
+            engine_a.lock().expect("engine a").system().state(),
+            SeatState::Quarantined
+        );
+        assert_eq!(
+            engine_b.lock().expect("engine b").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(supervisor.seat(3).is_some());
+        assert!(running.contains_key(&3));
+        assert!(!session_c.lock().expect("session c").is_closed());
+        assert!(!gate_c.effect_latch_sealed());
+        assert!(!gate_c.force_sealed());
+        assert_ne!(
+            engine_c.lock().expect("engine c").system().state(),
+            SeatState::Quarantined
+        );
+        assert!(!engine_c
+            .lock()
+            .expect("engine c")
+            .system()
+            .lifecycle()
+            .effects_sealed());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn retirement_publish_gate_blocks_old_producer_and_trusted_publish_after_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public_socket = dir.path().join("public.sock");
+        let (backend_a, _) = stub_backend();
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (backend_c, _) = stub_backend();
+        let runtime_c = start_runtime(dir.path(), 3, "seat-c", backend_c, false, false);
+
+        let gate_a = runtime_a.gate().expect("seat a gate");
+        let sink_a = runtime_a.input_sink();
+        let generation_a = runtime_a.generation();
+        let producer_client = connect_desktop_producer(&runtime_a);
+
+        let engine_b = runtime_b.engine();
+        let gate_b = runtime_b.gate().expect("seat b gate");
+        let sink_b = runtime_b.input_sink();
+        let trusted_b = runtime_b.trusted_input();
+        let generation_b = runtime_b.generation();
+        {
+            let mut engine = engine_b.lock().expect("engine b");
+            if engine.system().state() == SeatState::Checking {
+                engine.display_manager_ready(true, true);
+            }
+            if engine.system().state() == SeatState::Greeter
+                && engine.system().trusted_challenge().is_none()
+            {
+                let _ = engine.begin_authentication();
+            }
+            assert!(
+                matches!(
+                    engine.system().state(),
+                    SeatState::Greeter | SeatState::Authenticating | SeatState::Locked
+                ),
+                "seat B must own a trusted challenge route"
+            );
+            assert!(
+                engine.system().trusted_challenge().is_some(),
+                "seat B must expose a trusted challenge"
+            );
+        }
+
+        let engine_c = runtime_c.engine();
+        let gate_c = runtime_c.gate().expect("seat c gate");
+        let generation_c = runtime_c.generation();
+
+        assert!(sink_a
+            .deliver(1, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        assert!(matches!(
+            sink_a
+                .deliver(1, &input_key_event())
+                .expect("producer baseline"),
+            RouteDecision::Routed(RouteTarget::DomainProducer { .. })
+        ));
+        assert!(
+            next_input_event(&producer_client, Duration::from_secs(2)).is_some(),
+            "baseline input must reach the live producer"
+        );
+        assert!(sink_b
+            .deliver(2, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        assert!(matches!(
+            sink_b
+                .deliver(2, &input_key_event())
+                .expect("trusted baseline"),
+            RouteDecision::Routed(RouteTarget::TrustedChallenge { .. })
+        ));
+        assert_eq!(trusted_b.lock().expect("trusted b").len(), 1);
+        trusted_b.lock().expect("trusted b").clear();
+
+        let (_authority_a, session_a) = open_session("seat-a", &plan());
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let (_authority_c, session_c) = open_session("seat-c", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            public_socket.clone(),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-a");
+        seat_a.seat_id = 1;
+        seat_a.system_seat = "seat-a".to_string();
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        let mut seat_c = running_seat(&runtime_c, session_c.clone(), "gpu-c");
+        seat_c.seat_id = 3;
+        seat_c.system_seat = "seat-c".to_string();
+        seat_c.seat_path = "/org/freedesktop/login1/seat/seat-c".to_string();
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        running.insert(3, seat_c);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        supervisor.add(runtime_c);
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-a".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        domains.insert("gpu-c".to_string(), BTreeSet::from([3u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+
+        let install_after_check =
+            |gate: &Arc<StartGate>,
+             entered: mpsc::Sender<()>,
+             release: Arc<(Mutex<bool>, Condvar)>| {
+                gate.set_after_publish_check(move || {
+                    let _ = entered.send(());
+                    let (lock, cvar) = &*release;
+                    let mut released = lock.lock().expect("release lock");
+                    while !*released {
+                        released = cvar.wait(released).expect("release wait");
+                    }
+                });
+            };
+
+        // Write-first ordering: work that passed the publish check before the
+        // seal writes as a prior effect and is settled by the old ledger.
+        {
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            install_after_check(&gate_a, entered_tx.clone(), release.clone());
+            install_after_check(&gate_b, entered_tx, release.clone());
+            let parked_a = sink_a.clone();
+            let parked_b = sink_b.clone();
+            let delivery_a = thread::spawn(move || parked_a.deliver(1, &input_key_event()));
+            let delivery_b = thread::spawn(move || parked_b.deliver(2, &input_key_event()));
+            for _ in 0..2 {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("both production commits must pause after the publish check");
+            }
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().expect("release lock") = true;
+                cvar.notify_all();
+            }
+            assert!(matches!(
+                delivery_a.join().expect("delivery a"),
+                Some(RouteDecision::Routed(RouteTarget::DomainProducer { .. }))
+            ));
+            assert!(matches!(
+                delivery_b.join().expect("delivery b"),
+                Some(RouteDecision::Routed(RouteTarget::TrustedChallenge { .. }))
+            ));
+            assert!(
+                next_input_event(&producer_client, Duration::from_secs(2)).is_some(),
+                "a write that won before the seal must settle in the old producer ledger"
+            );
+            assert_eq!(
+                trusted_b.lock().expect("trusted b").len(),
+                1,
+                "a write that won before the seal must settle in the old trusted ledger"
+            );
+            trusted_b.lock().expect("trusted b").clear();
+        }
+
+        // Seal-first ordering: both old commits pause immediately after the
+        // publish check and before any irreversible recipient write.
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        install_after_check(&gate_a, entered_tx.clone(), release.clone());
+        install_after_check(&gate_b, entered_tx, release.clone());
+        let parked_a = sink_a.clone();
+        let delivery_a = thread::spawn(move || parked_a.deliver(1, &input_key_event()));
+        let parked_b = sink_b.clone();
+        let delivery_b = thread::spawn(move || parked_b.deliver(2, &input_key_event()));
+        for _ in 0..2 {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both production commits must pause after the publish check");
+        }
+
+        let accepted_at = Instant::now();
+        let budget_deadline = accepted_at + MISSING_PROOF_ISOLATION_BUDGET;
+        let mut isolation_observed_at = None;
+        let mut decision_a = None;
+        let mut decision_b = None;
+        let mut routes_removed = false;
+        let mut third_available = false;
+        let mut third_unchanged = false;
+        thread::scope(|scope| {
+            let retirement = scope.spawn(|| {
+                retire_running_seats(
+                    &mut supervisor,
+                    &mut running,
+                    &mut domains,
+                    &mut retired,
+                    [1u64, 2u64],
+                    None,
+                    accepted_at,
+                    false,
+                );
+            });
+            while Instant::now() < budget_deadline {
+                if gate_a.force_sealed()
+                    && gate_a.effect_latch_sealed()
+                    && gate_b.force_sealed()
+                    && gate_b.effect_latch_sealed()
+                {
+                    isolation_observed_at = Some(Instant::now());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Keep both production commits past the shared isolation deadline.
+            while Instant::now() < budget_deadline + Duration::from_millis(50) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            routes_removed = [(1u64, generation_a), (2u64, generation_b)]
+                .into_iter()
+                .all(|(seat_id, generation)| {
+                    let response = public_control_response(&public_socket, seat_id, generation);
+                    format!("{response:?}").contains("unavailable")
+                });
+            let listed = public_control_response(&public_socket, 3, generation_c);
+            third_available = !format!("{listed:?}").contains("unavailable");
+            third_unchanged = !gate_c.force_sealed()
+                && !gate_c.effect_latch_sealed()
+                && !session_c.lock().expect("session c").is_closed()
+                && {
+                    let engine = engine_c.lock().expect("engine c");
+                    engine.system().state() != SeatState::Quarantined
+                        && !engine.system().lifecycle().effects_sealed()
+                };
+
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().expect("release lock") = true;
+                cvar.notify_all();
+            }
+            decision_a = Some(delivery_a.join().expect("delivery a"));
+            decision_b = Some(delivery_b.join().expect("delivery b"));
+            retirement.join().expect("retirement");
+        });
+        let observed_at = isolation_observed_at.expect(
+            "both removed seats must publish an isolation verdict inside the shared budget",
+        );
+        assert!(observed_at <= budget_deadline);
+        assert!(routes_removed, "both removed routes must be unavailable");
+        assert!(
+            third_available,
+            "the third listed seat must remain available"
+        );
+        assert!(
+            third_unchanged,
+            "the third listed seat must remain unchanged"
+        );
+        assert!(
+            next_input_event(&producer_client, Duration::from_millis(250)).is_none(),
+            "released old work must deliver no producer input"
+        );
+        assert!(
+            trusted_b.lock().expect("trusted b").is_empty(),
+            "released old work must deliver no trusted input"
+        );
+        assert!(matches!(
+            decision_a.expect("delivery a result"),
+            Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed))
+        ));
+        assert!(matches!(
+            decision_b.expect("delivery b result"),
+            Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed))
+        ));
+
+        assert_eq!(retired.len(), 2);
+        for seat_id in [1u64, 2u64] {
+            let seat = retired
+                .iter()
+                .find(|seat| seat.seat_id == seat_id)
+                .expect("retired seat");
+            assert!(seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET);
+            assert!(seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET);
+            assert!(seat.lock_free_isolation);
+            assert!(seat.engine_quarantined_at.is_none());
+        }
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_none());
+        assert!(supervisor.seat(3).is_some());
+        assert!(running.contains_key(&3));
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(session_b.lock().expect("session b").is_closed());
+        assert!(!session_c.lock().expect("session c").is_closed());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn same_batch_retirement_seals_the_real_socket_writer_before_old_work_sends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public_socket = dir.path().join("public.sock");
+        let (backend_a, _) = stub_backend();
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (backend_c, _) = stub_backend();
+        let runtime_c = start_runtime(dir.path(), 3, "seat-c", backend_c, false, false);
+
+        let gate_a = runtime_a.gate().expect("seat a gate");
+        let sink_a = runtime_a.input_sink();
+        let generation_a = runtime_a.generation();
+        let producer_client = connect_desktop_producer(&runtime_a);
+
+        let engine_b = runtime_b.engine();
+        let gate_b = runtime_b.gate().expect("seat b gate");
+        let sink_b = runtime_b.input_sink();
+        let trusted_b = runtime_b.trusted_input();
+        let generation_b = runtime_b.generation();
+        {
+            let mut engine = engine_b.lock().expect("engine b");
+            if engine.system().state() == SeatState::Checking {
+                engine.display_manager_ready(true, true);
+            }
+            if engine.system().state() == SeatState::Greeter
+                && engine.system().trusted_challenge().is_none()
+            {
+                let _ = engine.begin_authentication();
+            }
+            assert!(engine.system().trusted_challenge().is_some());
+        }
+        let engine_c = runtime_c.engine();
+        let gate_c = runtime_c.gate().expect("seat c gate");
+        let generation_c = runtime_c.generation();
+
+        assert!(sink_a
+            .deliver(1, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        assert!(matches!(
+            sink_a
+                .deliver(1, &input_key_event())
+                .expect("producer baseline"),
+            RouteDecision::Routed(RouteTarget::DomainProducer { .. })
+        ));
+        assert!(
+            next_input_event(&producer_client, Duration::from_secs(2)).is_some(),
+            "baseline input must reach the live producer"
+        );
+        assert!(sink_b
+            .deliver(2, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        assert!(matches!(
+            sink_b
+                .deliver(2, &input_key_event())
+                .expect("trusted baseline"),
+            RouteDecision::Routed(RouteTarget::TrustedChallenge { .. })
+        ));
+        assert_eq!(trusted_b.lock().expect("trusted b").len(), 1);
+        trusted_b.lock().expect("trusted b").clear();
+
+        let (_authority_a, session_a) = open_session("seat-a", &plan());
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let (_authority_c, session_c) = open_session("seat-c", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            public_socket.clone(),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-a");
+        seat_a.seat_id = 1;
+        seat_a.system_seat = "seat-a".to_string();
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        let mut seat_c = running_seat(&runtime_c, session_c.clone(), "gpu-c");
+        seat_c.seat_id = 3;
+        seat_c.system_seat = "seat-c".to_string();
+        seat_c.seat_path = "/org/freedesktop/login1/seat/seat-c".to_string();
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        running.insert(3, seat_c);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        supervisor.add(runtime_c);
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-a".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        domains.insert("gpu-c".to_string(), BTreeSet::from([3u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let install_before = |gate: &Arc<StartGate>,
+                              entered: mpsc::Sender<()>,
+                              release: Arc<(Mutex<bool>, Condvar)>| {
+            gate.set_before_write_port(move || {
+                let _ = entered.send(());
+                let (lock, cvar) = &*release;
+                let mut released = lock.lock().expect("release lock");
+                while !*released {
+                    released = cvar.wait(released).expect("release wait");
+                }
+            });
+        };
+        install_before(&gate_a, entered_tx.clone(), release.clone());
+        install_before(&gate_b, entered_tx, release.clone());
+        let parked_a = sink_a.clone();
+        let delivery_a = thread::spawn(move || parked_a.deliver(1, &input_key_event()));
+        let parked_b = sink_b.clone();
+        let delivery_b = thread::spawn(move || parked_b.deliver(2, &input_key_event()));
+        for _ in 0..2 {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both writers must pause after preparation and before taking the gate");
+        }
+
+        let accepted_at = Instant::now();
+        let budget_deadline = accepted_at + MISSING_PROOF_ISOLATION_BUDGET;
+        // Hold the old effect-commit gate so retirement reaches the socket
+        // cleanup wait instead of closing the live producer socket first. The
+        // writer under test is already past preparation, so this isolates the
+        // real write-port decision from socket teardown.
+        let commit_guard_a = gate_a.lock_effect_commit();
+        let mut isolation_observed_at = None;
+        let mut decision_a = None;
+        let mut decision_b = None;
+        let mut producer_input_after_release = None;
+        let mut routes_removed = false;
+        let mut third_available = false;
+        let mut third_unchanged = false;
+        thread::scope(|scope| {
+            let retirement = scope.spawn(|| {
+                retire_running_seats(
+                    &mut supervisor,
+                    &mut running,
+                    &mut domains,
+                    &mut retired,
+                    [1u64, 2u64],
+                    None,
+                    accepted_at,
+                    false,
+                );
+            });
+            while Instant::now() < budget_deadline {
+                if gate_a.force_sealed()
+                    && gate_a.effect_latch_sealed()
+                    && gate_b.force_sealed()
+                    && gate_b.effect_latch_sealed()
+                {
+                    isolation_observed_at = Some(Instant::now());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            while Instant::now() < budget_deadline + Duration::from_millis(50) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            routes_removed = [(1u64, generation_a), (2u64, generation_b)]
+                .into_iter()
+                .all(|(seat_id, generation)| {
+                    let response = public_control_response(&public_socket, seat_id, generation);
+                    format!("{response:?}").contains("unavailable")
+                });
+            let listed = public_control_response(&public_socket, 3, generation_c);
+            third_available = !format!("{listed:?}").contains("unavailable");
+            third_unchanged = !gate_c.force_sealed()
+                && !gate_c.effect_latch_sealed()
+                && !session_c.lock().expect("session c").is_closed()
+                && {
+                    let engine = engine_c.lock().expect("engine c");
+                    engine.system().state() != SeatState::Quarantined
+                        && !engine.system().lifecycle().effects_sealed()
+                };
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().expect("release lock") = true;
+                cvar.notify_all();
+            }
+            decision_a = Some(delivery_a.join().expect("delivery a"));
+            decision_b = Some(delivery_b.join().expect("delivery b"));
+            producer_input_after_release =
+                next_input_event(&producer_client, Duration::from_millis(250));
+            drop(commit_guard_a);
+            retirement.join().expect("retirement");
+        });
+        let observed_at = isolation_observed_at.expect(
+            "both removed seats must publish an isolation verdict inside the shared budget",
+        );
+        assert!(observed_at <= budget_deadline);
+        assert!(routes_removed, "both removed routes must be unavailable");
+        assert!(
+            third_available,
+            "the third listed seat must remain available"
+        );
+        assert!(
+            third_unchanged,
+            "the third listed seat must remain unchanged"
+        );
+        assert!(
+            producer_input_after_release.is_none(),
+            "a seal that won the real write-port gate must not sendmsg"
+        );
+        assert!(
+            trusted_b.lock().expect("trusted b").is_empty(),
+            "a seal that won the real write-port gate must publish no trusted input"
+        );
+        assert!(matches!(
+            decision_a.expect("delivery a result"),
+            Some(RouteDecision::Routed(RouteTarget::DomainProducer { .. }))
+        ));
+        assert!(matches!(
+            decision_b.expect("delivery b result"),
+            Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed))
+        ));
+
+        assert_eq!(retired.len(), 2);
+        for seat_id in [1u64, 2u64] {
+            let seat = retired
+                .iter()
+                .find(|seat| seat.seat_id == seat_id)
+                .expect("retired seat");
+            assert!(seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET);
+            assert!(seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET);
+            assert!(
+                seat.write_port_closed_at.is_some(),
+                "seat {seat_id} must record the real write-port gate closed"
+            );
+            assert!(seat
+                .write_port_closed_at
+                .is_some_and(|at| at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET));
+            assert!(seat.write_port_unknown_at.is_none());
+        }
+        let seat_b = retired
+            .iter()
+            .find(|seat| seat.seat_id == 2)
+            .expect("retired seat b");
+        assert!(seat_b.lock_free_isolation);
+        assert!(seat_b.engine_quarantined_at.is_none());
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_none());
+        assert!(supervisor.seat(3).is_some());
+        assert!(running.contains_key(&3));
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(session_b.lock().expect("session b").is_closed());
+        assert!(!session_c.lock().expect("session c").is_closed());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn same_batch_retirement_records_unknown_write_port_and_late_old_work_without_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public_socket = dir.path().join("public.sock");
+        let (backend_a, _) = stub_backend();
+        let runtime_a = start_runtime(dir.path(), 1, "seat-a", backend_a, false, false);
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (backend_c, _) = stub_backend();
+        let runtime_c = start_runtime(dir.path(), 3, "seat-c", backend_c, false, false);
+
+        let gate_a = runtime_a.gate().expect("seat a gate");
+        let sink_a = runtime_a.input_sink();
+        let generation_a = runtime_a.generation();
+        let producer_client = connect_desktop_producer(&runtime_a);
+
+        let engine_b = runtime_b.engine();
+        let gate_b = runtime_b.gate().expect("seat b gate");
+        let sink_b = runtime_b.input_sink();
+        let trusted_b = runtime_b.trusted_input();
+        let generation_b = runtime_b.generation();
+        {
+            let mut engine = engine_b.lock().expect("engine b");
+            if engine.system().state() == SeatState::Checking {
+                engine.display_manager_ready(true, true);
+            }
+            if engine.system().state() == SeatState::Greeter
+                && engine.system().trusted_challenge().is_none()
+            {
+                let _ = engine.begin_authentication();
+            }
+            assert!(engine.system().trusted_challenge().is_some());
+        }
+        let engine_c = runtime_c.engine();
+        let gate_c = runtime_c.gate().expect("seat c gate");
+        let generation_c = runtime_c.generation();
+
+        assert!(sink_a
+            .deliver(1, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        assert!(matches!(
+            sink_a
+                .deliver(1, &input_key_event())
+                .expect("producer baseline"),
+            RouteDecision::Routed(RouteTarget::DomainProducer { .. })
+        ));
+        assert!(next_input_event(&producer_client, Duration::from_secs(2)).is_some());
+        assert!(sink_b
+            .deliver(2, &DeviceEvent::Added { device_id: 77 })
+            .is_none());
+        assert!(matches!(
+            sink_b
+                .deliver(2, &input_key_event())
+                .expect("trusted baseline"),
+            RouteDecision::Routed(RouteTarget::TrustedChallenge { .. })
+        ));
+        assert_eq!(trusted_b.lock().expect("trusted b").len(), 1);
+        trusted_b.lock().expect("trusted b").clear();
+
+        let (_authority_a, session_a) = open_session("seat-a", &plan());
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let (_authority_c, session_c) = open_session("seat-c", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            public_socket.clone(),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat_a = running_seat(&runtime_a, session_a.clone(), "gpu-a");
+        seat_a.seat_id = 1;
+        seat_a.system_seat = "seat-a".to_string();
+        let mut seat_b = running_seat(&runtime_b, session_b.clone(), "gpu-b");
+        seat_b.seat_id = 2;
+        seat_b.system_seat = "seat-b".to_string();
+        seat_b.seat_path = "/org/freedesktop/login1/seat/seat-b".to_string();
+        let mut seat_c = running_seat(&runtime_c, session_c.clone(), "gpu-c");
+        seat_c.seat_id = 3;
+        seat_c.system_seat = "seat-c".to_string();
+        seat_c.seat_path = "/org/freedesktop/login1/seat/seat-c".to_string();
+        running.insert(1, seat_a);
+        running.insert(2, seat_b);
+        running.insert(3, seat_c);
+        supervisor.add(runtime_a);
+        supervisor.add(runtime_b);
+        supervisor.add(runtime_c);
+        supervisor.start_public_control().expect("public control");
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-a".to_string(), BTreeSet::from([1u64]));
+        domains.insert("gpu-b".to_string(), BTreeSet::from([2u64]));
+        domains.insert("gpu-c".to_string(), BTreeSet::from([3u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let install_after_check =
+            |gate: &Arc<StartGate>,
+             entered: mpsc::Sender<()>,
+             release: Arc<(Mutex<bool>, Condvar)>| {
+                gate.set_after_write_port_check(move || {
+                    let _ = entered.send(());
+                    let (lock, cvar) = &*release;
+                    let mut released = lock.lock().expect("release lock");
+                    while !*released {
+                        released = cvar.wait(released).expect("release wait");
+                    }
+                });
+            };
+        install_after_check(&gate_a, entered_tx.clone(), release.clone());
+        install_after_check(&gate_b, entered_tx, release.clone());
+        let parked_a = sink_a.clone();
+        let delivery_a = thread::spawn(move || parked_a.deliver(1, &input_key_event()));
+        let parked_b = sink_b.clone();
+        let delivery_b = thread::spawn(move || parked_b.deliver(2, &input_key_event()));
+        for _ in 0..2 {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both writers must hold their real write-port gate after the check");
+        }
+
+        let accepted_at = Instant::now();
+        let budget_deadline = accepted_at + MISSING_PROOF_ISOLATION_BUDGET;
+        let mut isolation_observed_at = None;
+        let mut decision_a = None;
+        let mut decision_b = None;
+        let mut routes_removed = false;
+        let mut third_available = false;
+        let mut third_unchanged = false;
+        thread::scope(|scope| {
+            let retirement = scope.spawn(|| {
+                retire_running_seats(
+                    &mut supervisor,
+                    &mut running,
+                    &mut domains,
+                    &mut retired,
+                    [1u64, 2u64],
+                    None,
+                    accepted_at,
+                    false,
+                );
+            });
+            while Instant::now() < budget_deadline {
+                if gate_a.force_sealed()
+                    && gate_a.effect_latch_sealed()
+                    && gate_b.force_sealed()
+                    && gate_b.effect_latch_sealed()
+                {
+                    isolation_observed_at = Some(Instant::now());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            while Instant::now() < budget_deadline + Duration::from_millis(50) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            routes_removed = [(1u64, generation_a), (2u64, generation_b)]
+                .into_iter()
+                .all(|(seat_id, generation)| {
+                    let response = public_control_response(&public_socket, seat_id, generation);
+                    format!("{response:?}").contains("unavailable")
+                });
+            let listed = public_control_response(&public_socket, 3, generation_c);
+            third_available = !format!("{listed:?}").contains("unavailable");
+            third_unchanged = !gate_c.force_sealed()
+                && !gate_c.effect_latch_sealed()
+                && !session_c.lock().expect("session c").is_closed()
+                && {
+                    let engine = engine_c.lock().expect("engine c");
+                    engine.system().state() != SeatState::Quarantined
+                        && !engine.system().lifecycle().effects_sealed()
+                };
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().expect("release lock") = true;
+                cvar.notify_all();
+            }
+            decision_a = Some(delivery_a.join().expect("delivery a"));
+            decision_b = Some(delivery_b.join().expect("delivery b"));
+            retirement.join().expect("retirement");
+        });
+        let observed_at = isolation_observed_at.expect(
+            "both removed seats must publish an isolation verdict inside the shared budget",
+        );
+        assert!(observed_at <= budget_deadline);
+        assert!(routes_removed, "both removed routes must be unavailable");
+        assert!(
+            third_available,
+            "the third listed seat must remain available"
+        );
+        assert!(
+            third_unchanged,
+            "the third listed seat must remain unchanged"
+        );
+        assert!(
+            next_input_event(&producer_client, Duration::from_secs(2)).is_some(),
+            "the already-entered old producer write must settle once after release"
+        );
+        assert!(
+            next_input_event(&producer_client, Duration::from_millis(200)).is_none(),
+            "only the already-entered old write may settle; no new write may follow"
+        );
+        assert_eq!(
+            trusted_b.lock().expect("trusted b").len(),
+            1,
+            "the already-entered trusted commit must settle once as old work"
+        );
+        trusted_b.lock().expect("trusted b").clear();
+        assert!(matches!(
+            decision_a.expect("delivery a result"),
+            Some(RouteDecision::Routed(RouteTarget::DomainProducer { .. }))
+        ));
+        assert!(matches!(
+            decision_b.expect("delivery b result"),
+            Some(RouteDecision::Routed(RouteTarget::TrustedChallenge { .. }))
+        ));
+        assert!(gate_a.effect_latch_sealed());
+        assert!(gate_b.effect_latch_sealed());
+        assert!(matches!(
+            sink_a.deliver(1, &input_key_event()),
+            Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed))
+        ));
+        assert!(matches!(
+            sink_b.deliver(2, &input_key_event()),
+            Some(RouteDecision::Dropped(seatloom_core::DropReason::Sealed))
+        ));
+        assert!(trusted_b.lock().expect("trusted b").is_empty());
+
+        assert_eq!(retired.len(), 2);
+        for seat_id in [1u64, 2u64] {
+            let seat = retired
+                .iter()
+                .find(|seat| seat.seat_id == seat_id)
+                .expect("retired seat");
+            assert!(seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET);
+            assert!(seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET);
+            assert!(
+                seat.write_port_unknown_at.is_some(),
+                "seat {seat_id} must record an occupied write port as unknown"
+            );
+            assert!(seat
+                .write_port_unknown_at
+                .is_some_and(|at| at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET));
+            assert!(seat.write_port_closed_at.is_none());
+            assert!(
+                seat.quarantined,
+                "seat {seat_id} with an unknown write port must be quarantined"
+            );
+        }
+        let seat_b = retired
+            .iter()
+            .find(|seat| seat.seat_id == 2)
+            .expect("retired seat b");
+        assert!(seat_b.lock_free_isolation);
+        assert!(seat_b.engine_quarantined_at.is_none());
+        assert!(supervisor.seat(1).is_none());
+        assert!(supervisor.seat(2).is_none());
+        assert!(supervisor.seat(3).is_some());
+        assert!(running.contains_key(&3));
+        assert!(session_a.lock().expect("session a").is_closed());
+        assert!(session_b.lock().expect("session b").is_closed());
+        assert!(!session_c.lock().expect("session c").is_closed());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn retirement_with_unsettled_obligations_keeps_the_trusted_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            dir.path().join("control.sock"),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat = running_seat(&runtime, session.clone(), "gpu-0");
+        seat.trusted_record = Some(supervised_record(
+            "seatloom-session-anchor@seat-a.service",
+            1,
+            1,
+            2,
+            2,
+        ));
+        running.insert(1u64, seat);
+        supervisor.add(runtime);
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-0".to_string(), BTreeSet::from([1u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        retire_running_seats(
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            [1u64],
+            None,
+            Instant::now(),
+            false,
+        );
+        assert_eq!(retired.len(), 1);
+        assert!(
+            retired[0].trusted_record.is_some(),
+            "an unproven ledger settlement must retain the record for isolation"
+        );
+        assert!(session.lock().expect("session").is_closed());
+    }
+
+    #[test]
+    fn retirement_reports_lock_free_isolation_when_engine_lock_is_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let mut supervisor = SeatSupervisor::new(
+            dir.path().join("control.sock"),
+            nix::unistd::Uid::effective().as_raw(),
+        );
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let mut seat = running_seat(&runtime, session.clone(), "gpu-0");
+        seat.trusted_record = Some(supervised_record(
+            "seatloom-session-anchor@seat\\x2da.service",
+            1,
+            1,
+            2,
+            2,
+        ));
+        running.insert(1u64, seat);
+        let gate = runtime.gate().expect("seat gate");
+        supervisor.add(runtime);
+        let engine = running.get(&1).expect("running seat").engine.clone();
+        let mut domains: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        domains.insert("gpu-0".to_string(), BTreeSet::from([1u64]));
+        let mut retired: Vec<RetiredSeat> = Vec::new();
+        let guard = engine.lock().expect("hold engine lock across retirement");
+        let accepted_at = Instant::now();
+        retire_running_seats(
+            &mut supervisor,
+            &mut running,
+            &mut domains,
+            &mut retired,
+            [1u64],
+            None,
+            accepted_at,
+            false,
+        );
+        drop(guard);
+        let seat = retired.first().expect("retired seat ledger");
+        assert!(
+            seat.unavailable_at >= accepted_at
+                && seat.unavailable_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET
+        );
+        assert!(
+            seat.quarantined_at <= accepted_at + MISSING_PROOF_ISOLATION_BUDGET,
+            "the isolation verdict must be observable inside the 500 ms budget"
+        );
+        assert!(seat.lock_free_isolation);
+        assert!(seat.engine_quarantined_at.is_none());
+        assert!(
+            gate.effect_latch_sealed(),
+            "the lock-free effect latch must be the observable isolation verdict"
+        );
+        assert!(!seat.scanout_stopped);
+        assert!(seat.trusted_record.is_some());
+        assert!(session.lock().expect("session").is_closed());
+    }
+
+    #[test]
+    fn retired_unsettled_domain_keeps_later_candidates_quarantined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let context = runtime_context(&config, &outputs, &registry, &clock);
+        let now = Instant::now();
+        let retired = vec![RetiredSeat {
+            seat_id: 1,
+            system_seat: "seat-a".to_string(),
+            seat_path: SEAT_PATH.to_string(),
+            domain: "gpu-shared".to_string(),
+            quarantined: true,
+            accepted_at: now,
+            unavailable_at: now,
+            quarantined_at: now,
+            engine_quarantined_at: Some(now),
+            lock_free_isolation: false,
+            write_port_closed_at: Some(now),
+            write_port_unknown_at: None,
+            scanout_stopped: false,
+            engine: runtime.engine(),
+            session,
+            anchor: None,
+            trusted_record: Some(supervised_record(
+                "seatloom-session-anchor@seat\\x2da.service",
+                1,
+                1,
+                2,
+                2,
+            )),
+        }];
+        let mut running: BTreeMap<u64, RunningSeat> = BTreeMap::new();
+        let shared = candidate_shared_domains(&context, 3, "gpu-shared", &running, &retired);
+        assert!(
+            shared.contains(&3),
+            "a candidate reusing an unsettled retired domain must be isolated"
+        );
+        let independent =
+            candidate_shared_domains(&context, 3, "gpu-independent", &running, &retired);
+        assert!(
+            independent.is_empty(),
+            "an independently proven domain is unaffected by the unsettled ledger"
+        );
+        let (backend_b, _) = stub_backend();
+        let runtime_b = start_runtime(dir.path(), 2, "seat-b", backend_b, false, false);
+        let (_authority_b, session_b) = open_session("seat-b", &plan());
+        let mut seat_b = running_seat(&runtime_b, session_b, "gpu-shared");
+        seat_b.seat_id = 2;
+        running.insert(2, seat_b);
+        let shared = candidate_shared_domains(&context, 3, "gpu-shared", &running, &retired);
+        assert!(shared.contains(&2) && shared.contains(&3));
+    }
+
+    #[test]
+    fn retired_unknown_write_port_keeps_later_candidates_quarantined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let context = runtime_context(&config, &outputs, &registry, &clock);
+        let now = Instant::now();
+        let retired = vec![RetiredSeat {
+            seat_id: 1,
+            system_seat: "seat-a".to_string(),
+            seat_path: SEAT_PATH.to_string(),
+            domain: "gpu-shared".to_string(),
+            quarantined: false,
+            accepted_at: now,
+            unavailable_at: now,
+            quarantined_at: now,
+            engine_quarantined_at: None,
+            lock_free_isolation: true,
+            write_port_closed_at: None,
+            write_port_unknown_at: Some(now),
+            scanout_stopped: false,
+            engine: runtime.engine(),
+            session,
+            anchor: None,
+            trusted_record: None,
+        }];
+        let shared =
+            candidate_shared_domains(&context, 3, "gpu-shared", &BTreeMap::new(), &retired);
+        assert!(
+            shared.contains(&3),
+            "an unknown in-flight write port is unsettled, not a closed old ledger"
+        );
+        let independent =
+            candidate_shared_domains(&context, 3, "gpu-independent", &BTreeMap::new(), &retired);
+        assert!(independent.is_empty());
+    }
+
+    #[test]
+    fn retired_store_error_keeps_later_candidates_quarantined() {
+        let (dir, store) = test_store();
+        let (backend, _) = stub_backend();
+        let runtime = start_runtime(dir.path(), 1, "seat-a", backend, false, false);
+        let (_authority, session) = open_session("seat-a", &plan());
+        let config = test_config();
+        let outputs = [OutputConfig::standard("primary", 640, 480)];
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_secs(5),
+        )));
+        let clock = Arc::new(SystemClock);
+        let mut context = runtime_context(&config, &outputs, &registry, &clock);
+        context.store = Some(&store);
+        let unit_instance = "seatloom-session-anchor@seat\\x2da.service";
+        let record = supervised_record(unit_instance, 1, 1, 2, 2);
+        store.commit_and_read_back(&record).expect("commit record");
+        let path = store.directory().join(format!("{unit_instance}.record"));
+        std::fs::write(&path, b"corrupt record payload").expect("corrupt record");
+        assert!(
+            store.read(unit_instance).is_err(),
+            "the corrupted record must be missing evidence"
+        );
+        let now = Instant::now();
+        let retired = vec![RetiredSeat {
+            seat_id: 1,
+            system_seat: "seat-a".to_string(),
+            seat_path: SEAT_PATH.to_string(),
+            domain: "gpu-shared".to_string(),
+            quarantined: false,
+            accepted_at: now,
+            unavailable_at: now,
+            quarantined_at: now,
+            engine_quarantined_at: Some(now),
+            lock_free_isolation: false,
+            write_port_closed_at: Some(now),
+            write_port_unknown_at: None,
+            scanout_stopped: false,
+            engine: runtime.engine(),
+            session,
+            anchor: None,
+            trusted_record: Some(record),
+        }];
+        let shared =
+            candidate_shared_domains(&context, 3, "gpu-shared", &BTreeMap::new(), &retired);
+        assert!(
+            shared.contains(&3),
+            "a store read error is missing evidence, not a clean ledger"
+        );
+    }
+
+    #[test]
+    fn lifecycle_watcher_bridges_only_seat_signals() {
+        let (lifecycle_tx, lifecycle_rx) = mpsc::channel::<SeatLifecycleEvent>();
+
+        bridge_lifecycle_event(
+            LogindEvent::SeatNew {
+                sender: Some(":1.7".to_string()),
+                manager_path: "/org/freedesktop/login1".to_string(),
+                seat_path: "/org/freedesktop/login1/seat/seat-b".to_string(),
+                seat_name: "seat-b".to_string(),
+            },
+            &lifecycle_tx,
+        );
+        assert_eq!(
+            lifecycle_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("SeatNew bridged"),
+            SeatLifecycleEvent::SeatNew {
+                sender: Some(":1.7".to_string()),
+                manager_path: "/org/freedesktop/login1".to_string(),
+                seat_path: "/org/freedesktop/login1/seat/seat-b".to_string(),
+                seat_name: "seat-b".to_string(),
+            }
+        );
+
+        bridge_lifecycle_event(
+            LogindEvent::SeatRemoved {
+                sender: Some(":1.99".to_string()),
+                manager_path: "/org/freedesktop/login1".to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            },
+            &lifecycle_tx,
+        );
+        assert_eq!(
+            lifecycle_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("SeatRemoved bridged"),
+            SeatLifecycleEvent::SeatRemoved {
+                sender: Some(":1.99".to_string()),
+                manager_path: "/org/freedesktop/login1".to_string(),
+                seat_path: SEAT_PATH.to_string(),
+                seat_name: "seat-a".to_string(),
+            }
+        );
+
+        // Authorization happens in the authority-bound receiver, so the
+        // bridge must not invent or filter lifecycle signals.
+        bridge_lifecycle_event(
+            LogindEvent::OwnerChanged {
+                new_owner: Some(":1.7".to_string()),
+                old_owner: None,
+            },
+            &lifecycle_tx,
+        );
+        assert!(lifecycle_rx
+            .recv_timeout(Duration::from_millis(80))
+            .is_err());
+    }
+
+    #[test]
+    fn lifecycle_watcher_survives_with_no_connected_seats() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel();
+        let watcher = spawn_lifecycle_watcher(
+            Some("unix:path=/nonexistent/seatloom-lifecycle-watcher.sock".to_string()),
+            Duration::from_millis(50),
+            tx,
+            stop.clone(),
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !watcher.is_finished(),
+            "the authority-bound lifecycle watcher must keep retrying even with zero proven Seats"
+        );
+        stop.store(true, Ordering::SeqCst);
+        watcher.join().expect("watcher stops cleanly");
     }
 
     fn spawn_sleeper() -> std::process::Child {
