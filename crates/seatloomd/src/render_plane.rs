@@ -974,7 +974,7 @@ impl RenderPlane {
         let key = Self::profile_key(gpu, api, descriptor);
         let queue_depth = self.queue.unsettled_count(domain);
         self.profiles
-            .admit_at(&key, now, queue_depth, submit.desired_present_time_ns, None)
+            .admit_submission(&key, now, submit.desired_present_time_ns, queue_depth, None)
             .map_err(|err| {
                 let detail = if err == AdmissionError::MissingProfile {
                     self.profile_rejections

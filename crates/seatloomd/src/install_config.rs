@@ -252,6 +252,7 @@ pub fn migrate_deployment_config(
 ) -> Result<DeploymentInitOutcome, String> {
     let config = verify_deployment_config(path)?;
     let migrated = migrate_existing_deployment(path, &config, requested_seats)?;
+    sync_trusted_records(path)?;
     Ok(DeploymentInitOutcome {
         path: path.to_path_buf(),
         created: false,
@@ -259,6 +260,13 @@ pub fn migrate_deployment_config(
         generation: config.generation,
         seats: config.seats.len(),
     })
+}
+
+fn sync_trusted_records(path: &Path) -> Result<(), String> {
+    let state_root = crate::config_records::state_root_for_config(path);
+    crate::config_records::sync_config_records_for_path(path, &state_root)
+        .map(|_| ())
+        .map_err(|err| format!("sync trusted config records: {err}"))
 }
 
 pub fn verify_deployment_config(path: &Path) -> Result<DeploymentConfig, String> {
@@ -502,6 +510,7 @@ pub fn write_initial_deployment(
             }
         }
         let migrated = migrate_existing_deployment(&options.path, &config, &options.seats)?;
+        sync_trusted_records(&options.path)?;
         return Ok(DeploymentInitOutcome {
             path: options.path.clone(),
             created: false,
@@ -643,6 +652,7 @@ pub fn write_initial_deployment(
         &options.service_account,
     )?;
     let config = verify_deployment_config(&options.path)?;
+    sync_trusted_records(&options.path)?;
     Ok(DeploymentInitOutcome {
         path: options.path.clone(),
         created: true,

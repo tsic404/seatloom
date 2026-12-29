@@ -6,11 +6,15 @@
 //! the service manager to grant logins, issue one-time credentials and revoke
 //! domains.
 
+pub mod account_authority;
+pub mod account_history;
+pub mod account_store;
 pub mod anchor;
 pub mod anchor_start;
 pub mod authority;
 pub mod cleanup;
 pub mod composition;
+pub mod config_records;
 pub mod control;
 pub mod deployment;
 pub mod display_manager;

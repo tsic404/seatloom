@@ -823,6 +823,32 @@ impl DeviceProfileTable {
         self.admit_at(key, ready_ns, queue_depth, None, claimed_cost_ns)
     }
 
+    /// Admit a producer submission using a time base relative to its frame
+    /// target. `ready_ns` is elapsed time within the target period, never the
+    /// process uptime carried by the monotonic clock. An immediate submission
+    /// without a present-time hint starts a fresh period at offset zero. A
+    /// present-time hint is an absolute target instant: submission phase is
+    /// the period offset remaining before that target, and a target already
+    /// in the past is a deadline miss.
+    pub fn admit_submission(
+        &self,
+        key: &ProfileKey,
+        now_ns: u64,
+        desired_present_time_ns: Option<u64>,
+        queue_depth: u32,
+        claimed_cost_ns: Option<u64>,
+    ) -> Result<Admission, AdmissionError> {
+        let profile = self.validated_profile(key)?;
+        let ready_ns = match desired_present_time_ns {
+            None => 0,
+            Some(target_ns) if target_ns > now_ns => {
+                profile.target_ns.saturating_sub(target_ns - now_ns)
+            }
+            Some(_) => profile.target_ns,
+        };
+        self.admit_at(key, ready_ns, queue_depth, None, claimed_cost_ns)
+    }
+
     /// Validate one target against the same profile row, replacing only the
     /// profile's nominal refresh target with a per-frame target.
     pub fn admit_at(
@@ -834,22 +860,7 @@ impl DeviceProfileTable {
         claimed_cost_ns: Option<u64>,
     ) -> Result<Admission, AdmissionError> {
         let _ = claimed_cost_ns;
-        let profile = self
-            .profiles
-            .get(key)
-            .ok_or(AdmissionError::MissingProfile)?;
-        if profile.profile_version == 0 {
-            return Err(AdmissionError::MissingProfileVersion);
-        }
-        if profile.evidence_digest.is_empty() || profile.validated_at_ns == 0 {
-            return Err(AdmissionError::MissingEvidence);
-        }
-        if profile.submit_reserve_ns == 0 {
-            return Err(AdmissionError::MissingReserve);
-        }
-        if profile.verified_cost_bound_ns == 0 {
-            return Err(AdmissionError::MissingCostBound);
-        }
+        let profile = self.validated_profile(key)?;
         if queue_depth >= profile.max_queue_depth {
             return Err(AdmissionError::QueueFull);
         }
@@ -867,6 +878,26 @@ impl DeviceProfileTable {
             submit_reserve_ns: profile.submit_reserve_ns,
             cost_upper_bound_ns: profile.verified_cost_bound_ns,
         })
+    }
+
+    fn validated_profile(&self, key: &ProfileKey) -> Result<&DeviceProfile, AdmissionError> {
+        let profile = self
+            .profiles
+            .get(key)
+            .ok_or(AdmissionError::MissingProfile)?;
+        if profile.profile_version == 0 {
+            return Err(AdmissionError::MissingProfileVersion);
+        }
+        if profile.evidence_digest.is_empty() || profile.validated_at_ns == 0 {
+            return Err(AdmissionError::MissingEvidence);
+        }
+        if profile.submit_reserve_ns == 0 {
+            return Err(AdmissionError::MissingReserve);
+        }
+        if profile.verified_cost_bound_ns == 0 {
+            return Err(AdmissionError::MissingCostBound);
+        }
+        Ok(profile)
     }
 }
 
@@ -2738,6 +2769,28 @@ mod tests {
         assert_eq!(
             table.admit(&key, 1, 8, None),
             Err(AdmissionError::QueueFull)
+        );
+
+        let uptime_ns = 20_000_000_000;
+        let immediate = table
+            .admit_submission(&key, uptime_ns, None, 0, Some(1_000_000))
+            .expect("immediate frame uses a target-relative clock, not process uptime");
+        assert_eq!(immediate.latest_start_ns, 10_000_000);
+        assert!(
+            table
+                .admit_submission(&key, uptime_ns, Some(uptime_ns + 7_000_000), 0, None)
+                .is_ok(),
+            "ready 9ms into the 16ms target period is before latest start"
+        );
+        assert_eq!(
+            table.admit_submission(&key, uptime_ns, Some(uptime_ns + 4_000_000), 0, None),
+            Err(AdmissionError::DeadlineMissed),
+            "ready 12ms into the 16ms target period is past latest start"
+        );
+        assert_eq!(
+            table.admit_submission(&key, uptime_ns, Some(uptime_ns), 0, None),
+            Err(AdmissionError::DeadlineMissed),
+            "a target already in the past is a deadline miss"
         );
 
         let missing = ProfileKey {

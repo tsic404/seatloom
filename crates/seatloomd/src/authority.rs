@@ -31,7 +31,7 @@ use seatloom_core::login_session::{
 use seatloom_core::{
     AuthDecision, AuthPermit, AuthPurpose, AuthRequest, AuthStage, Authenticator, AuthorityBinding,
     AuthorityProofOutcome, PamAuthenticator, PamPending, PendingAuthentication, Secret,
-    UserIdentity,
+    UserIdentity, PAM_SESSION_RESTORE_FAILED,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +73,7 @@ pub(crate) fn monotonic_ns_at(deadline: Instant) -> u64 {
     monotonic_now_ns().saturating_add(remaining.as_nanos().min(u64::MAX as u128) as u64)
 }
 
-enum RecvOutcome {
+pub(crate) enum RecvOutcome {
     Message(Vec<u8>),
     Timeout,
     Disconnected,
@@ -81,7 +81,7 @@ enum RecvOutcome {
 
 /// Private connected `SOCK_SEQPACKET` endpoint whose peer is bound by
 /// per-message kernel credentials and a pidfd.
-struct VerifiedSeqPacket {
+pub(crate) struct VerifiedSeqPacket {
     fd: OwnedFd,
     expected_uid: u32,
     peer: Mutex<Option<Peer>>,
@@ -93,7 +93,11 @@ struct Peer {
 }
 
 impl VerifiedSeqPacket {
-    fn new(fd: OwnedFd, expected_uid: u32, expected_pid: Option<u32>) -> io::Result<Self> {
+    pub(crate) fn new(
+        fd: OwnedFd,
+        expected_uid: u32,
+        expected_pid: Option<u32>,
+    ) -> io::Result<Self> {
         setsockopt(&fd, nix::sys::socket::sockopt::PassCred, &true)
             .map_err(|err| io::Error::other(err.to_string()))?;
         let peer = match expected_pid {
@@ -126,7 +130,13 @@ impl VerifiedSeqPacket {
 
     fn poll_flags(&self, timeout: PollTimeout) -> io::Result<Option<PollFlags>> {
         let mut fds = [PollFd::new(self.fd.as_fd(), PollFlags::POLLIN)];
-        let ready = poll(&mut fds, timeout).map_err(|err| io::Error::other(err.to_string()))?;
+        let ready = loop {
+            match poll(&mut fds, timeout) {
+                Ok(ready) => break ready,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(io::Error::other(err.to_string())),
+            }
+        };
         if ready <= 0 {
             return Ok(None);
         }
@@ -177,7 +187,7 @@ impl VerifiedSeqPacket {
         Ok(())
     }
 
-    fn send(&self, body: &[u8]) -> io::Result<()> {
+    pub(crate) fn send(&self, body: &[u8]) -> io::Result<()> {
         if body.len() > MAX_MESSAGE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -188,8 +198,13 @@ impl VerifiedSeqPacket {
             return Err(io::Error::other("authority peer is not alive"));
         }
         let iov = [io::IoSlice::new(body)];
-        let sent = sendmsg::<()>(self.fd.as_raw_fd(), &iov, &[], MsgFlags::MSG_NOSIGNAL, None)
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        let sent = loop {
+            match sendmsg::<()>(self.fd.as_raw_fd(), &iov, &[], MsgFlags::MSG_NOSIGNAL, None) {
+                Ok(sent) => break sent,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(io::Error::other(err.to_string())),
+            }
+        };
         if sent != body.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -199,7 +214,7 @@ impl VerifiedSeqPacket {
         Ok(())
     }
 
-    fn recv(&self, timeout: Option<Duration>) -> io::Result<RecvOutcome> {
+    pub(crate) fn recv(&self, timeout: Option<Duration>) -> io::Result<RecvOutcome> {
         let timeout = match timeout {
             Some(duration) => {
                 PollTimeout::try_from(duration).unwrap_or(PollTimeout::from(60_000u16))
@@ -222,15 +237,17 @@ impl VerifiedSeqPacket {
         let mut cmsg_buffer = nix::cmsg_space!(nix::libc::ucred);
         let mut iov = [io::IoSliceMut::new(&mut buffer)];
         let (received, truncated, sender) = {
-            let message = match recvmsg::<()>(
-                self.fd.as_raw_fd(),
-                &mut iov,
-                Some(&mut cmsg_buffer),
-                MsgFlags::MSG_CMSG_CLOEXEC,
-            ) {
-                Ok(message) => message,
-                Err(nix::errno::Errno::EINTR) => return Ok(RecvOutcome::Timeout),
-                Err(err) => return Err(io::Error::other(err.to_string())),
+            let message = loop {
+                match recvmsg::<()>(
+                    self.fd.as_raw_fd(),
+                    &mut iov,
+                    Some(&mut cmsg_buffer),
+                    MsgFlags::MSG_CMSG_CLOEXEC,
+                ) {
+                    Ok(message) => break message,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(err) => return Err(io::Error::other(err.to_string())),
+                }
             };
             let mut sender = None;
             for cmsg in message
@@ -278,6 +295,8 @@ enum InstanceRequest {
         account: String,
         secret: Vec<u8>,
         purpose: AuthPurpose,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login_ticket: Option<String>,
     },
     PamAuthenticate {
         binding: AuthorityBinding,
@@ -348,9 +367,15 @@ enum AuthorityProofResult {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 enum AuthWireOutcome {
-    Success { identity: UserIdentity },
+    Success {
+        identity: UserIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login_ticket: Option<String>,
+    },
     Denied,
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
 }
 
 fn decode_request(body: &[u8]) -> Result<InstanceRequest, String> {
@@ -388,6 +413,13 @@ fn pam_transaction(
         .and_then(|transaction| transaction.pam_pending())
 }
 
+/// A privilege-restore failure can leave the execution instance holding euid
+/// 0; the loop must stop serving after that response instead of accepting
+/// another request.
+fn pam_open_session_break_after_response(status: i32) -> bool {
+    status == PAM_SESSION_RESTORE_FAILED
+}
+
 /// Entry point for the supervised PAM execution instance. It loads the
 /// protected config once, verifies its own service UID against the config,
 /// binds the private connection peer and serves probe/PAM requests. It never
@@ -419,6 +451,10 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
     let mut ready_view: Option<VerifiedPamView> = None;
     let mut consumed = false;
     let mut pending: Option<Box<dyn PendingAuthentication>> = None;
+    // Opaque login fact issued by the account authority for this attempt. It
+    // is recorded on PAM start and only returned with a successful outcome, so
+    // the login authority can consume it only after PAM authenticated.
+    let mut login_ticket: Option<String> = None;
     let mut session_open = false;
     let mut session_token: Option<u64> = None;
     loop {
@@ -458,6 +494,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                     })
                     .and_then(Result::ok);
                 let ok = verified.is_some();
+                login_ticket = None;
                 if ok {
                     ready = Some(binding.clone());
                     ready_view = verified;
@@ -483,6 +520,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                 account,
                 secret,
                 purpose,
+                login_ticket: requested_ticket,
             } => {
                 let failure = if account.is_empty() || account.len() > 256 || account.contains('\0')
                 {
@@ -555,6 +593,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                                             Ok(started) => {
                                                 pending = Some(started);
                                                 consumed = true;
+                                                login_ticket = requested_ticket.clone();
                                                 InstanceResponse::PamStarted
                                             }
                                             Err(err) => InstanceResponse::Error { message: err },
@@ -583,7 +622,10 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                         Some(transaction) => match transaction.authenticate() {
                             AuthDecision::Success { identity, .. } => {
                                 InstanceResponse::AuthOutcome {
-                                    outcome: AuthWireOutcome::Success { identity },
+                                    outcome: AuthWireOutcome::Success {
+                                        identity,
+                                        login_ticket: login_ticket.clone(),
+                                    },
                                 }
                             }
                             AuthDecision::Denied => {
@@ -591,6 +633,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                                 ready = None;
                                 ready_view = None;
                                 consumed = false;
+                                login_ticket = None;
                                 InstanceResponse::AuthOutcome {
                                     outcome: AuthWireOutcome::Denied,
                                 }
@@ -600,6 +643,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                                 ready = None;
                                 ready_view = None;
                                 consumed = false;
+                                login_ticket = None;
                                 InstanceResponse::AuthOutcome {
                                     outcome: AuthWireOutcome::Unavailable { reason },
                                 }
@@ -635,17 +679,20 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                 },
                 false,
             ),
-            InstanceRequest::PamOpenSession { binding } => (
-                if !transaction_binding_matches(
+            InstanceRequest::PamOpenSession { binding } => {
+                let (response, break_after_response) = if !transaction_binding_matches(
                     &ready,
                     binding,
                     consumed,
                     session_open,
                     pending.is_some(),
                 ) {
-                    InstanceResponse::Error {
-                        message: "PAM transaction is not current for this binding".to_string(),
-                    }
+                    (
+                        InstanceResponse::Error {
+                            message: "PAM transaction is not current for this binding".to_string(),
+                        },
+                        false,
+                    )
                 } else {
                     let status = pam_transaction(&mut pending)
                         .map(|transaction| transaction.open_session())
@@ -660,14 +707,17 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                     } else {
                         (Vec::new(), None)
                     };
-                    InstanceResponse::Stage {
-                        status,
-                        pam_env,
-                        session_token: token,
-                    }
-                },
-                false,
-            ),
+                    (
+                        InstanceResponse::Stage {
+                            status,
+                            pam_env,
+                            session_token: token,
+                        },
+                        pam_open_session_break_after_response(status),
+                    )
+                };
+                (response, break_after_response)
+            }
             InstanceRequest::PamDeleteCred { binding } => (
                 if !transaction_binding_matches(
                     &ready,
@@ -704,6 +754,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                     ready = None;
                     ready_view = None;
                     consumed = false;
+                    login_ticket = None;
                     session_open = false;
                     session_token = None;
                     InstanceResponse::Ended { status: ended }
@@ -740,6 +791,7 @@ pub fn run_authority_instance(fd: RawFd, deployment_config_path: &Path) -> Resul
                     ready = None;
                     ready_view = None;
                     consumed = false;
+                    login_ticket = None;
                     (response, true)
                 }
             }
@@ -939,6 +991,7 @@ struct AuthorityState {
     executable: AuthorityExecutable,
     service_uid: u32,
     pam_service: String,
+    account_authority: crate::account_authority::AccountAuthorityClient,
     proofs: Mutex<HashMap<u64, ProofEntry>>,
     secret_deliveries: AtomicUsize,
     pam_starts: AtomicUsize,
@@ -960,6 +1013,12 @@ impl ManagedAuthorityAuthenticator {
     ) -> Self {
         ManagedAuthorityAuthenticator {
             inner: Arc::new(AuthorityState {
+                account_authority: crate::account_authority::AccountAuthorityClient::new(
+                    config_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/etc/seatloom"))
+                        .join(crate::account_authority::ACCOUNT_DECLARATION_FILE),
+                ),
                 config_path,
                 executable,
                 service_uid: config.service_uid,
@@ -974,6 +1033,65 @@ impl ManagedAuthorityAuthenticator {
 
     pub fn config_path(&self) -> &Path {
         &self.inner.config_path
+    }
+
+    /// Open one login attempt with the trusted account-fact endpoint and
+    /// receive an opaque single-use ticket bound to it. The ticket creates
+    /// nothing; the endpoint consumes it only after the supervised PAM
+    /// instance reported authentication success for the same attempt.
+    fn begin_login_ticket(&self, attempt_id: u64, account: &str) -> Option<String> {
+        match self
+            .inner
+            .account_authority
+            .begin_login(attempt_id, account)
+        {
+            Ok(Some(ticket)) => Some(ticket),
+            Ok(None) => {
+                eprintln!("seatloomd: account authority refused a login ticket");
+                None
+            }
+            Err(err) => {
+                eprintln!("seatloomd: account authority login ticket unavailable: {err}");
+                None
+            }
+        }
+    }
+
+    /// Consume the authority-issued login ticket for the attempt PAM
+    /// authenticated and receive the opaque account reference. The login
+    /// authority is the only component allowed to create account identity;
+    /// failure leaves the login intact without any history fact.
+    fn confirm_login_ticket(
+        &self,
+        attempt_id: u64,
+        login_ticket: &str,
+    ) -> Option<seatloom_core::auth::LoginAccountFact> {
+        let resolved = match self
+            .inner
+            .account_authority
+            .confirm_login(attempt_id, login_ticket)
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                eprintln!("seatloomd: account authority login confirmation unavailable: {err}");
+                return None;
+            }
+        };
+        let Some((account_ref, display_name, authority_generation)) = resolved else {
+            eprintln!("seatloomd: account authority refused login confirmation");
+            return None;
+        };
+        Some(seatloom_core::auth::LoginAccountFact {
+            account_ref,
+            display_name,
+            authority_generation,
+        })
+    }
+
+    fn cancel_login_ticket(&self, login_ticket: &str) {
+        if let Err(err) = self.inner.account_authority.cancel_login(login_ticket) {
+            eprintln!("seatloomd: account authority login ticket cancellation failed: {err}");
+        }
     }
 
     /// Number of PAM starts the proven execution instance acknowledged.
@@ -1189,12 +1307,18 @@ impl Authenticator for ManagedAuthorityAuthenticator {
         }
         let purpose = request.purpose;
         let account = request.account.clone();
+        let login_ticket = if purpose == AuthPurpose::Login {
+            self.begin_login_ticket(request.attempt_id, &account)
+        } else {
+            None
+        };
         let secret = request.secret.into_bytes();
         let mut message = InstanceRequest::PamStart {
             binding: binding.clone(),
             account,
             secret,
             purpose,
+            login_ticket: login_ticket.clone(),
         };
         self.inner.secret_deliveries.fetch_add(1, Ordering::SeqCst);
         match transport.exchange(&mut message, binding.deadline_monotonic_ns, true) {
@@ -1206,21 +1330,34 @@ impl Authenticator for ManagedAuthorityAuthenticator {
                     binding,
                     attempt_id: request.attempt_id,
                     purpose,
+                    login_ticket,
                 }))
             }
             Ok(Some(InstanceResponse::Error { message })) => {
+                if let Some(ticket) = login_ticket.as_deref() {
+                    self.cancel_login_ticket(ticket);
+                }
                 self.fail_entry(request.attempt_id, &transport);
                 Err(message)
             }
             Ok(Some(_)) => {
+                if let Some(ticket) = login_ticket.as_deref() {
+                    self.cancel_login_ticket(ticket);
+                }
                 self.fail_entry(request.attempt_id, &transport);
                 Err("authority protocol returned an unexpected PAM start reply".to_string())
             }
             Ok(None) => {
+                if let Some(ticket) = login_ticket.as_deref() {
+                    self.cancel_login_ticket(ticket);
+                }
                 self.fail_entry(request.attempt_id, &transport);
                 Err("authority instance did not answer PAM start in time".to_string())
             }
             Err(err) => {
+                if let Some(ticket) = login_ticket.as_deref() {
+                    self.cancel_login_ticket(ticket);
+                }
                 self.fail_entry(request.attempt_id, &transport);
                 Err(err)
             }
@@ -1494,9 +1631,16 @@ struct RemotePending {
     binding: AuthorityBinding,
     attempt_id: u64,
     purpose: AuthPurpose,
+    login_ticket: Option<String>,
 }
 
 impl RemotePending {
+    fn cancel_login_ticket(&self) {
+        if let Some(ticket) = self.login_ticket.as_deref() {
+            self.authenticator.cancel_login_ticket(ticket);
+        }
+    }
+
     fn exchange(&self, mut request: InstanceRequest) -> Result<InstanceResponse, String> {
         self.transport
             .exchange(&mut request, self.binding.deadline_monotonic_ns, true)?
@@ -1528,23 +1672,29 @@ fn classify_pam_status(status: i32) -> AuthDecision {
 
 impl PendingAuthentication for RemotePending {
     fn finish(self: Box<Self>, permit: &mut dyn AuthPermit) -> AuthDecision {
-        let identity = match self.exchange(InstanceRequest::PamAuthenticate {
+        let (identity, returned_ticket) = match self.exchange(InstanceRequest::PamAuthenticate {
             binding: self.binding.clone(),
         }) {
             Ok(InstanceResponse::AuthOutcome { outcome }) => match outcome {
-                AuthWireOutcome::Success { identity } => identity,
+                AuthWireOutcome::Success {
+                    identity,
+                    login_ticket,
+                } => (identity, login_ticket),
                 AuthWireOutcome::Denied => {
+                    self.cancel_login_ticket();
                     self.authenticator
                         .fail_entry(self.attempt_id, &self.transport);
                     return AuthDecision::Denied;
                 }
                 AuthWireOutcome::Unavailable { reason } => {
+                    self.cancel_login_ticket();
                     self.authenticator
                         .fail_entry(self.attempt_id, &self.transport);
                     return AuthDecision::Unavailable(reason);
                 }
             },
             Ok(_) => {
+                self.cancel_login_ticket();
                 let _ = self.end(PAM_ABORT);
                 self.authenticator
                     .fail_entry(self.attempt_id, &self.transport);
@@ -1553,6 +1703,7 @@ impl PendingAuthentication for RemotePending {
                 );
             }
             Err(err) => {
+                self.cancel_login_ticket();
                 self.authenticator
                     .fail_entry(self.attempt_id, &self.transport);
                 return AuthDecision::Unavailable(err);
@@ -1571,12 +1722,14 @@ impl PendingAuthentication for RemotePending {
                 })
                 .is_some();
             if !allowed {
+                self.cancel_login_ticket();
                 let _ = self.end(PAM_ABORT);
                 self.authenticator
                     .retire_entry(self.attempt_id, &self.transport, true);
                 return AuthDecision::Unavailable("attempt is no longer current".to_string());
             }
             if ended.is_none() {
+                self.cancel_login_ticket();
                 self.authenticator
                     .retire_entry(self.attempt_id, &self.transport, true);
                 return AuthDecision::Unavailable(
@@ -1608,6 +1761,7 @@ impl PendingAuthentication for RemotePending {
         let setcred = match permitted {
             Some(status) => status,
             None => {
+                self.cancel_login_ticket();
                 let _ = self.end(PAM_ABORT);
                 self.authenticator
                     .retire_entry(self.attempt_id, &self.transport, true);
@@ -1615,6 +1769,7 @@ impl PendingAuthentication for RemotePending {
             }
         };
         if setcred != PAM_SUCCESS && setcred != PAM_IGNORE {
+            self.cancel_login_ticket();
             let _ = self.end(setcred);
             self.authenticator
                 .retire_entry(self.attempt_id, &self.transport, true);
@@ -1646,6 +1801,7 @@ impl PendingAuthentication for RemotePending {
         let opened = match permitted {
             Some(status) => status,
             None => {
+                self.cancel_login_ticket();
                 let _ = self.exchange(InstanceRequest::PamDeleteCred {
                     binding: self.binding.clone(),
                 });
@@ -1656,6 +1812,7 @@ impl PendingAuthentication for RemotePending {
             }
         };
         if opened != PAM_SUCCESS && opened != PAM_IGNORE {
+            self.cancel_login_ticket();
             let _ = self.exchange(InstanceRequest::PamDeleteCred {
                 binding: self.binding.clone(),
             });
@@ -1665,6 +1822,7 @@ impl PendingAuthentication for RemotePending {
             return classify_pam_status(opened);
         }
         let Some(token) = token else {
+            self.cancel_login_ticket();
             let _ = self.exchange(InstanceRequest::PamDeleteCred {
                 binding: self.binding.clone(),
             });
@@ -1679,6 +1837,7 @@ impl PendingAuthentication for RemotePending {
             .authenticator
             .mark_session_open(self.attempt_id, &self.binding, token)
         {
+            self.cancel_login_ticket();
             let _ = self.exchange(InstanceRequest::PamCloseSession { token });
             self.authenticator
                 .retire_entry(self.attempt_id, &self.transport, true);
@@ -1697,9 +1856,23 @@ impl PendingAuthentication for RemotePending {
             );
             authenticator.retire_after_close(attempt_id, &transport, closed);
         };
+        // The authority-issued login ticket is consumed only when the
+        // supervised PAM instance returned it with this attempt's successful
+        // authentication outcome.
+        let account_fact = match (self.login_ticket.as_deref(), returned_ticket.as_deref()) {
+            (Some(expected), Some(returned)) if expected == returned => self
+                .authenticator
+                .confirm_login_ticket(self.attempt_id, returned),
+            (Some(_), _) => {
+                self.cancel_login_ticket();
+                None
+            }
+            (None, _) => None,
+        };
         AuthDecision::Success {
             identity: UserIdentity {
                 pam_env,
+                account_fact,
                 ..identity
             },
             session: Some(seatloom_core::PamSession::remote(Box::new(close))),
@@ -2337,6 +2510,20 @@ mod tests {
     }
 
     #[test]
+    fn pam_open_session_fail_stop_after_privilege_restore_failure() {
+        // A privilege-restore failure can leave the execution instance holding
+        // euid 0; the PamOpenSession response must then end the loop so the
+        // instance does not serve another request.
+        assert!(pam_open_session_break_after_response(
+            PAM_SESSION_RESTORE_FAILED
+        ));
+        assert!(!pam_open_session_break_after_response(PAM_SUCCESS));
+        assert!(!pam_open_session_break_after_response(PAM_IGNORE));
+        assert!(!pam_open_session_break_after_response(4));
+        assert!(!pam_open_session_break_after_response(PAM_ABORT));
+    }
+
+    #[test]
     fn managed_session_launcher_executes_the_verified_descriptor_after_path_replacement() {
         let dir = tempfile::tempdir().expect("dir");
         let Some((_config, config_path, entry, _module)) =
@@ -2379,6 +2566,7 @@ mod tests {
                 home: std::env::temp_dir(),
                 shell: PathBuf::from("/bin/sh"),
                 pam_env: Vec::new(),
+                account_fact: None,
             },
             seat_id: 1,
             seat_generation: 1,

@@ -65,6 +65,7 @@ fn managed_runtime_with_output(
             None,
             None,
             false,
+            None,
         )
     });
     SeatRuntime::start_managed(
@@ -195,6 +196,15 @@ fn request_generations(fixture: &DeviceFixture) -> Vec<(u64, u64)> {
 }
 
 fn write_profiles(fixture: &DeviceFixture) {
+    write_profiles_with(fixture, 10_000_000, 1_000_000, 1_000_000);
+}
+
+fn write_profiles_with(
+    fixture: &DeviceFixture,
+    target_ns: u64,
+    submit_reserve_ns: u64,
+    verified_cost_bound_ns: u64,
+) {
     let body = serde_json::json!({
         "schema_version": 1,
         "profiles": [{
@@ -206,9 +216,9 @@ fn write_profiles(fixture: &DeviceFixture) {
             "profile_version": 1,
             "evidence_digest": "controlled-test-proof",
             "validated_at_ns": 1,
-            "submit_reserve_ns": 1_000_000,
-            "verified_cost_bound_ns": 1_000_000,
-            "target_ns": 10_000_000,
+            "submit_reserve_ns": submit_reserve_ns,
+            "verified_cost_bound_ns": verified_cost_bound_ns,
+            "target_ns": target_ns,
             "max_queue_depth": 4,
         }]
     });
@@ -218,6 +228,30 @@ fn write_profiles(fixture: &DeviceFixture) {
         std::fs::Permissions::from_mode(0o600),
     )
     .expect("profile mode");
+}
+
+#[test]
+fn admission_uses_target_relative_time_not_process_uptime() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fixture = device_fixture(dir.path());
+    write_profiles_with(&fixture, 16_000_000, 2_000_000, 4_000_000);
+    std::fs::write(&fixture.mode_file, "current").expect("worker available");
+    let runtime = managed_runtime(dir.path(), false, fixture.provider.clone());
+    let plane = runtime.render_plane().expect("managed render plane");
+    {
+        let mut plane = plane.lock().expect("render plane");
+        plane.set_now_ns(20_000_000_000);
+        plane.login_domain(1, 1);
+    }
+    runtime
+        .configure_managed_render_device(&fixture.device, &[1])
+        .expect("managed device configured");
+    let client = connect_producer(&runtime);
+
+    expect_presented(&client, 1);
+    let plane = plane.lock().expect("render plane");
+    assert_eq!(plane.admitted_count(), 1);
+    assert_eq!(plane.presented_count(), 1);
 }
 
 struct SoftwareFixture {

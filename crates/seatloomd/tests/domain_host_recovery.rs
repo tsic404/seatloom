@@ -1403,6 +1403,7 @@ impl PendingAuthentication for ForeignUidPendingAuth {
                 home: PathBuf::from("/"),
                 shell: PathBuf::from("/bin/sh"),
                 pam_env: Vec::new(),
+                account_fact: None,
             },
             session: None,
         }

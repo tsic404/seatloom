@@ -29,6 +29,11 @@ const PAM_ABORT: c_int = 26;
 const PAM_IGNORE: c_int = 25;
 const PAM_PERM_DENIED: c_int = 6;
 
+/// `pam_open_session` teardown status marking an unrecoverable privilege
+/// restore failure: the authority instance must fail-stop rather than keep
+/// serving while it may still hold euid 0. It is not a libpam status.
+pub const PAM_SESSION_RESTORE_FAILED: c_int = 27;
+
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
 const PAM_ERROR_MSG: c_int = 3;
@@ -133,6 +138,19 @@ pub struct UserIdentity {
     pub home: PathBuf,
     pub shell: PathBuf,
     pub pam_env: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_fact: Option<LoginAccountFact>,
+}
+
+/// Authority-issued opaque account reference attached to a confirmed login
+/// success event. M-5 never mints or resolves an identity from the account
+/// name; it only consumes this fact and verifies the reference with the
+/// authority that issued it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginAccountFact {
+    pub account_ref: String,
+    pub display_name: String,
+    pub authority_generation: u64,
 }
 
 pub enum AuthDecision {
@@ -598,6 +616,7 @@ impl PamPending {
                     home: user.dir,
                     shell: user.shell,
                     pam_env: Vec::new(),
+                    account_fact: None,
                 },
                 session: None,
             },
@@ -632,8 +651,56 @@ impl PamPending {
         if self.handle.is_null() {
             return PAM_ABORT;
         }
+        // The design limits PAM elevation to the session lifecycle. Only this
+        // single `pam_open_session` dispatch runs under euid 0; authentication
+        // and `establish_cred` remain at the service identity.
+        let original = nix::unistd::geteuid();
+        let dumpable = capture_dumpable();
+        self.open_session_elevated(
+            || {
+                if original.is_root() {
+                    Ok(())
+                } else {
+                    nix::unistd::seteuid(nix::unistd::Uid::from_raw(0))
+                        .map_err(|err| format!("PAM session elevation failed: {err}"))
+                }
+            },
+            pam_privilege_restore(original, dumpable),
+        )
+    }
+
+    fn open_session_elevated(
+        &mut self,
+        elevate: impl FnOnce() -> Result<(), String>,
+        restore: impl FnOnce() -> Result<(), PrivilegeRestoreError>,
+    ) -> c_int {
+        if self.handle.is_null() {
+            return PAM_ABORT;
+        }
+        if elevate().is_err() {
+            return PAM_SYSTEM_ERR_CODE;
+        }
         // SAFETY: the handle is live until the transaction ends.
-        unsafe { (self.lib.open_session)(self.handle, 0) }
+        let status = unsafe { (self.lib.open_session)(self.handle, 0) };
+        match restore() {
+            Ok(()) => status,
+            Err(PrivilegeRestoreError::Dumpable) => {
+                let _ = self.close_session();
+                let _ = self.delete_cred();
+                let _ = self.end_with(PAM_ABORT);
+                PAM_SYSTEM_ERR_CODE
+            }
+            Err(PrivilegeRestoreError::Uid) => {
+                // The service identity was not restored, so this instance may
+                // still run with euid 0. Report a distinct status so the
+                // authority loop stops serving instead of taking another
+                // request, and tear the transaction down before returning.
+                let _ = self.close_session();
+                let _ = self.delete_cred();
+                let _ = self.end_with(PAM_ABORT);
+                PAM_SESSION_RESTORE_FAILED
+            }
+        }
     }
 
     pub fn close_session(&mut self) -> c_int {
@@ -658,6 +725,46 @@ impl PamPending {
         }
         // SAFETY: the handle was returned by `pam_start` and has not ended.
         unsafe { (self.lib.end)(handle, status) }
+    }
+}
+
+fn capture_dumpable() -> i32 {
+    // SAFETY: PR_GET_DUMPABLE takes no pointer arguments.
+    unsafe { nix::libc::prctl(nix::libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }
+}
+
+fn restore_dumpable(dumpable: i32) -> Result<(), String> {
+    // SAFETY: PR_SET_DUMPABLE takes no pointer arguments.
+    if unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, dumpable, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "PAM dumpable restore failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivilegeRestoreError {
+    /// `seteuid` back to the service UID failed; the process may still hold
+    /// euid 0.
+    Uid,
+    /// Only the dumpable flag could not be restored; the effective UID is
+    /// already back to the service identity.
+    Dumpable,
+}
+
+fn pam_privilege_restore(
+    original: nix::unistd::Uid,
+    dumpable: i32,
+) -> impl Fn() -> Result<(), PrivilegeRestoreError> {
+    move || {
+        if original.is_root() {
+            Ok(())
+        } else {
+            nix::unistd::seteuid(original).map_err(|_| PrivilegeRestoreError::Uid)?;
+            restore_dumpable(dumpable).map_err(|_| PrivilegeRestoreError::Dumpable)
+        }
     }
 }
 
@@ -1613,5 +1720,111 @@ mod tests {
             "cleanup must run after the service UID is restored"
         );
         assert!(!TEST_ELEVATED.load(Ordering::SeqCst));
+    }
+
+    fn stub_pam_pending() -> PamPending {
+        PamPending {
+            lib: stub_lib(),
+            handle: std::ptr::dangling_mut::<c_void>(),
+            data: None,
+            account: "alice".to_string(),
+            purpose: AuthPurpose::Login,
+        }
+    }
+
+    #[test]
+    fn pam_pending_open_session_elevates_only_pam_open_session() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        OPEN_SESSION_CALLS.store(0, Ordering::SeqCst);
+        CLOSE_SESSION_CALLS.store(0, Ordering::SeqCst);
+        SETCRED_CALLS.store(0, Ordering::SeqCst);
+        END_CALLS.store(0, Ordering::SeqCst);
+        OPEN_SESSION_SAW_ELEVATED.store(false, Ordering::SeqCst);
+        CLOSE_SESSION_SAW_ELEVATED.store(true, Ordering::SeqCst);
+        TEST_ELEVATED.store(false, Ordering::SeqCst);
+        let mut pending = stub_pam_pending();
+        let status = pending.open_session_elevated(
+            || {
+                TEST_ELEVATED.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                TEST_ELEVATED.store(false, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(status, PAM_SUCCESS);
+        assert_eq!(OPEN_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        assert!(
+            OPEN_SESSION_SAW_ELEVATED.load(Ordering::SeqCst),
+            "only pam_open_session runs elevated"
+        );
+        assert_eq!(
+            CLOSE_SESSION_CALLS.load(Ordering::SeqCst),
+            0,
+            "a successful open must not run cleanup"
+        );
+        assert!(!TEST_ELEVATED.load(Ordering::SeqCst));
+        drop(pending);
+        assert_eq!(END_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pam_pending_open_session_tears_down_when_privilege_restore_fails() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        OPEN_SESSION_CALLS.store(0, Ordering::SeqCst);
+        CLOSE_SESSION_CALLS.store(0, Ordering::SeqCst);
+        SETCRED_CALLS.store(0, Ordering::SeqCst);
+        END_CALLS.store(0, Ordering::SeqCst);
+        OPEN_SESSION_SAW_ELEVATED.store(false, Ordering::SeqCst);
+        TEST_ELEVATED.store(false, Ordering::SeqCst);
+        let mut pending = stub_pam_pending();
+        let status = pending.open_session_elevated(
+            || {
+                TEST_ELEVATED.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Err(PrivilegeRestoreError::Dumpable),
+        );
+        assert_eq!(status, PAM_SYSTEM_ERR_CODE);
+        assert_eq!(OPEN_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        assert!(OPEN_SESSION_SAW_ELEVATED.load(Ordering::SeqCst));
+        assert_eq!(CLOSE_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(SETCRED_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(END_CALLS.load(Ordering::SeqCst), 1);
+        // The failed restore already ended the transaction.
+        drop(pending);
+        assert_eq!(END_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pam_pending_open_session_fails_stop_when_uid_restore_fails() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        OPEN_SESSION_CALLS.store(0, Ordering::SeqCst);
+        CLOSE_SESSION_CALLS.store(0, Ordering::SeqCst);
+        SETCRED_CALLS.store(0, Ordering::SeqCst);
+        END_CALLS.store(0, Ordering::SeqCst);
+        OPEN_SESSION_SAW_ELEVATED.store(false, Ordering::SeqCst);
+        TEST_ELEVATED.store(false, Ordering::SeqCst);
+        let mut pending = stub_pam_pending();
+        let status = pending.open_session_elevated(
+            || {
+                TEST_ELEVATED.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Err(PrivilegeRestoreError::Uid),
+        );
+        assert_eq!(
+            status, PAM_SESSION_RESTORE_FAILED,
+            "an unrestored service UID must fail-stop the authority instance"
+        );
+        assert_eq!(OPEN_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        assert!(OPEN_SESSION_SAW_ELEVATED.load(Ordering::SeqCst));
+        assert_eq!(CLOSE_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(SETCRED_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(END_CALLS.load(Ordering::SeqCst), 1);
+        // The failed restore already ended the transaction.
+        drop(pending);
+        assert_eq!(END_CALLS.load(Ordering::SeqCst), 1);
     }
 }
