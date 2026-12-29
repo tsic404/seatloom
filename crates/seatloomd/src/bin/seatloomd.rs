@@ -902,6 +902,7 @@ impl SeatLauncher {
                 self.auth.clone(),
                 None,
                 true,
+                None,
             ))
         } else {
             None

@@ -61,6 +61,18 @@ struct Args {
     #[arg(long)]
     seat_generation: Option<u32>,
 
+    /// One-shot request reference for --clear-account-history.
+    #[arg(long, value_name = "REQUEST_REF")]
+    clear_account_history: Option<String>,
+
+    /// Explicit logical Seat reference for --clear-account-history.
+    #[arg(long, value_name = "LOGICAL_SEAT_REF")]
+    clear_account_history_seat: Option<String>,
+
+    /// Requested binding generation for --clear-account-history.
+    #[arg(long, value_name = "BINDING_GENERATION")]
+    clear_account_history_binding_generation: Option<u64>,
+
     /// Write a protected initial deployment config from installed binaries and
     /// the PAM stacks in --pam-dir.
     #[arg(long)]
@@ -318,6 +330,39 @@ fn main() -> ExitCode {
             ControlRequest::SeatStatus
         };
         return remote_seat(path, seat, seat_generation, request, args.json);
+    }
+
+    if args.clear_account_history.is_some() {
+        let Some(path) = args.control_socket.as_deref() else {
+            eprintln!("seatloom-support: --clear-account-history needs --control-socket");
+            return ExitCode::from(2);
+        };
+        let (Some(request_ref), Some(logical_seat_ref), Some(binding_generation)) = (
+            args.clear_account_history.clone(),
+            args.clear_account_history_seat.clone(),
+            args.clear_account_history_binding_generation,
+        ) else {
+            eprintln!(
+                "seatloom-support: --clear-account-history needs --clear-account-history-seat and --clear-account-history-binding-generation"
+            );
+            return ExitCode::from(2);
+        };
+        if binding_generation == 0
+            || logical_seat_ref.trim().is_empty()
+            || request_ref.trim().is_empty()
+        {
+            eprintln!(
+                "seatloom-support: --clear-account-history needs non-empty request_ref, logical_seat_ref and a binding generation"
+            );
+            return ExitCode::from(2);
+        }
+        return remote_clear_account_history(
+            path,
+            request_ref,
+            logical_seat_ref,
+            binding_generation,
+            args.json,
+        );
     }
     match (args.control_socket.as_deref(), args.tier.as_deref()) {
         (Some(path), Some(tier)) => remote_tier(path, tier, args.json),
@@ -752,5 +797,93 @@ fn remote_seat(
             eprintln!("seatloom-support: {err}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn remote_clear_account_history(
+    path: &Path,
+    request_ref: String,
+    logical_seat_ref: String,
+    binding_generation: u64,
+    json: bool,
+) -> ExitCode {
+    use seatloomd::account_history::ClearHistoryResult;
+
+    let admin_socket = match path.parent() {
+        Some(parent) => parent.join(seatloomd::account_authority::ACCOUNT_ADMIN_SOCKET),
+        None => {
+            eprintln!("seatloom-support: control socket has no parent directory");
+            return ExitCode::from(2);
+        }
+    };
+    let authorization_context = match seatloomd::account_authority::authorize_clear_account_history(
+        &admin_socket,
+        &request_ref,
+        &logical_seat_ref,
+        binding_generation,
+    ) {
+        Ok(context) => context,
+        Err(err) => {
+            eprintln!("seatloom-support: account authority: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut stream = match UnixStream::connect(path) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("seatloom-support: {path:?}: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let request = ControlRequest::ClearAccountHistory {
+        request_ref,
+        logical_seat_ref,
+        binding_generation,
+        authorization_context: Some(authorization_context),
+    };
+    if let Err(err) = write_request(&mut stream, &request) {
+        eprintln!("seatloom-support: {err}");
+        return ExitCode::from(2);
+    }
+    let response = match read_response(&mut stream) {
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            eprintln!("seatloom-support: daemon closed the control channel");
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("seatloom-support: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let ControlResponse::ClearAccountHistory {
+        result,
+        request_ref,
+        logical_seat_ref,
+        binding_generation,
+    } = response
+    else {
+        eprintln!("seatloom-support: unexpected response");
+        return ExitCode::from(2);
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "result": result.label(),
+                "request_ref": request_ref,
+                "logical_seat_ref": logical_seat_ref,
+                "binding_generation": binding_generation,
+            })
+        );
+    } else {
+        println!(
+            "clear-account-history: {} request_ref={request_ref} logical_seat_ref={logical_seat_ref} binding_generation={binding_generation}",
+            result.label()
+        );
+    }
+    match result {
+        ClearHistoryResult::Completed => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
     }
 }

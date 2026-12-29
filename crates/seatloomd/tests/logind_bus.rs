@@ -31,7 +31,7 @@ use seatloomd::display_manager::{
 use seatloomd::logind::{LogindClient, LogindEvent, PauseKind};
 use seatloomd::managed::{
     handle_managed_event, managed_attempt_acceptance_probe, managed_authority_proof,
-    spawn_managed_input_worker, ManagedInputOpener,
+    managed_ready_file_content, spawn_managed_input_worker, ManagedInputOpener,
 };
 use seatloomd::managed_session::{
     ManagedEvent, ManagedSeatSession, PauseCompletion, SeatDevicePlan,
@@ -1068,7 +1068,7 @@ fn managed_runtime_with_backend(
         dir.join("control.sock"),
         uid,
         true,
-        Some((display_config, None, None, auto_poll)),
+        Some((display_config, None, None, auto_poll, None)),
         false,
         None,
         None,
@@ -1984,6 +1984,74 @@ fn managed_input_worker_pauses_resumes_and_drops_stale_open_instances() {
 }
 
 #[test]
+fn managed_ready_file_publishes_proven_input_and_presented_greeter() {
+    let bus = TestBus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let data = new_mock_data();
+    data.lock()
+        .expect("mock data")
+        .device_paths
+        .insert((1, 5), PathBuf::from("/dev/zero"));
+    let (session, _events, server) = open_proven_session(&bus, &runtime, &data);
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ready = dir.path().join("ready");
+
+    let mut unavailable = managed_runtime(dir.path(), uid, false, false);
+    assert!(!session.lock().expect("session").input_shares_live());
+    assert_eq!(unavailable.greeter_phase(), Some(GreeterPhase::Unavailable));
+    std::fs::write(
+        &ready,
+        managed_ready_file_content(
+            1,
+            session.lock().expect("session").input_shares_live(),
+            unavailable.greeter_phase() == Some(GreeterPhase::Ready),
+        ),
+    )
+    .expect("write unavailable ready file");
+    assert_eq!(
+        std::fs::read_to_string(&ready).expect("ready file"),
+        "ready\ninput=disabled\ngreeter=unavailable\nseats=1\nmanaged-sessions=proven\n"
+    );
+    unavailable.stop();
+
+    let opener = Arc::new(ManagedInputOpener::new(session.clone()));
+    let input = ScriptedInputHandle::new(opener.clone(), vec![PathBuf::from("/dev/zero")]);
+    input.open_initial();
+    assert!(session.lock().expect("session").input_shares_live());
+    let ready_dir = tempfile::tempdir().expect("ready tempdir");
+    let mut proven = managed_runtime(ready_dir.path(), uid, false, true);
+    let ready_flag = session.lock().expect("session").input_ready_flag();
+    let display = proven.display().expect("display manager");
+    display
+        .lock()
+        .expect("display manager")
+        .set_input_probe(Arc::new(move || ready_flag.load(Ordering::SeqCst)));
+    display.lock().expect("display manager").poll();
+    assert_eq!(proven.greeter_phase(), Some(GreeterPhase::Ready));
+    std::fs::write(
+        &ready,
+        managed_ready_file_content(
+            1,
+            session.lock().expect("session").input_shares_live(),
+            proven.greeter_phase() == Some(GreeterPhase::Ready),
+        ),
+    )
+    .expect("write proven ready file");
+    assert_eq!(
+        std::fs::read_to_string(&ready).expect("ready file"),
+        "ready\ninput=enabled\ngreeter=ready\nseats=1\nmanaged-sessions=proven\n"
+    );
+    proven.stop();
+    session.lock().expect("session").close();
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
 fn cooperative_pause_seals_and_answers_within_the_deadline_when_engine_is_contended() {
     let bus = TestBus::start();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2571,6 +2639,7 @@ fn run_formal_managed_submission(fault: FormalAuthorityFault) -> FormalManagedSu
             Some(managed_auth.clone() as Arc<dyn Authenticator>),
             Some(launcher.clone() as Arc<dyn SessionLauncher>),
             true,
+            None,
         )),
         false,
         None,

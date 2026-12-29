@@ -3700,6 +3700,7 @@ impl PendingAuthentication for FormalPendingLogin {
                     "SEATLOOM_TEST_ARTIFACT_DIR".to_string(),
                     self.artifact_dir.to_string_lossy().into_owned(),
                 )],
+                account_fact: None,
             },
             session: None,
         }

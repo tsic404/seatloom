@@ -1769,6 +1769,80 @@ fn start_supervised_unit_anchor_inner(
     Ok((guard, record))
 }
 
+/// Build the managed ready file from the proven per-Seat state: input is
+/// enabled only while at least one running Seat holds live managed input
+/// shares, and the Greeter is ready only while at least one Seat has actually
+/// presented its trusted form (C-R6).
+pub fn managed_ready_file_content(
+    seats: usize,
+    input_enabled: bool,
+    greeter_ready: bool,
+) -> String {
+    format!(
+        "ready\ninput={}\ngreeter={}\nseats={seats}\nmanaged-sessions=proven\n",
+        if input_enabled { "enabled" } else { "disabled" },
+        if greeter_ready {
+            "ready"
+        } else {
+            "unavailable"
+        },
+    )
+}
+
+fn managed_ready_snapshot(
+    supervisor: &SeatSupervisor,
+    running: &BTreeMap<u64, RunningSeat>,
+) -> (usize, bool, bool) {
+    let seats = supervisor.seats().count();
+    let mut input_enabled = false;
+    let mut greeter_ready = false;
+    for seat in running.values() {
+        let input_live = seat.input_ready.load(Ordering::SeqCst);
+        input_enabled |= input_live;
+        if input_live
+            && supervisor
+                .seat(seat.seat_id)
+                .and_then(|runtime| runtime.greeter_phase())
+                == Some(seatloom_core::GreeterPhase::Ready)
+        {
+            greeter_ready = true;
+        }
+    }
+    (seats, input_enabled, greeter_ready)
+}
+
+fn publish_managed_ready_file(
+    path: Option<&Path>,
+    last: &mut Option<String>,
+    supervisor: &SeatSupervisor,
+    running: &BTreeMap<u64, RunningSeat>,
+) {
+    let (seats, input_enabled, greeter_ready) = managed_ready_snapshot(supervisor, running);
+    publish_managed_ready_snapshot(path, last, seats, input_enabled, greeter_ready);
+}
+
+fn publish_managed_ready_snapshot(
+    path: Option<&Path>,
+    last: &mut Option<String>,
+    seats: usize,
+    input_enabled: bool,
+    greeter_ready: bool,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    let content = managed_ready_file_content(seats, input_enabled, greeter_ready);
+    if last.as_deref() == Some(content.as_str()) {
+        return;
+    }
+    // A failed publish must not look cached: keeping the previous snapshot
+    // lets the next daemon tick retry once the path is writable.
+    if std::fs::write(path, &content).is_err() {
+        return;
+    }
+    *last = Some(content);
+}
+
 /// Run the formal managed deployment. Missing or invalid release values fail
 /// closed before any Seat is exposed; a single Seat failure never prevents an
 /// independently proven Seat from starting.
@@ -1815,6 +1889,14 @@ pub fn run_managed_daemon(
             "unconfigured: protected channel directory {} is missing",
             channel_parent.display()
         ));
+    }
+    let state_root = crate::config_records::state_root_for_config(config_path);
+    if !state_root.join("config-records").exists() {
+        if let Err(err) =
+            crate::config_records::sync_config_records_for_path(config_path, &state_root)
+        {
+            eprintln!("seatloomd: trusted config records unavailable: {err}");
+        }
     }
     let call_timeout = Duration::from_millis(config.take_control_timeout_ms);
     let store = Arc::new(
@@ -2048,18 +2130,13 @@ pub fn run_managed_daemon(
         finalize_running_seat_records(&context, &mut running);
         return Err(format!("public control endpoint failed: {err}"));
     }
-    if let Some(path) = ready_file {
-        // Endpoints and proven managed sessions are up, but this narrowed
-        // entry has no trusted input production path, so it must not report a
-        // Greeter as ready (C-R6/C-71 remain D/U gaps).
-        let _ = std::fs::write(
-            path,
-            format!(
-                "ready\ninput=disabled\ngreeter=unavailable\nseats={}\nmanaged-sessions=proven\n",
-                supervisor.seats().count()
-            ),
-        );
-    }
+    let mut last_ready = None;
+    publish_managed_ready_file(
+        ready_file.as_deref(),
+        &mut last_ready,
+        &supervisor,
+        &running,
+    );
     println!(
         "seatloomd: managed deployment ready seats={}",
         supervisor.seats().count()
@@ -2084,6 +2161,12 @@ pub fn run_managed_daemon(
             ),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
         }
+        publish_managed_ready_file(
+            ready_file.as_deref(),
+            &mut last_ready,
+            &supervisor,
+            &running,
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     lifecycle_stop.store(true, Ordering::SeqCst);
@@ -2166,6 +2249,7 @@ struct RunningSeat {
     engine: Arc<Mutex<Engine>>,
     gate: Option<Arc<StartGate>>,
     session: Arc<Mutex<ManagedSeatSession>>,
+    input_ready: Arc<AtomicBool>,
     anchor: Option<AnchorGuard>,
     worker: Option<JoinHandle<()>>,
     input_worker: Option<JoinHandle<()>>,
@@ -2869,6 +2953,12 @@ fn start_managed_seat(
             entry_gate.clone(),
         )) as Arc<dyn SessionLauncher>)
     });
+    let account_history = crate::account_history::AccountHistoryRuntime::for_managed(
+        ctx.config_path,
+        ctx.config,
+        &deployment_seat.logical_seat,
+        &deployment_seat.system_seat,
+    );
     let runtime = match SeatRuntime::start_managed(
         spec.clone(),
         SeatConfig {
@@ -2886,6 +2976,7 @@ fn start_managed_seat(
             (*ctx.auth).clone(),
             session_launcher.clone(),
             !quarantined,
+            Some(account_history.clone()),
         )),
         quarantined,
         None,
@@ -2911,6 +3002,11 @@ fn start_managed_seat(
     let _ = runtime.configure_managed_render_device(&node, &output_ids);
     let engine = runtime.engine();
     let gate = runtime.gate();
+    let input_ready = seat
+        .session
+        .lock()
+        .expect("managed session")
+        .input_ready_flag();
     if let Some(display) = runtime.display() {
         let mut manager = display.lock().expect("display manager");
         // Submission acceptance binds the whole current protected deployment
@@ -2928,12 +3024,8 @@ fn start_managed_seat(
                     fixed_entry: config.user_session_entry.to_string_lossy().into_owned(),
                 })
         }));
-        let input_ready = seat
-            .session
-            .lock()
-            .expect("managed session")
-            .input_ready_flag();
-        manager.set_input_probe(Arc::new(move || input_ready.load(Ordering::SeqCst)));
+        let probe = input_ready.clone();
+        manager.set_input_probe(Arc::new(move || probe.load(Ordering::SeqCst)));
         // Submission acceptance verifies the current protected config and
         // fixed entry, then requires the C-71-B1 proof from the live
         // supervised execution instance for this attempt binding. Neither is
@@ -2984,6 +3076,7 @@ fn start_managed_seat(
         engine,
         gate,
         session: seat.session,
+        input_ready,
         anchor: Some(seat.anchor),
         worker: Some(worker),
         input_worker,
@@ -5000,6 +5093,7 @@ mod tests {
         session: Arc<Mutex<ManagedSeatSession>>,
         domain: &str,
     ) -> RunningSeat {
+        let input_ready = session.lock().expect("managed session").input_ready_flag();
         RunningSeat {
             seat_id: 1,
             system_seat: "seat-a".to_string(),
@@ -5008,6 +5102,7 @@ mod tests {
             engine: runtime.engine(),
             gate: runtime.gate(),
             session,
+            input_ready,
             anchor: None,
             worker: None,
             input_worker: None,
@@ -8035,6 +8130,7 @@ mod tests {
                 home: user.dir.clone(),
                 shell: user.shell.clone(),
                 pam_env: Vec::new(),
+                account_fact: None,
             },
             seat_id: 1,
             seat_generation: 1,
@@ -9312,6 +9408,214 @@ mod tests {
         assert!(
             manager_window < remaining + remaining / 2,
             "manager phase must not get a fresh full budget: {manager_window:?}"
+        );
+    }
+
+    #[test]
+    fn managed_ready_file_reports_only_proven_input_and_greeter() {
+        assert_eq!(
+            managed_ready_file_content(1, false, false),
+            "ready\ninput=disabled\ngreeter=unavailable\nseats=1\nmanaged-sessions=proven\n"
+        );
+        assert_eq!(
+            managed_ready_file_content(2, true, false),
+            "ready\ninput=enabled\ngreeter=unavailable\nseats=2\nmanaged-sessions=proven\n"
+        );
+        assert_eq!(
+            managed_ready_file_content(2, true, true),
+            "ready\ninput=enabled\ngreeter=ready\nseats=2\nmanaged-sessions=proven\n"
+        );
+    }
+
+    #[test]
+    fn managed_ready_file_refreshes_only_when_live_state_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ready");
+        let mut last = None;
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, false, false);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("ready file"),
+            "ready\ninput=disabled\ngreeter=unavailable\nseats=1\nmanaged-sessions=proven\n"
+        );
+        std::fs::write(&path, "sentinel\n").expect("overwrite sentinel");
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, false, false);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("ready file"),
+            "sentinel\n",
+            "an unchanged snapshot must not rewrite the ready file"
+        );
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, true, true);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("ready file"),
+            "ready\ninput=enabled\ngreeter=ready\nseats=1\nmanaged-sessions=proven\n"
+        );
+    }
+
+    #[test]
+    fn managed_ready_file_retries_after_first_write_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("not-yet-created").join("ready");
+        let mut last = None;
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, true, true);
+        assert_eq!(
+            last, None,
+            "a failed write must not cache the snapshot as published"
+        );
+
+        std::fs::create_dir(dir.path().join("not-yet-created")).expect("create parent");
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, true, true);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("ready file"),
+            "ready\ninput=enabled\ngreeter=ready\nseats=1\nmanaged-sessions=proven\n"
+        );
+    }
+
+    #[test]
+    fn managed_ready_file_keeps_previous_snapshot_when_refresh_write_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ready");
+        let mut last = None;
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, false, false);
+        let previous = last.clone().expect("first snapshot published");
+
+        std::fs::remove_file(&path).expect("remove ready file");
+        std::fs::create_dir(&path).expect("directory blocks the refresh write");
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, true, true);
+        assert_eq!(
+            last.as_deref(),
+            Some(previous.as_str()),
+            "a failed refresh must keep the previous snapshot so it retries"
+        );
+
+        std::fs::remove_dir(&path).expect("unblock the ready path");
+        publish_managed_ready_snapshot(Some(&path), &mut last, 1, true, true);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("ready file"),
+            "ready\ninput=enabled\ngreeter=ready\nseats=1\nmanaged-sessions=proven\n"
+        );
+    }
+
+    fn ready_runtime(dir: &Path, input_available: bool) -> SeatRuntime {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let (backend, _) = stub_backend();
+        SeatRuntime::start(
+            SeatSpec {
+                seat_id: 1,
+                name: "seat-a".to_string(),
+            },
+            SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            },
+            vec![DisplayOutput {
+                output_id: 1,
+                width: 640,
+                height: 480,
+            }],
+            backend,
+            dir.join("producer.sock"),
+            dir.join("control.sock"),
+            uid,
+            true,
+            Some((
+                DisplayManagerConfig {
+                    host_label: "testhost".to_string(),
+                    seat_name: "seat-a".to_string(),
+                    pam_service: "seatloom".to_string(),
+                    session_command: None,
+                    session_args: Vec::new(),
+                    input_available,
+                    rescue_available: false,
+                    osk_available: false,
+                    preparation_timeout: Duration::from_secs(5),
+                    auth_timeout: Duration::from_secs(5),
+                    login_accept_timeout: Duration::from_secs(5),
+                    config_generation: "test".to_string(),
+                },
+                None,
+                None,
+                false,
+                None,
+            )),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seat runtime")
+    }
+
+    #[test]
+    fn managed_ready_snapshot_requires_live_input_before_greeter_ready() {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let session = session_fixture("c1", "seat-a", SEAT_PATH, uid);
+        let authority = FakeLogind::new(":1.7", session, SEAT_PATH);
+        authority.set_device_path(1, 5, "/dev/zero");
+        let anchor = accepted_anchor("c1", "seat-a", uid);
+        let session = Arc::new(Mutex::new(
+            ManagedSeatSession::open(Arc::new(authority), &anchor, &plan()).expect("session"),
+        ));
+
+        let unavailable_dir = tempfile::tempdir().expect("tempdir");
+        let unavailable = ready_runtime(unavailable_dir.path(), false);
+        assert_eq!(
+            unavailable.greeter_phase(),
+            Some(seatloom_core::GreeterPhase::Unavailable)
+        );
+        let running = BTreeMap::from([(1, running_seat(&unavailable, session.clone(), "domain"))]);
+        let mut supervisor = SeatSupervisor::new(PathBuf::from("/tmp/seatloom-control.sock"), uid);
+        supervisor.add(unavailable);
+        assert_eq!(
+            managed_ready_snapshot(&supervisor, &running),
+            (1, false, false)
+        );
+
+        let ready_without_input_dir = tempfile::tempdir().expect("tempdir");
+        let ready_without_input = ready_runtime(ready_without_input_dir.path(), true);
+        assert_eq!(
+            ready_without_input.greeter_phase(),
+            Some(seatloom_core::GreeterPhase::Ready)
+        );
+        let ready_without_input_running = BTreeMap::from([(
+            1,
+            running_seat(&ready_without_input, session.clone(), "domain"),
+        )]);
+        let mut ready_without_input_supervisor =
+            SeatSupervisor::new(PathBuf::from("/tmp/seatloom-ready-no-input.sock"), uid);
+        ready_without_input_supervisor.add(ready_without_input);
+        assert_eq!(
+            managed_ready_snapshot(
+                &ready_without_input_supervisor,
+                &ready_without_input_running
+            ),
+            (1, false, false),
+            "a presented Greeter must not be reported ready before input is proven"
+        );
+
+        session
+            .lock()
+            .expect("session")
+            .take_input_device(Path::new("/dev/zero"))
+            .expect("take input share");
+        assert_eq!(
+            managed_ready_snapshot(&supervisor, &running),
+            (1, true, false)
+        );
+
+        let ready_dir = tempfile::tempdir().expect("tempdir");
+        let ready = ready_runtime(ready_dir.path(), true);
+        assert_eq!(
+            ready.greeter_phase(),
+            Some(seatloom_core::GreeterPhase::Ready)
+        );
+        let ready_running = BTreeMap::from([(1, running_seat(&ready, session.clone(), "domain"))]);
+        let mut ready_supervisor =
+            SeatSupervisor::new(PathBuf::from("/tmp/seatloom-ready-control.sock"), uid);
+        ready_supervisor.add(ready);
+        assert_eq!(
+            managed_ready_snapshot(&ready_supervisor, &ready_running),
+            (1, true, true)
         );
     }
 }

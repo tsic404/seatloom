@@ -62,6 +62,8 @@ install -m 0755 "$target_dir/$target_subdir/seatloom-support" "$stage/bin/seatlo
 install -m 0755 "$target_dir/$target_subdir/seatloom-renderer" "$stage/bin/seatloom-renderer"
 install -m 0755 "$target_dir/$target_subdir/seatloom-anchor-start" \
     "$stage/bin/seatloom-anchor-start"
+install -m 0755 "$target_dir/$target_subdir/seatloom-account-authority" \
+    "$stage/bin/seatloom-account-authority"
 
 cp README.md "$stage/share/doc/seatloom/README.md"
 cp docs/*.md "$stage/share/doc/seatloom/"
@@ -72,6 +74,8 @@ install -m 0644 packaging/seatloom-anchor-start.service \
     "$stage/share/seatloom/seatloom-anchor-start.service"
 install -m 0644 packaging/seatloom-anchor-start.socket \
     "$stage/share/seatloom/seatloom-anchor-start.socket"
+install -m 0644 packaging/seatloom-account-authority.service \
+    "$stage/share/seatloom/seatloom-account-authority.service"
 install -D -m 0644 packaging/tmpfiles.d/seatloom.conf \
     "$stage/share/seatloom/tmpfiles.d/seatloom.conf"
 install -D -m 0644 packaging/pam.d/seatloom "$stage/share/seatloom/pam.d/seatloom"

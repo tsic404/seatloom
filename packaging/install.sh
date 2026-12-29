@@ -379,6 +379,8 @@ cp "$tmp/share/seatloom/seatloom-anchor-start.service" \
     "$stage/units/seatloom-anchor-start.service"
 cp "$tmp/share/seatloom/seatloom-anchor-start.socket" \
     "$stage/units/seatloom-anchor-start.socket"
+cp "$tmp/share/seatloom/seatloom-account-authority.service" \
+    "$stage/units/seatloom-account-authority.service"
 sed -i \
     -e "s#/usr/local#$prefix#g" \
     -e "s#/etc/seatloom/deployment.json#$config_path#g" \
@@ -390,7 +392,8 @@ sed -i \
     "$stage/units/seatloomd.service" \
     "$stage/units/seatloom-session-anchor@.service" \
     "$stage/units/seatloom-anchor-start.service" \
-    "$stage/units/seatloom-anchor-start.socket"
+    "$stage/units/seatloom-anchor-start.socket" \
+    "$stage/units/seatloom-account-authority.service"
 grep -qx "User=$service_account" "$stage/units/seatloomd.service"
 grep -qx "Group=$service_group" "$stage/units/seatloomd.service"
 grep -qx "User=$service_account" "$stage/units/seatloom-session-anchor@.service"
@@ -461,6 +464,8 @@ install -m 0644 "$stage/units/seatloom-anchor-start.service" \
     "$config_prefix/etc/systemd/system/seatloom-anchor-start.service"
 install -m 0644 "$stage/units/seatloom-anchor-start.socket" \
     "$config_prefix/etc/systemd/system/seatloom-anchor-start.socket"
+install -m 0644 "$stage/units/seatloom-account-authority.service" \
+    "$config_prefix/etc/systemd/system/seatloom-account-authority.service"
 install -m 0644 "$stage/runtime/seatloomd.env" "$config_dir/seatloomd.env"
 # Older packages granted the service account direct manage-units through a
 # polkit rule that systemd cannot constrain to mode=fail. Remove that grant;
@@ -473,7 +478,7 @@ install -m 0644 "$tmp/share/seatloom/tmpfiles.d/seatloom.conf" \
 install -d -m 0755 "$prefix/bin" "$prefix/share/seatloom" "$prefix/share/doc/seatloom"
 cp -a "$tmp/share/seatloom/." "$prefix/share/seatloom/"
 cp -a "$tmp/share/doc/seatloom/." "$prefix/share/doc/seatloom/"
-for binary in seatloomd seatloom-domain-host seatloom-example-producer seatloom-support seatloom-renderer seatloom-anchor-start; do
+for binary in seatloomd seatloom-domain-host seatloom-example-producer seatloom-support seatloom-renderer seatloom-anchor-start seatloom-account-authority; do
     ln -sfn "../lib/seatloom/current/bin/$binary" "$prefix/bin/$binary"
 done
 cat >"$prefix/share/seatloom/installed.env" <<EOF
@@ -492,6 +497,8 @@ committed=1
 if [[ "$(id -u)" -eq 0 && "$config_root" == "/" && -e /run/systemd/system ]]; then
     systemd-tmpfiles --create /etc/tmpfiles.d/seatloom.conf
     systemctl daemon-reload
+    systemctl enable seatloom-account-authority.service >/dev/null 2>&1 || true
+    systemctl try-restart seatloom-account-authority.service >/dev/null 2>&1 || true
     systemctl enable seatloom-anchor-start.socket >/dev/null 2>&1 || true
     systemctl restart seatloom-anchor-start.socket >/dev/null 2>&1 || true
     systemctl try-restart seatloom-anchor-start.service >/dev/null 2>&1 || true

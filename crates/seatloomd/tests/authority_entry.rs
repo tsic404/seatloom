@@ -534,6 +534,22 @@ impl AuthPermit for AllowPermit {
     }
 }
 
+struct CredentialsOnlyPermit {
+    reached_credentials: bool,
+}
+
+impl AuthPermit for CredentialsOnlyPermit {
+    fn permit(&mut self, stage: AuthStage, effect: &mut dyn FnMut() -> i32) -> Option<i32> {
+        match stage {
+            AuthStage::Credentials => {
+                self.reached_credentials = true;
+                Some(effect())
+            }
+            AuthStage::Session => None,
+        }
+    }
+}
+
 #[test]
 fn formal_start_uses_the_verified_policy_instead_of_the_platform_default() {
     let module = permit_module();
@@ -575,9 +591,19 @@ fn formal_start_uses_the_verified_policy_instead_of_the_platform_default() {
     let mut request = auth_request(&live);
     request.account = account;
     let pending = authenticator.start(request).expect("PAM start");
-    let decision = pending.finish(&mut AllowPermit);
+    // CI does not grant the authority instance CAP_SETUID, so the session
+    // stage fails closed. Stopping at credentials keeps the verified auth and
+    // account policy observable without requiring that capability.
+    let mut permit = CredentialsOnlyPermit {
+        reached_credentials: false,
+    };
+    let decision = pending.finish(&mut permit);
     assert!(
-        matches!(decision, AuthDecision::Success { .. }),
+        permit.reached_credentials,
+        "the verified pam_permit policy must execute; default /etc/pam.d/other denies"
+    );
+    assert!(
+        matches!(decision, AuthDecision::Unavailable(_)),
         "the verified pam_permit policy must execute; default /etc/pam.d/other denies"
     );
     assert_eq!(authenticator.pam_starts(), 1);
@@ -627,11 +653,20 @@ fn formal_start_exposes_the_declared_pam_service_to_modules() {
     let mut request = auth_request(&live);
     request.account = account;
     let pending = authenticator.start(request).expect("PAM start");
-    let decision = pending.finish(&mut AllowPermit);
+    // CI does not grant the authority instance CAP_SETUID, so the service
+    // assertion is proved through the auth and account stages instead.
+    let mut permit = CredentialsOnlyPermit {
+        reached_credentials: false,
+    };
+    let decision = pending.finish(&mut permit);
     assert_eq!(
         std::fs::read_to_string(&observed_service).expect("observed service"),
         "seatloom\n",
         "the PAM module must see the exact declared service identity"
+    );
+    assert!(
+        permit.reached_credentials,
+        "the service-asserting module must observe the exact declared PAM_SERVICE"
     );
     let decision_label = match &decision {
         AuthDecision::Success { .. } => "success",
@@ -639,7 +674,7 @@ fn formal_start_exposes_the_declared_pam_service_to_modules() {
         AuthDecision::Unavailable(_) => "unavailable",
     };
     assert!(
-        matches!(decision, AuthDecision::Success { .. }),
+        matches!(decision, AuthDecision::Unavailable(_)),
         "the service-asserting module must observe the exact declared PAM_SERVICE: {decision_label}"
     );
     assert_eq!(authenticator.pam_starts(), 1);

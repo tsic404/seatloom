@@ -32,6 +32,7 @@ impl PendingAuthentication for StaticPending {
                 home: std::path::PathBuf::from("/home/alice"),
                 shell: std::path::PathBuf::from("/bin/sh"),
                 pam_env: Vec::new(),
+                account_fact: None,
             },
             session: None,
         }

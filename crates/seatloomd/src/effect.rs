@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use seatloom_core::credential::{PURPOSE_DESKTOP, ROLE_COMPOSITOR};
 use seatloom_core::render::trusted_surface;
 use seatloom_core::{
-    AuthRequest, BackendError, CommitMode, DeviceResumeProof, Engine, GreeterChallenge,
-    GreeterPhase, GreeterPurpose, IssueRequest, LoginGrant, LoginSession, ResumeTarget,
-    RetireTarget, SeatState, TransitionProof, TrustedLayerKind, UserIdentity,
+    AccountCandidate, AuthRequest, BackendError, CommitMode, DeviceResumeProof, Engine,
+    GreeterChallenge, GreeterPhase, GreeterPurpose, IssueRequest, LoginGrant, LoginSession,
+    ResumeTarget, RetireTarget, SeatState, TransitionProof, TrustedLayerKind, UserIdentity,
 };
 
 use crate::cleanup::{AuthResultOutcome, SessionLease};
@@ -460,7 +460,9 @@ pub enum AuthOutcome {
 }
 
 pub enum SessionReadyOutcome {
-    Active,
+    Active {
+        retired: Option<Retired>,
+    },
     Returned {
         session: Box<dyn LoginSession>,
         cleanup: Option<SessionLease>,
@@ -573,6 +575,8 @@ pub struct SeatEffectCommitter {
     before_domain_revoke: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     test_clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    #[cfg(test)]
+    session_ready_busy_once: bool,
 }
 
 #[cfg(test)]
@@ -639,6 +643,8 @@ impl SeatEffectCommitter {
             before_domain_revoke: None,
             #[cfg(test)]
             test_clock: None,
+            #[cfg(test)]
+            session_ready_busy_once: false,
         }
     }
 
@@ -662,6 +668,17 @@ impl SeatEffectCommitter {
     /// its Host scope and a logout retires the same scope.
     pub fn set_domain_hosts(&mut self, hosts: crate::domain::SharedDomainHosts) {
         self.domain_hosts = Some(hosts);
+    }
+
+    #[cfg(test)]
+    pub fn force_next_session_ready_busy(&mut self) {
+        self.session_ready_busy_once = true;
+    }
+
+    fn retire_session_job_host(&self, domain: u64, reason: &str) {
+        if let Some(hosts) = self.domain_hosts.as_ref() {
+            retire_domain_hosts(hosts, domain, reason);
+        }
     }
 
     /// Single monotonic read of "now" so tests can move a deadline across its
@@ -1785,6 +1802,21 @@ impl SeatEffectCommitter {
         target: SeatState,
         publication: PublicationGate,
     ) -> CommitOutcome<Presented> {
+        self.commit_state_presentation_with_projection(view, target, publication, None)
+    }
+
+    /// Same commit as [`commit_state_presentation`], applying a freshly
+    /// queried account projection inside the Greeter form before it becomes
+    /// ready. The projection is only written when the form reopen succeeded
+    /// in this same commit, so an auto-selected account never appears on a
+    /// form that is still unavailable.
+    pub fn commit_state_presentation_with_projection(
+        &mut self,
+        view: &mut FormView,
+        target: SeatState,
+        publication: PublicationGate,
+        projection: Option<(Vec<AccountCandidate>, bool, u64, bool)>,
+    ) -> CommitOutcome<Presented> {
         let engine_arc = self.engine.clone();
         let mut engine = match engine_arc.try_lock() {
             Ok(engine) => engine,
@@ -1834,6 +1866,17 @@ impl SeatEffectCommitter {
             SeatState::Greeter => {
                 view.set_purpose(GreeterPurpose::Login);
                 if allow_form {
+                    if let Some((candidates, single_account_eligible, generation, arm)) = projection
+                    {
+                        view.set_account_projection(
+                            candidates,
+                            single_account_eligible,
+                            generation,
+                        );
+                        if arm {
+                            view.arm_first_open_exception();
+                        }
+                    }
                     view.set_ready();
                 } else {
                     view.set_unavailable();
@@ -2563,6 +2606,11 @@ impl SeatEffectCommitter {
         cleanup: &mut Option<SessionLease>,
         view: &mut FormView,
     ) -> CommitOutcome<SessionReadyOutcome> {
+        #[cfg(test)]
+        if self.session_ready_busy_once {
+            self.session_ready_busy_once = false;
+            return CommitOutcome::Busy;
+        }
         let engine_arc = self.engine.clone();
         let mut engine = match engine_arc.try_lock() {
             Ok(engine) => engine,
@@ -2585,6 +2633,7 @@ impl SeatEffectCommitter {
             jobs.finish(job_id);
             if let Some(job) = binding {
                 engine.reclaim_login(job.login_instance, job.domain);
+                self.retire_session_job_host(job.domain, "session ready after seal");
             }
             drop(jobs);
             drop(engine);
@@ -2608,6 +2657,7 @@ impl SeatEffectCommitter {
             jobs.finish(job_id);
             if let Some(job) = binding {
                 engine.reclaim_login(job.login_instance, job.domain);
+                self.retire_session_job_host(job.domain, "session ready stale");
             }
             drop(jobs);
             drop(engine);
@@ -2648,6 +2698,19 @@ impl SeatEffectCommitter {
                 });
             }
         }
+        let mut previous = self.active.take();
+        if previous.is_some() {
+            revoke_domain_locked(
+                &mut engine,
+                &mut previous,
+                self.domain_hosts.as_ref(),
+                self.render_plane.as_ref(),
+            );
+        }
+        let retired = previous.map(|active| Retired {
+            session: Some(active.session),
+            cleanup: active.cleanup,
+        });
         self.active = Some(ActiveLogin {
             domain: job.domain,
             domain_revoked: false,
@@ -2664,7 +2727,7 @@ impl SeatEffectCommitter {
         }
         drop(jobs);
         drop(engine);
-        CommitOutcome::Committed(SessionReadyOutcome::Active)
+        CommitOutcome::Committed(SessionReadyOutcome::Active { retired })
     }
 
     /// The session start or handshake failed for the exact starting job. Only
@@ -2709,6 +2772,7 @@ impl SeatEffectCommitter {
             } else {
                 engine.reclaim_login(job.login_instance, job.domain);
             }
+            self.retire_session_job_host(job.domain, "session launch ended");
         }
         CommitOutcome::Committed(())
     }
@@ -3197,6 +3261,7 @@ impl SeatEffectCommitter {
         jobs.finish(job_id);
         if let Some(job) = binding {
             engine.reclaim_login(job.login_instance, job.domain);
+            self.retire_session_job_host(job.domain, "pending session abandoned");
         }
         true
     }

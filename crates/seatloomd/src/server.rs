@@ -28,6 +28,9 @@ use seatloom_protocol::{
     MAX_PAYLOAD,
 };
 
+use crate::account_history::{
+    AccountHistoryRuntime, ClearHistoryReply, ClearHistoryRequest, ClearHistoryResult,
+};
 use crate::control::{self, ControlRequest, ControlResponse, SeatTarget, TrustedInputEvent};
 use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::domain::{self, HostLaneBinding, HostLanes, SharedDomainHosts};
@@ -501,6 +504,7 @@ pub struct DaemonHandle {
     managed: bool,
     vt_proof: Option<Arc<VtProof>>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    account_history: Arc<Mutex<Option<Arc<AccountHistoryRuntime>>>>,
 }
 
 impl DaemonHandle {
@@ -576,6 +580,19 @@ impl DaemonHandle {
         self.render_plane.clone()
     }
 
+    /// Install the Seat's account history runtime so trusted management
+    /// requests can clear the history and its projection through this handle.
+    pub(crate) fn set_account_history(&self, history: Arc<AccountHistoryRuntime>) {
+        *self.account_history.lock().expect("account history") = Some(history);
+    }
+
+    pub(crate) fn account_history(&self) -> Option<Arc<AccountHistoryRuntime>> {
+        self.account_history
+            .lock()
+            .expect("account history")
+            .clone()
+    }
+
     /// In-process control dispatch for the multi-Seat supervisor. The caller
     /// has already authenticated the original peer and bound the Seat id and
     /// generation; no second socket endpoint exists to bypass that check.
@@ -607,6 +624,7 @@ impl DaemonHandle {
             peer,
             &mut retired,
             self.render_plane.as_ref(),
+            Some(&self.account_history),
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -637,6 +655,7 @@ impl DaemonHandle {
             peer,
             &mut retired,
             self.render_plane.as_ref(),
+            Some(&self.account_history),
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -827,10 +846,12 @@ fn start_with_engine_inner(
     let trusted_inputs: TrustedInputQueue = Arc::new(Mutex::new(Vec::new()));
     let display_commands = DisplayCommandQueue::new();
     let effect_gate: Arc<Mutex<Option<Arc<StartGate>>>> = Arc::new(Mutex::new(None));
+    let account_history: Arc<Mutex<Option<Arc<AccountHistoryRuntime>>>> =
+        Arc::new(Mutex::new(None));
 
     let producer_listener = bind_seqpacket(&config.producer_socket)?;
     let control_listener = if with_control {
-        Some(bind_stream(&config.control_socket, 0o600)?)
+        Some(bind_stream(&config.control_socket, CONTROL_ENDPOINT_MODE)?)
     } else {
         None
     };
@@ -871,6 +892,7 @@ fn start_with_engine_inner(
         host_connections: host_connections.clone(),
         next_host_connection: Arc::new(AtomicU64::new(1)),
         render_plane: render_plane.clone(),
+        account_history: account_history.clone(),
     };
     let control_shutdown = shutdown.clone();
     let mut threads = vec![producer_thread];
@@ -931,12 +953,23 @@ fn start_with_engine_inner(
         managed: managed_display,
         vt_proof,
         render_plane,
+        account_history,
     })
 }
 
 fn errno_io(errno: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(errno as i32)
 }
+
+/// C-107: the user-domain producer connects itself so the daemon can bind the
+/// kernel peer credential to the launch proof; the path has to be reachable
+/// from that session's UID, while authorization comes from the credential and
+/// never from the socket mode. Only the service UID can create entries in the
+/// runtime directory.
+const PRODUCER_ENDPOINT_MODE: u32 = 0o666;
+/// Every control request acts for the authority UID; no other local user
+/// needs to reach this endpoint.
+const CONTROL_ENDPOINT_MODE: u32 = 0o600;
 
 fn bind_seqpacket(path: &Path) -> io::Result<OwnedFd> {
     let fd = socket(
@@ -949,7 +982,10 @@ fn bind_seqpacket(path: &Path) -> io::Result<OwnedFd> {
     let address = UnixAddr::new(path).map_err(errno_io)?;
     bind(fd.as_raw_fd(), &address).map_err(errno_io)?;
     listen(&fd, Backlog::new(64).map_err(errno_io)?).map_err(errno_io)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(PRODUCER_ENDPOINT_MODE),
+    )?;
     nix::fcntl::fcntl(
         fd.as_raw_fd(),
         nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
@@ -1457,6 +1493,7 @@ struct ControlShared {
     host_connections: HostConnections,
     next_host_connection: Arc<AtomicU64>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    account_history: Arc<Mutex<Option<Arc<AccountHistoryRuntime>>>>,
 }
 
 fn accept_control(
@@ -1618,6 +1655,7 @@ fn control_connection(
                 peer,
                 &mut retired,
                 shared.render_plane.as_ref(),
+                Some(&shared.account_history),
             )
         } else {
             match domain::handle_domain_request(
@@ -1706,6 +1744,7 @@ fn handle_control_request_gated(
     peer: ControlPeer,
     retired: &mut Vec<(u64, HostGeneration)>,
     render_plane: Option<&Arc<Mutex<RenderPlane>>>,
+    account_history: Option<&Arc<Mutex<Option<Arc<AccountHistoryRuntime>>>>>,
 ) -> ControlResponse {
     // Domain-host operations carry their own peer proof and are admitted only
     // through the domain-host service, never through the display-manager
@@ -1771,6 +1810,7 @@ fn handle_control_request_gated(
                     domain_hosts,
                     retired,
                     render_plane,
+                    account_history,
                 ));
                 Ok(())
             };
@@ -1793,6 +1833,7 @@ fn handle_control_request_gated(
                 domain_hosts,
                 retired,
                 render_plane,
+                account_history,
             ));
         }
     }
@@ -1828,6 +1869,7 @@ fn handle_control_request(
         peer,
         retired,
         None,
+        None,
     )
 }
 
@@ -1843,6 +1885,7 @@ fn handle_control_request_locked(
     domain_hosts: &SharedDomainHosts,
     retired: &mut Vec<(u64, HostGeneration)>,
     render_plane: Option<&Arc<Mutex<RenderPlane>>>,
+    account_history: Option<&Arc<Mutex<Option<Arc<AccountHistoryRuntime>>>>>,
 ) -> ControlResponse {
     if dm_mode && manages_low_level(&request) {
         return ControlResponse::Err {
@@ -1850,6 +1893,37 @@ fn handle_control_request_locked(
         };
     }
     match request {
+        ControlRequest::ClearAccountHistory {
+            request_ref,
+            logical_seat_ref,
+            binding_generation,
+            authorization_context,
+        } => {
+            let request = ClearHistoryRequest {
+                request_ref,
+                logical_seat_ref,
+                binding_generation,
+            };
+            let reply = match account_history
+                .and_then(|slot| slot.lock().expect("account history").clone())
+            {
+                Some(history) => {
+                    history.handle_clear_authorized(request, authorization_context.as_ref())
+                }
+                None => ClearHistoryReply {
+                    result: ClearHistoryResult::Unavailable,
+                    request_ref: request.request_ref,
+                    logical_seat_ref: request.logical_seat_ref,
+                    binding_generation: request.binding_generation,
+                },
+            };
+            ControlResponse::ClearAccountHistory {
+                result: reply.result,
+                request_ref: reply.request_ref,
+                logical_seat_ref: reply.logical_seat_ref,
+                binding_generation: reply.binding_generation,
+            }
+        }
         ControlRequest::GrantLogin {
             login_instance,
             login_generation,
@@ -2821,6 +2895,7 @@ mod tests {
             &crate::domain::new_service(None),
             crate::domain::self_peer(),
             &mut Vec::new(),
+            None,
             None,
         );
         assert!(matches!(response, ControlResponse::Err { error } if error == "effects sealed"));

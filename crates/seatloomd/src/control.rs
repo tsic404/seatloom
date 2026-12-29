@@ -2,6 +2,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::account_history::{AuthorizationContext, ClearHistoryResult};
 use seatloom_domain_host::{
     Endpoint, HostGeneration, HostWindowFact, LaunchId, LaunchRequest, LaunchSlot,
     PresentationCommit, SessionBinding, X07,
@@ -219,6 +220,15 @@ pub enum ControlRequest {
         domain: u64,
         host_generation: HostGeneration,
     },
+    /// Trusted management clear of one Logical Seat's account history and
+    /// projection. Authenticated at the local management control plane.
+    ClearAccountHistory {
+        request_ref: String,
+        logical_seat_ref: String,
+        binding_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization_context: Option<AuthorizationContext>,
+    },
 }
 
 /// One Seat in a batch status response. It carries only the opaque reference,
@@ -301,6 +311,13 @@ pub enum ControlResponse {
     },
     TrustedInput {
         events: Vec<TrustedInputEvent>,
+    },
+    /// Reply carries only the result and the echoed request identity.
+    ClearAccountHistory {
+        result: ClearHistoryResult,
+        request_ref: String,
+        logical_seat_ref: String,
+        binding_generation: u64,
     },
     Err {
         error: String,
