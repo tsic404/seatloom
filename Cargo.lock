@@ -606,11 +606,13 @@ dependencies = [
 name = "seatloom-domain-host"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "nix",
  "rand",
  "seatloom-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "xserver-abi",
 ]
