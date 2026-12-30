@@ -32,6 +32,7 @@ use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::domain::{self, HostLaneBinding, HostLanes, SharedDomainHosts};
 use crate::domain_supervision::DomainHostLaunch;
 use crate::proc::{process_start_time, ProcVerifier};
+use crate::render_plane::RenderPlane;
 use crate::revocation::RevocationAuthority;
 use crate::vt::VtProof;
 
@@ -305,6 +306,7 @@ pub struct DaemonHandle {
     display_commands: DisplayCommandQueue,
     managed: bool,
     vt_proof: Option<Arc<VtProof>>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 }
 
 impl DaemonHandle {
@@ -368,6 +370,10 @@ impl DaemonHandle {
         self.display_commands.clone()
     }
 
+    pub fn render_plane(&self) -> Option<Arc<Mutex<RenderPlane>>> {
+        self.render_plane.clone()
+    }
+
     /// In-process control dispatch for the multi-Seat supervisor. The caller
     /// has already authenticated the original peer and bound the Seat id and
     /// generation; no second socket endpoint exists to bypass that check.
@@ -385,7 +391,7 @@ impl DaemonHandle {
         peer: ControlPeer,
     ) -> ControlResponse {
         let mut retired = Vec::new();
-        let response = handle_control_request(
+        let response = handle_control_request_with_render(
             request,
             &self.engine,
             &self.writers,
@@ -397,6 +403,7 @@ impl DaemonHandle {
             &self.domain_hosts,
             peer,
             &mut retired,
+            self.render_plane.as_ref(),
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -413,7 +420,7 @@ impl DaemonHandle {
         peer: ControlPeer,
     ) -> ControlResponse {
         let mut retired = Vec::new();
-        let response = handle_control_request(
+        let response = handle_control_request_with_render(
             request,
             &self.engine,
             &self.writers,
@@ -425,6 +432,7 @@ impl DaemonHandle {
             &self.domain_hosts,
             peer,
             &mut retired,
+            self.render_plane.as_ref(),
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -498,7 +506,7 @@ pub fn start_with_vt_proof(
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    start_with_engine_inner(config, engine, false, true, vt_proof, None)
+    start_with_engine_inner(config, engine, false, true, vt_proof, None, None)
 }
 
 /// Start the daemon with a protected domain-host launch configuration so the
@@ -516,7 +524,15 @@ pub fn start_with_domain_host_launch(
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    start_with_engine_inner(config, engine, false, true, None, Some(domain_host_launch))
+    start_with_engine_inner(
+        config,
+        engine,
+        false,
+        true,
+        None,
+        Some(domain_host_launch),
+        None,
+    )
 }
 
 /// Start the daemon with an explicit output backend. Tests use this to drive
@@ -557,7 +573,7 @@ pub fn start_with_engine(
     engine: Engine,
     managed_display: bool,
 ) -> io::Result<DaemonHandle> {
-    start_with_engine_inner(config, engine, managed_display, true, None, None)
+    start_with_engine_inner(config, engine, managed_display, true, None, None, None)
 }
 
 /// Producer-only start used by the multi-Seat supervisor: control requests are
@@ -569,6 +585,7 @@ pub fn start_with_engine_producer_only(
     managed_display: bool,
     vt_proof: Option<Arc<VtProof>>,
     domain_host_launch: Option<DomainHostLaunch>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 ) -> io::Result<DaemonHandle> {
     start_with_engine_inner(
         config,
@@ -577,6 +594,7 @@ pub fn start_with_engine_producer_only(
         false,
         vt_proof,
         domain_host_launch,
+        render_plane,
     )
 }
 
@@ -587,6 +605,7 @@ fn start_with_engine_inner(
     with_control: bool,
     vt_proof: Option<Arc<VtProof>>,
     domain_host_launch: Option<DomainHostLaunch>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 ) -> io::Result<DaemonHandle> {
     let engine = Arc::new(Mutex::new(engine));
     let seat_id = engine.lock().expect("engine lock").seat_id();
@@ -618,6 +637,7 @@ fn start_with_engine_inner(
     let sockets = Arc::new(Mutex::new(HashMap::new()));
     let sockets_for_accept = Arc::clone(&sockets);
     let producer_shutdown = shutdown.clone();
+    let producer_plane = render_plane.clone();
     let producer_thread = thread::Builder::new()
         .name("seatloomd-producer-accept".to_string())
         .spawn(move || {
@@ -627,6 +647,7 @@ fn start_with_engine_inner(
                 producer_writers,
                 sockets_for_accept,
                 producer_shutdown,
+                producer_plane,
             )
         })?;
     let host_connections: HostConnections = domain_hosts.lanes().clone();
@@ -641,6 +662,7 @@ fn start_with_engine_inner(
         domain_hosts: domain_hosts.clone(),
         host_connections: host_connections.clone(),
         next_host_connection: Arc::new(AtomicU64::new(1)),
+        render_plane: render_plane.clone(),
     };
     let control_shutdown = shutdown.clone();
     let mut threads = vec![producer_thread];
@@ -699,6 +721,7 @@ fn start_with_engine_inner(
         display_commands,
         managed: managed_display,
         vt_proof,
+        render_plane,
     })
 }
 
@@ -739,6 +762,7 @@ fn accept_producers(
     writers: Writers,
     sockets: Arc<Mutex<HashMap<u64, OwnedFd>>>,
     shutdown: Arc<AtomicBool>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match accept(listener.as_raw_fd()) {
@@ -750,6 +774,7 @@ fn accept_producers(
                     engine.clone(),
                     writers.clone(),
                     Some(sockets.clone()),
+                    render_plane.clone(),
                 );
             }
             Err(nix::errno::Errno::EAGAIN) => thread::sleep(Duration::from_millis(20)),
@@ -764,6 +789,7 @@ fn spawn_producer_connection(
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
     sockets: Option<Arc<Mutex<HashMap<u64, OwnedFd>>>>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 ) {
     let credentials = match getsockopt(&fd, sockopt::PeerCredentials) {
         Ok(credentials) => credentials,
@@ -810,7 +836,13 @@ fn spawn_producer_connection(
     let reader_thread = thread::Builder::new()
         .name(format!("seatloomd-producer-reader-{connection}"))
         .spawn(move || {
-            reader_loop(fd, connection, reader_engine.clone(), reader_sender);
+            reader_loop(
+                fd,
+                connection,
+                reader_engine.clone(),
+                reader_sender,
+                render_plane,
+            );
             reader_engine
                 .lock()
                 .expect("engine lock")
@@ -846,6 +878,7 @@ fn reader_loop(
     connection: u64,
     engine: Arc<Mutex<Engine>>,
     sender: Sender<WriterCommand>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 ) {
     loop {
         let packet = match recv_packet(&fd) {
@@ -874,6 +907,48 @@ fn reader_loop(
         // it, so this is what keeps enqueue order equal to id order and stops a
         // finer-grained change event from being discarded as out of order.
         let mut guard = engine.lock().expect("engine lock");
+        let mut rejected = None;
+        if let (Some(plane), Message::SubmitBuffer(submit)) = (render_plane.as_ref(), &message) {
+            let domain = guard.connection_domain(connection);
+            let descriptor = guard.connection_buffer_descriptor(connection, submit.buffer_id);
+            match (domain, descriptor) {
+                (Some(domain), Some(descriptor)) => {
+                    if let Err(rejection) =
+                        plane.lock().expect("render plane lock").prepare_submission(
+                            connection,
+                            header.request_id,
+                            domain,
+                            &descriptor,
+                            submit,
+                        )
+                    {
+                        rejected = Some(rejection);
+                    }
+                }
+                _ => {
+                    rejected = Some(crate::render_plane::PlaneRejection {
+                        reason: Reason::Unavailable,
+                        detail: "domain or buffer descriptor unavailable".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(rejection) = rejected {
+            drop(guard);
+            let wire = WireMessage {
+                message: Message::Error(ProtocolError {
+                    reason: rejection.reason,
+                    detail: Some(format!("render_plane:{}", rejection.detail)),
+                    request_complete: true,
+                }),
+                request_id: header.request_id,
+                generation: header.generation,
+            };
+            if sender.send(WriterCommand::Messages(vec![wire])).is_err() {
+                return;
+            }
+            continue;
+        }
         let outcome = guard.handle(
             connection,
             Inbound {
@@ -883,6 +958,12 @@ fn reader_loop(
                 fds,
             },
         );
+        if let Some(plane) = render_plane.as_ref() {
+            plane
+                .lock()
+                .expect("render plane lock")
+                .observe_outcome(connection, &outcome.out);
+        }
         let sent = sender.send(WriterCommand::Messages(outcome.out)).is_ok();
         drop(guard);
         if !sent {
@@ -970,6 +1051,7 @@ struct ControlShared {
     domain_hosts: SharedDomainHosts,
     host_connections: HostConnections,
     next_host_connection: Arc<AtomicU64>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
 }
 
 fn accept_control(
@@ -1117,7 +1199,7 @@ fn control_connection(
         };
         let mut retired: Vec<(u64, HostGeneration)> = Vec::new();
         let response = if channel == ControlChannel::Supervisor {
-            handle_control_request(
+            handle_control_request_with_render(
                 request,
                 &shared.engine,
                 &shared.writers,
@@ -1129,6 +1211,7 @@ fn control_connection(
                 &shared.domain_hosts,
                 peer,
                 &mut retired,
+                shared.render_plane.as_ref(),
             )
         } else {
             match domain::handle_domain_request(
@@ -1203,7 +1286,38 @@ fn control_connection(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn handle_control_request(
+    request: ControlRequest,
+    engine: &Arc<Mutex<Engine>>,
+    writers: &Writers,
+    trusted: &TrustedInputQueue,
+    commands: &DisplayCommandQueue,
+    seat: Option<SeatTarget>,
+    dm_mode: bool,
+    vt_proof: Option<&Arc<VtProof>>,
+    domain_hosts: &SharedDomainHosts,
+    peer: ControlPeer,
+    retired: &mut Vec<(u64, HostGeneration)>,
+) -> ControlResponse {
+    handle_control_request_with_render(
+        request,
+        engine,
+        writers,
+        trusted,
+        commands,
+        seat,
+        dm_mode,
+        vt_proof,
+        domain_hosts,
+        peer,
+        retired,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_control_request_with_render(
     request: ControlRequest,
     engine: &Arc<Mutex<Engine>>,
     writers: &Writers,
@@ -1215,6 +1329,7 @@ fn handle_control_request(
     domain_hosts: &SharedDomainHosts,
     peer: ControlPeer,
     retired: &mut Vec<(u64, HostGeneration)>,
+    render_plane: Option<&Arc<Mutex<RenderPlane>>>,
 ) -> ControlResponse {
     // Domain-host operations carry their own peer proof and are admitted only
     // through the domain-host service, never through the display-manager
@@ -1259,6 +1374,12 @@ fn handle_control_request(
                         return crate::domain::host_error_response(error);
                     }
                     domain_hosts.start_supervised_host(scope);
+                    if let Some(plane) = render_plane {
+                        plane
+                            .lock()
+                            .expect("render plane lock")
+                            .login_domain(domain, seat);
+                    }
                     ControlResponse::Ok { credential: None }
                 }
                 Err(err) => control_error(err),
@@ -1364,6 +1485,9 @@ fn handle_control_request(
                 .lock()
                 .expect("engine lock")
                 .hotplug(layout_generation);
+            if let Some(plane) = render_plane {
+                plane.lock().expect("render plane lock").reselect_topology();
+            }
             step_response(step, engine)
         }
         ControlRequest::SeatGpuReset => {
@@ -1371,6 +1495,9 @@ fn handle_control_request(
             guard.seal_effects();
             let step = guard.gpu_reset();
             drop(guard);
+            if let Some(plane) = render_plane {
+                plane.lock().expect("render plane lock").reset_gpus();
+            }
             step_response(step, engine)
         }
         ControlRequest::SeatCompositorLost => {
@@ -1453,6 +1580,12 @@ fn handle_control_request(
                 .lock()
                 .expect("engine lock")
                 .quarantine_output(output_id, reason);
+            if let Some(plane) = render_plane {
+                plane
+                    .lock()
+                    .expect("render plane lock")
+                    .quarantine_output(output_id);
+            }
             ControlResponse::Ok { credential: None }
         }
         ControlRequest::ReprobeOutput {
@@ -1464,6 +1597,12 @@ fn handle_control_request(
                 .expect("engine lock")
                 .reprobe_output(output_id, generation)
             {
+                if let Some(plane) = render_plane {
+                    plane
+                        .lock()
+                        .expect("render plane lock")
+                        .reprobe_output(output_id);
+                }
                 ControlResponse::Ok { credential: None }
             } else {
                 ControlResponse::Err {
@@ -1617,6 +1756,12 @@ fn handle_control_request(
                         guard.host_lost(domain);
                     }
                     drop(guard);
+                    if let Some(plane) = render_plane {
+                        plane
+                            .lock()
+                            .expect("render plane lock")
+                            .revoke_domain(domain);
+                    }
                     ControlResponse::Ok { credential: None }
                 }
                 Err(err) => control_error(err),

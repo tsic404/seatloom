@@ -374,6 +374,10 @@ pub struct DisplayManager {
 }
 
 impl DisplayManager {
+    pub fn set_render_plane(&mut self, render_plane: Arc<Mutex<crate::render_plane::RenderPlane>>) {
+        self.committer.set_render_plane(render_plane);
+    }
+
     pub fn new(
         engine: Arc<Mutex<Engine>>,
         outputs: Vec<DisplayOutput>,
