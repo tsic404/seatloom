@@ -66,6 +66,17 @@ pub struct WaylandWindowObservation {
     pub content_digest: u64,
 }
 
+/// A confirmed Wayland window that is no longer present on its endpoint. The
+/// host uses this to retire the corresponding domain window when the client
+/// destroys its surface/role or closes its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaylandWindowRemoval {
+    pub launch_id: LaunchId,
+    pub endpoint: EndpointRef,
+    pub owner: ProcessIdentity,
+    pub window: u64,
+}
+
 /// One validated `wl_buffer` created from a real `wl_shm` pool. The buffer
 /// keeps its own reference to the pool's descriptor, so destroying the pool
 /// object does not release the backing memory while the buffer still exists.
@@ -654,6 +665,7 @@ pub struct WaylandEndpoint {
     endpoint: EndpointRef,
     probe_process: Option<ProcessIdentity>,
     window_facts: Vec<WaylandWindowObservation>,
+    window_removals: Vec<WaylandWindowRemoval>,
     next_view: u64,
 }
 
@@ -668,6 +680,7 @@ impl Default for WaylandEndpoint {
             endpoint: EndpointRef::random(),
             probe_process: None,
             window_facts: Vec::new(),
+            window_removals: Vec::new(),
             next_view: 0,
         }
     }
@@ -771,6 +784,7 @@ impl WaylandEndpoint {
             if keep {
                 index += 1;
             } else {
+                self.retire_client_windows(index);
                 self.clients.remove(index);
             }
         }
@@ -796,12 +810,44 @@ impl WaylandEndpoint {
         std::mem::take(&mut self.window_facts)
     }
 
+    pub fn take_window_removals(&mut self) -> Vec<WaylandWindowRemoval> {
+        std::mem::take(&mut self.window_removals)
+    }
+
     pub fn active_connections(&self) -> usize {
         self.clients.len()
     }
 
     pub fn close_all(&mut self) {
         self.clients.clear();
+    }
+
+    fn record_window_removal(&mut self, index: usize, window: u64) {
+        let launch = self
+            .clients
+            .get(index)
+            .and_then(|client| client.launch.clone());
+        if let Some(launch) = launch {
+            self.window_removals.push(WaylandWindowRemoval {
+                launch_id: launch.launch_id,
+                endpoint: self.endpoint,
+                owner: launch.process,
+                window,
+            });
+        }
+    }
+
+    fn retire_client_windows(&mut self, index: usize) {
+        let windows: Vec<u64> = self
+            .clients
+            .get(index)
+            .into_iter()
+            .flat_map(|client| client.surfaces.values())
+            .filter_map(|surface| surface.window.map(|(window, _)| window))
+            .collect();
+        for window in windows {
+            self.record_window_removal(index, window);
+        }
     }
 
     fn service_client(&mut self, index: usize) -> io::Result<bool> {
@@ -942,7 +988,11 @@ impl WaylandEndpoint {
             }
             (ObjectKind::Surface, 0) => {
                 self.clients[index].objects.remove(&object);
-                self.clients[index].surfaces.remove(&object);
+                if let Some(surface) = self.clients[index].surfaces.remove(&object) {
+                    if let Some((window, _)) = surface.window {
+                        self.record_window_removal(index, window);
+                    }
+                }
                 true
             }
             (ObjectKind::Surface, 3) => {
@@ -1258,10 +1308,18 @@ impl WaylandEndpoint {
                     self.clients[index].objects.remove(&toplevel);
                 }
                 if let Some(wl_surface) = wl_surface {
-                    if let Some(surface) = self.clients[index].surfaces.get_mut(&wl_surface) {
-                        surface.toplevel = false;
-                        surface.configure_serial = None;
-                        surface.acked_configure = None;
+                    let removed =
+                        self.clients[index]
+                            .surfaces
+                            .get_mut(&wl_surface)
+                            .and_then(|surface| {
+                                surface.toplevel = false;
+                                surface.configure_serial = None;
+                                surface.acked_configure = None;
+                                surface.window.take()
+                            });
+                    if let Some((window, _)) = removed {
+                        self.record_window_removal(index, window);
                     }
                 }
                 true
@@ -1328,10 +1386,18 @@ impl WaylandEndpoint {
                     if let Some(wl_surface) =
                         self.clients[index].xdg_surfaces.get(&xdg_surface).copied()
                     {
-                        if let Some(surface) = self.clients[index].surfaces.get_mut(&wl_surface) {
-                            surface.toplevel = false;
-                            surface.configure_serial = None;
-                            surface.acked_configure = None;
+                        let removed =
+                            self.clients[index]
+                                .surfaces
+                                .get_mut(&wl_surface)
+                                .and_then(|surface| {
+                                    surface.toplevel = false;
+                                    surface.configure_serial = None;
+                                    surface.acked_configure = None;
+                                    surface.window.take()
+                                });
+                        if let Some((window, _)) = removed {
+                            self.record_window_removal(index, window);
                         }
                     }
                 }
@@ -1947,6 +2013,26 @@ mod tests {
             1,
             "host keeps serving the peer"
         );
+    }
+
+    #[test]
+    fn destroying_a_wayland_surface_reports_its_window_for_retirement() {
+        let (mut endpoint, mut client) = wayland_app_pair();
+        bind_wayland_app_objects(&mut client);
+        let _pool_fd = bind_wayland_shm_objects(&mut client);
+        bind_wayland_toplevel_role(&mut endpoint, &mut client, 4);
+        write_wayland(&mut client, 4, 1, &7u32.to_ne_bytes()).expect("attach");
+        write_wayland(&mut client, 4, 6, &[]).expect("commit");
+        endpoint.service().expect("service");
+        let facts = endpoint.take_window_facts();
+        assert_eq!(facts.len(), 1);
+        write_wayland(&mut client, 4, 0, &[]).expect("destroy surface");
+        endpoint.service().expect("service destroy");
+        let removals = endpoint.take_window_removals();
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].window, facts[0].window);
+        assert_eq!(removals[0].launch_id, facts[0].launch_id);
+        assert_eq!(removals[0].endpoint, facts[0].endpoint);
     }
 
     #[test]

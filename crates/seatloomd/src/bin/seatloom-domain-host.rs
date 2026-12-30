@@ -25,10 +25,10 @@ use seatloom_domain_host::{
     match_confirmed_launch, parse_display_number, peer_process, prepare_restricted_xauthority,
     probe_wayland_listener, read_x11_query_extension_reply, read_x11_setup_reply,
     read_xauthority_cookie, x11_query_extension_request, x11_setup_request, x11_socket_path,
-    BridgeAnnouncement, BridgeEffect, BridgeError, BridgePrerequisites, BridgeSettings, Endpoint,
-    EndpointReport, HostAppAccess, HostBinding, HostBridge, HostClock, HostWindowFact, Protocol,
-    SystemHostClock, TargetSink, TransferId, WaylandEndpoint, X11OriginAttributor, X11SetupReply,
-    XserverInstance, X07,
+    BridgeAnnouncement, BridgeEffect, BridgeError, BridgePrerequisites, BridgeSettings,
+    DomainHostRuntime, Endpoint, EndpointReport, HostAppAccess, HostBinding, HostBridge, HostClock,
+    HostWindowFact, Protocol, Rect, SystemHostClock, TargetSink, TransferId, WaylandEndpoint,
+    X11OriginAttributor, X11SetupReply, XserverInstance, X07,
 };
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 
@@ -181,6 +181,13 @@ fn run() -> io::Result<()> {
     let clock = SystemHostClock;
     let mut bridge = HostBridge::new(binding.instance_generation)
         .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut domain_runtime = DomainHostRuntime::new(
+        args.domain,
+        binding.host_generation,
+        &binding.scope,
+        Rect::new(0, 0, args.width as i32, args.height as i32),
+    )
+    .map_err(|error| io::Error::other(format!("domain host model failed: {error}")))?;
     let mut loop_error: Option<io::Error> = None;
     let mut last_prerequisites = prerequisites;
 
@@ -208,7 +215,30 @@ fn run() -> io::Result<()> {
             loop_error = Some(error);
             break;
         }
+        if let Err(error) = domain_runtime.retain_access(&access) {
+            loop_error = Some(io::Error::other(format!(
+                "domain host access reconciliation failed: {error}"
+            )));
+            break;
+        }
+        for removal in wayland.take_window_removals() {
+            if let Err(error) = domain_runtime.apply_wayland_removal(&removal) {
+                loop_error = Some(io::Error::other(format!(
+                    "domain host Wayland retirement failed: {error}"
+                )));
+                break;
+            }
+        }
+        if loop_error.is_some() {
+            break;
+        }
         for observation in wayland.take_window_facts() {
+            if let Err(error) = domain_runtime.apply_wayland_observation(&observation) {
+                loop_error = Some(io::Error::other(format!(
+                    "domain host Wayland model update failed: {error}"
+                )));
+                break;
+            }
             let fact = HostWindowFact {
                 domain: args.domain,
                 host_generation: binding.host_generation,
@@ -261,7 +291,24 @@ fn run() -> io::Result<()> {
         } else {
             Vec::new()
         };
+        for removal in x11_origin.take_window_removals() {
+            if let Err(error) = domain_runtime.apply_x11_removal(&removal) {
+                loop_error = Some(io::Error::other(format!(
+                    "domain host X11 retirement failed: {error}"
+                )));
+                break;
+            }
+        }
+        if loop_error.is_some() {
+            break;
+        }
         for observation in observations {
+            if let Err(error) = domain_runtime.apply_x11_observation(&observation) {
+                loop_error = Some(io::Error::other(format!(
+                    "domain host X11 model update failed: {error}"
+                )));
+                break;
+            }
             let fact = HostWindowFact {
                 domain: args.domain,
                 host_generation: binding.host_generation,

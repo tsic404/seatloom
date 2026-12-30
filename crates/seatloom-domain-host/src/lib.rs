@@ -15,11 +15,14 @@
 //! trusting what a client reports.
 
 pub mod bridge;
+pub mod domain;
 pub mod endpoint;
 pub mod generation;
+pub mod geometry;
 pub mod host;
 pub mod launch;
 pub mod libxserver;
+pub mod runtime;
 pub mod service;
 pub mod wire;
 pub mod x11_origin;
@@ -33,6 +36,7 @@ pub use bridge::{
 };
 pub use endpoint::{Endpoint, EndpointError, EndpointSet, EndpointState, Protocol, PublicEndpoint};
 pub use generation::{EndpointRef, HostGeneration, LaunchId, LaunchSlot};
+pub use geometry::{logical_size, Point, Rect, Region, Size, Transform};
 pub use host::{
     restricted_xauthority_path, HostBinding, HostError, HostLoss, HostRecord, HostReservation,
     HostScope, HostStart, HostSupervisor, ProcessIdentity, ProcessProofSource, RendererLoss,
@@ -49,6 +53,7 @@ pub use libxserver::{
     probe_library, InstanceFactory, LinkedLibrary, SymbolTable, XserverError, XserverInstance,
     ABI_V2_SYMBOLS, HOST_INPUT_SYMBOL, HOST_KEYMAP_SYMBOL,
 };
+pub use runtime::DomainHostRuntime;
 pub use service::{
     DomainHostService, EndpointReport, HostClock, LaunchQuery, ManualHostClock, ProcessProbe,
     StaticProcessProbe, SupervisedLaunchTarget, SystemHostClock,
@@ -57,6 +62,9 @@ pub use wire::{
     encode_xauthority_entry, match_confirmed_launch, parse_display_number, peer_process,
     prepare_restricted_xauthority, probe_wayland_listener, read_x11_query_extension_reply,
     read_x11_setup_reply, read_xauthority_cookie, x11_query_extension_request, x11_setup_request,
-    x11_socket_path, WaylandEndpoint, WaylandWindowObservation, X11SetupReply, XAUTH_COOKIE_NAME,
+    x11_socket_path, WaylandEndpoint, WaylandWindowObservation, WaylandWindowRemoval,
+    X11SetupReply, XAUTH_COOKIE_NAME,
 };
-pub use x11_origin::{OriginError, X11OriginAttributor, X11OriginBackend, X11WindowObservation};
+pub use x11_origin::{
+    OriginError, X11OriginAttributor, X11OriginBackend, X11WindowObservation, X11WindowRemoval,
+};
