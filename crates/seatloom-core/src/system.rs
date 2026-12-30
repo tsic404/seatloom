@@ -8,6 +8,7 @@
 //! authorization and buffer facts; it calls into this coordinator rather than
 //! duplicating any of them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -44,6 +45,26 @@ pub struct RouteFacts {
     pub authorization_generation: u32,
 }
 
+/// Facts the control plane derives for a replacement renderer frame. A
+/// recovery candidate is admitted only when the source instance is the
+/// current renderer generation and the frame is a full-output frame in the
+/// ordinary desktop state; an earlier candidate of the same domain cannot use
+/// this path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryFrameFacts {
+    pub expected_renderer_generation: u64,
+    pub frame_renderer_generation: u64,
+    pub source_authorized: bool,
+    pub full_coverage: bool,
+}
+
+pub struct HostRecoveryFrameFacts {
+    pub expected_host_generation: [u8; 16],
+    pub frame_host_generation: [u8; 16],
+    pub source_authorized: bool,
+    pub full_coverage: bool,
+}
+
 impl RouteFacts {
     pub fn none() -> Self {
         RouteFacts {
@@ -60,6 +81,7 @@ pub struct SystemSeat {
     router: InputRouter,
     trusted: TrustedUiState,
     gate: WriteGate,
+    candidate_rights: HashMap<u64, bool>,
     trace: DiagnosticTrace,
     outputs: Vec<OutputHandle>,
     clock: Arc<dyn Clock>,
@@ -78,6 +100,7 @@ impl SystemSeat {
             router: InputRouter::new(),
             trusted: TrustedUiState::new(),
             gate: WriteGate::new(),
+            candidate_rights: HashMap::new(),
             trace: DiagnosticTrace::new(DEFAULT_TRACE_CAPACITY),
             outputs,
             clock,
@@ -141,6 +164,44 @@ impl SystemSeat {
 
     pub fn route_generation(&self) -> u32 {
         self.router.route_generation(self.seat_id)
+    }
+
+    pub fn first_frame_proven(&self) -> bool {
+        self.lifecycle.first_frame_proven()
+    }
+
+    pub fn candidate_rights_open(&self, domain: u64) -> bool {
+        self.candidate_rights.get(&domain).copied().unwrap_or(true)
+    }
+
+    /// Renderer loss closes the candidate gate immediately; ordinary input is
+    /// sealed separately by the caller.
+    pub fn withdraw_candidates(&mut self, domain: u64) {
+        self.candidate_rights.insert(domain, false);
+    }
+
+    /// A replacement renderer generation admitted by system supervision may
+    /// submit its full-scene replay through the candidate gate; ordinary
+    /// input stays sealed until the presented frame matches host geometry.
+    pub fn reopen_candidate_rights(&mut self, domain: u64) {
+        self.candidate_rights.insert(domain, true);
+    }
+
+    /// Reopen the ordinary route for the current producer after a replacement
+    /// renderer presented a matching full frame.
+    pub fn reopen_normal_route(
+        &mut self,
+        domain: u64,
+        producer_id: u64,
+        authorization_generation: u32,
+    ) {
+        self.router.open_normal_route(
+            self.seat_id,
+            self.lifecycle.seat_generation(),
+            domain,
+            producer_id,
+            authorization_generation,
+        );
     }
 
     pub fn active_route_producer(&self) -> Option<(u64, u64)> {
@@ -300,6 +361,65 @@ impl SystemSeat {
         output_id: u64,
         output_generation: u32,
         path: PresentationPath,
+        domain: u64,
+    ) -> Result<(), WriteGateError> {
+        if !self.candidate_rights_open(domain) {
+            return Err(WriteGateError::CandidateRevoked);
+        }
+        self.admit_trusted_frame(output_id, output_generation, path)
+    }
+
+    /// Protected first-frame entry for a replacement renderer generation.
+    /// Ordinary candidates remain withdrawn. The admission itself verifies
+    /// that the frame came from the current replacement renderer, carries a
+    /// current authorized source and covers the full output, and that the
+    /// seat is in the ordinary desktop state. Only then does the trusted and
+    /// quarantine gate run.
+    pub fn admit_recovery_frame(
+        &self,
+        output_id: u64,
+        output_generation: u32,
+        path: PresentationPath,
+        facts: &RecoveryFrameFacts,
+    ) -> Result<(), WriteGateError> {
+        if self.state() != SeatState::Desktop
+            || facts.expected_renderer_generation == 0
+            || facts.frame_renderer_generation != facts.expected_renderer_generation
+            || !facts.source_authorized
+            || !facts.full_coverage
+        {
+            return Err(WriteGateError::CandidateRevoked);
+        }
+        self.admit_trusted_frame(output_id, output_generation, path)
+    }
+
+    /// Protected C-R9 replacement-host entry. A lost domain keeps ordinary
+    /// candidates withdrawn; only a full frame bound to the replacement
+    /// host generation may pass while the Seat is Preparing or Desktop. A
+    /// locked or not-yet-replaced seat stays closed.
+    pub fn admit_host_recovery_frame(
+        &self,
+        output_id: u64,
+        output_generation: u32,
+        path: PresentationPath,
+        facts: &HostRecoveryFrameFacts,
+    ) -> Result<(), WriteGateError> {
+        if !matches!(self.state(), SeatState::Preparing | SeatState::Desktop)
+            || facts.expected_host_generation == [0u8; 16]
+            || facts.frame_host_generation != facts.expected_host_generation
+            || !facts.source_authorized
+            || !facts.full_coverage
+        {
+            return Err(WriteGateError::CandidateRevoked);
+        }
+        self.admit_trusted_frame(output_id, output_generation, path)
+    }
+
+    fn admit_trusted_frame(
+        &self,
+        output_id: u64,
+        output_generation: u32,
+        path: PresentationPath,
     ) -> Result<(), WriteGateError> {
         let requirement = self.trusted.requirement(output_id);
         self.gate
@@ -327,6 +447,21 @@ impl SystemSeat {
         let _ = self.router.clear_trusted_challenge(self.seat_id);
         self.seal_input();
         generation
+    }
+
+    /// Seal the ordinary route only when its active producer belongs to the
+    /// affected domain.
+    pub fn seal_domain_route(&mut self, domain: u64) {
+        if self
+            .router
+            .seal_domain_route(self.seat_id, domain)
+            .is_some()
+        {
+            let event = self
+                .seat_event(TraceName::InputSealed, TraceResult::Sealed)
+                .with_transition("sealed");
+            let _ = self.emit(event);
+        }
     }
 
     pub fn route_input(&mut self, event: &InputEvent) -> RouteDecision {
@@ -873,7 +1008,7 @@ mod tests {
 
         // Direct scanout is refused while trusted UI is visible.
         assert!(seat
-            .admit_frame(1, 1, PresentationPath::DirectScanout)
+            .admit_frame(1, 1, PresentationPath::DirectScanout, 1)
             .is_err());
         seat.quarantine_output(1, 1, QuarantineReason::TrustedCoverageUnproven);
         assert_eq!(
@@ -881,7 +1016,7 @@ mod tests {
             Some(QuarantineReason::TrustedCoverageUnproven)
         );
         assert!(seat
-            .admit_frame(1, 1, PresentationPath::FullSystemComposition)
+            .admit_frame(1, 1, PresentationPath::FullSystemComposition, 1)
             .is_err());
         assert!(seat.hide_trusted_layer(1, layer.layer_id).is_some());
         assert!(!seat.trusted_coverage_proven(1, 1));

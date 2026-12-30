@@ -16,6 +16,7 @@ pub mod error;
 pub mod fixtures;
 pub mod header;
 pub mod message;
+pub mod pixel;
 pub mod tlv;
 
 pub use error::WireError;
@@ -24,4 +25,5 @@ pub use header::{
     PROTOCOL_MINOR,
 };
 pub use message::*;
+pub use pixel::{pixel_bytes_digest, pixel_content_digest};
 pub use tlv::{Tlv, TlvReader, TlvWriter, Value};

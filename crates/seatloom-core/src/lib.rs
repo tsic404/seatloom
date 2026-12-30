@@ -42,7 +42,10 @@ pub use diagnostic::{
     EVENT_SCHEMA_VERSION,
 };
 pub use drm::{DrmKmsBackend, DrmKmsDevice, FramebufferId, KmsOps, KmsOutput, PlaneRequest};
-pub use engine::{DeviceInputDelivery, Engine, HandleOutcome, Inbound};
+pub use engine::{
+    DeviceInputDelivery, Engine, EnginePresentationReceipt, HandleOutcome, HostRecoveryError,
+    HostRecoveryProof, HostWindowBinding, Inbound,
+};
 pub use greeter::{
     GreeterAction, GreeterChallenge, GreeterFocus, GreeterLayout, GreeterPhase, GreeterPurpose,
     GreeterSubmission, GreeterView, LayoutMode,

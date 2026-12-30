@@ -35,6 +35,8 @@ pub struct SessionLaunch {
     pub login_generation: u32,
     pub domain: u64,
     pub pam_service: String,
+    pub session_instance: u64,
+    pub session_control_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -227,6 +229,13 @@ impl SessionLauncher for ProcessSessionLauncher {
         );
         command.env("SEATLOOM_DOMAIN", request.domain.to_string());
         command.env("SEATLOOM_PAM_SERVICE", &request.pam_service);
+        command.env(
+            "SEATLOOM_SESSION_INSTANCE",
+            request.session_instance.to_string(),
+        );
+        if let Some(socket) = &request.session_control_socket {
+            command.env("SEATLOOM_SESSION_CONTROL_SOCKET", socket);
+        }
         for (key, value) in &identity.pam_env {
             command.env(key, value);
         }
@@ -237,7 +246,7 @@ impl SessionLauncher for ProcessSessionLauncher {
             PathBuf::from("/")
         });
         // SAFETY: the pre-exec closure only calls async-signal-safe libc
-        // operations: setsid, initgroups, setgid/setuid and dup2/fcntl. It runs
+        // operations: setpgid, initgroups, setgid/setuid and dup2/fcntl. It runs
         // after fork and before exec in the child.
         unsafe {
             command.pre_exec(move || {
@@ -253,7 +262,10 @@ impl SessionLauncher for ProcessSessionLauncher {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                if nix::libc::setsid() < 0 {
+                // Stay in the daemon's session as a process group leader so
+                // the supervisor can place launched applications into this
+                // supervised group without crossing sessions.
+                if nix::libc::setpgid(0, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if current_uid != uid {
@@ -554,6 +566,8 @@ mod tests {
             login_generation: 1,
             domain: 1,
             pam_service: "seatloom".to_string(),
+            session_instance: 1,
+            session_control_socket: None,
         }
     }
 

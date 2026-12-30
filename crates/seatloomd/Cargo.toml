@@ -9,6 +9,7 @@ description = "Seatloom system compositor daemon: producer endpoint and control 
 [dependencies]
 seatloom-protocol.workspace = true
 seatloom-core.workspace = true
+seatloom-domain-host.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

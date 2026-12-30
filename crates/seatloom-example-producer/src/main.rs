@@ -291,6 +291,11 @@ fn run_producer(args: &Args) -> Result<(), SdkError> {
         color_space: output.color_spaces.first().cloned(),
         transfer_function: output.transfer_functions.first().cloned(),
         transform: Some(output.transform),
+        host_generation: None,
+        launch_id: None,
+        window: None,
+        view: None,
+        host_hit_revision: None,
     };
     let request = client.submit(submission.clone(), fence_read.as_fd())?;
     println!("producer: submitted frame 1 as request {request}");

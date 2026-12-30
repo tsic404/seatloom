@@ -37,6 +37,7 @@ fn fixture() -> Fixture {
         control_socket: dir.path().join("control.sock"),
         seat,
         authority_uid: getuid().as_raw(),
+        trusted_supervisor: None,
     })
     .expect("daemon starts");
     Fixture { _dir: dir, handle }
@@ -139,6 +140,11 @@ fn present_first_frame(client: &Client) {
         color_space: output.color_spaces.first().cloned(),
         transfer_function: output.transfer_functions.first().cloned(),
         transform: Some(output.transform),
+        host_generation: None,
+        launch_id: None,
+        window: None,
+        view: None,
+        host_hit_revision: None,
     };
     let request = client
         .submit(submission, fence_read.as_fd())
@@ -968,6 +974,11 @@ fn concurrent_frames_do_not_hide_a_capability_withdrawal() {
                     color_space: Some("srgb".to_string()),
                     transfer_function: Some("srgb".to_string()),
                     transform: Some(0),
+                    host_generation: None,
+                    launch_id: None,
+                    window: None,
+                    view: None,
+                    host_hit_revision: None,
                 };
                 let (fence_read, fence_write) = nix::unistd::pipe().expect("fence");
                 nix::unistd::write(fence_write.as_fd(), b"x").expect("signal");
