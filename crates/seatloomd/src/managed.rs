@@ -2384,7 +2384,7 @@ fn start_managed_seat(
         seat_id: seat.seat_id,
         name: deployment_seat.logical_seat.clone(),
     };
-    let runtime = match SeatRuntime::start(
+    let runtime = match SeatRuntime::start_managed(
         spec.clone(),
         SeatConfig {
             seat_id: seat.seat_id,
@@ -2407,6 +2407,7 @@ fn start_managed_seat(
         Some(seat.domain.clone()),
         Some(crate::domain::self_binding()),
         Some(crate::domain_supervision::DomainHostLaunch::from_deployment(ctx.config)),
+        Arc::new(crate::render_workers::ManagedRenderDeviceProvider::from_deployment(ctx.config)),
     ) {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -2415,6 +2416,14 @@ fn start_managed_seat(
             return Err((name, format!("runtime start failed: {err}")));
         }
     };
+    let node = seat
+        .session
+        .lock()
+        .expect("managed session")
+        .device_node()
+        .clone();
+    let output_ids = (1..=seat_outputs.len() as u64).collect::<Vec<_>>();
+    let _ = runtime.configure_managed_render_device(&node, &output_ids);
     if let Some(display) = runtime.display() {
         let mut manager = display.lock().expect("display manager");
         // Submission acceptance binds the whole current protected deployment

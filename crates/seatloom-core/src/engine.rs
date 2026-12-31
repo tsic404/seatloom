@@ -1699,6 +1699,27 @@ impl Engine {
             .map(|producer| producer.connection)
     }
 
+    /// Domain that owns the active producer on `connection`.
+    pub fn connection_domain(&self, connection: u64) -> Option<DomainId> {
+        let producer_id = self.connections.get(&connection)?.producer_id?;
+        self.producers
+            .get(&producer_id)
+            .map(|producer| producer.domain)
+    }
+
+    /// Current descriptor registered for `buffer_id` on `connection`.
+    pub fn connection_buffer_descriptor(
+        &self,
+        connection: u64,
+        buffer_id: u64,
+    ) -> Option<BufferDescriptor> {
+        self.connections
+            .get(&connection)?
+            .buffers
+            .get(&buffer_id)
+            .map(|buffer| buffer.descriptor.clone())
+    }
+
     /// Connection-scoped event sequence, shared by all asynchronous events.
     /// Input events use the same sequence as presented/reusable/revoked.
     pub fn allocate_event_id(&mut self, connection: u64) -> Option<u64> {

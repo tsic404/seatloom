@@ -63,6 +63,11 @@ pub struct DeploymentConfig {
     pub domain_host_display_max: u32,
     pub domain_host_attach_timeout_ms: u64,
     pub domain_host_stop_timeout_ms: u64,
+    /// Release-owned ordinary render Worker executable used for probe
+    /// handshakes. Absent keeps render admission fail-closed.
+    pub render_worker_executable: Option<PathBuf>,
+    /// Protected device-authority capability profile rows for C-US2.
+    pub render_worker_profiles: Option<PathBuf>,
     pub seat_unit_template: String,
     pub service_account: String,
     pub service_uid: u32,
@@ -197,6 +202,26 @@ impl DeploymentConfig {
             }
             Ok(path)
         };
+        let optional_path = |key: &str, label: &str| -> Result<Option<PathBuf>, DeploymentError> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => {
+                    let text = value
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .ok_or_else(|| {
+                            DeploymentError::Invalid(format!("{label} must be a non-empty string"))
+                        })?;
+                    let path = PathBuf::from(text);
+                    if !path.is_absolute() {
+                        return Err(DeploymentError::Invalid(format!(
+                            "{label} must be an absolute path"
+                        )));
+                    }
+                    Ok(Some(path))
+                }
+            }
+        };
         let u64_value = |key: &str, unconfigured: &str| -> Result<u64, DeploymentError> {
             let value = require(key, unconfigured)?;
             value.as_u64().ok_or_else(|| {
@@ -264,6 +289,14 @@ impl DeploymentConfig {
         )?;
         let domain_host_stop_timeout_ms =
             positive_u64("domain_host_stop_timeout_ms", "domain host stop timeout")?;
+        let render_worker_executable = optional_path(
+            "render_worker_executable",
+            "managed render Worker executable path",
+        )?;
+        let render_worker_profiles = optional_path(
+            "render_worker_profiles",
+            "managed render capability profile path",
+        )?;
         let seat_unit_template = string("seat_unit_template", "per-seat unit naming")?;
         let _ = parse_unit_template(&seat_unit_template)?;
         let service_account = string("service_account", "service account name")?;
@@ -405,6 +438,8 @@ impl DeploymentConfig {
             domain_host_display_max,
             domain_host_attach_timeout_ms,
             domain_host_stop_timeout_ms,
+            render_worker_executable,
+            render_worker_profiles,
             seat_unit_template,
             service_account,
             service_uid,

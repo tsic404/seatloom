@@ -533,6 +533,7 @@ pub struct SeatEffectCommitter {
     gate: Arc<StartGate>,
     authority: Arc<RevocationAuthority>,
     domain_hosts: Option<crate::domain::SharedDomainHosts>,
+    render_plane: Option<Arc<Mutex<crate::render_plane::RenderPlane>>>,
     owner_token: Option<u64>,
     /// Serializes a PAM segment's freshness check and side effect with
     /// cancel/seal, without holding the Engine lock across PAM calls.
@@ -601,6 +602,7 @@ impl SeatEffectCommitter {
             segments,
             authority,
             domain_hosts: None,
+            render_plane: None,
             owner_token: None,
             active: None,
             operating_output: None,
@@ -637,6 +639,10 @@ impl SeatEffectCommitter {
     /// the current owner.
     pub fn set_owner_token(&mut self, owner_token: u64) {
         self.owner_token = Some(owner_token);
+    }
+
+    pub fn set_render_plane(&mut self, render_plane: Arc<Mutex<crate::render_plane::RenderPlane>>) {
+        self.render_plane = Some(render_plane);
     }
 
     /// Attach the seat's managed-domain host ledger so a real login registers
@@ -1222,7 +1228,12 @@ impl SeatEffectCommitter {
         if let Some(hook) = &self.before_domain_revoke {
             hook();
         }
-        revoke_domain_locked(&mut engine, &mut self.active, self.domain_hosts.as_ref());
+        revoke_domain_locked(
+            &mut engine,
+            &mut self.active,
+            self.domain_hosts.as_ref(),
+            self.render_plane.as_ref(),
+        );
         engine.system_mut().force_seal();
         view.set_purpose(GreeterPurpose::Login);
         // The logout transition always passes through closed presentation
@@ -2361,6 +2372,12 @@ impl SeatEffectCommitter {
                     }
                     hosts.start_supervised_host(scope);
                 }
+                if let Some(plane) = &self.render_plane {
+                    plane
+                        .lock()
+                        .expect("render plane lock")
+                        .login_domain(domain, grant.seat);
+                }
                 self.next_login += 1;
                 self.next_domain += 1;
                 let now = self.now();
@@ -2664,7 +2681,12 @@ impl SeatEffectCommitter {
         if engine.system().state() != SeatState::Preparing {
             return CommitOutcome::Deferred;
         }
-        revoke_domain_locked(&mut engine, &mut self.active, self.domain_hosts.as_ref());
+        revoke_domain_locked(
+            &mut engine,
+            &mut self.active,
+            self.domain_hosts.as_ref(),
+            self.render_plane.as_ref(),
+        );
         let step = engine.system_mut().preparation_timeout(false);
         if step.state != SeatState::Greeter {
             return CommitOutcome::Deferred;
@@ -2719,7 +2741,12 @@ impl SeatEffectCommitter {
         if self.now() < deadline {
             return CommitOutcome::Deferred;
         }
-        revoke_domain_locked(&mut engine, &mut self.active, self.domain_hosts.as_ref());
+        revoke_domain_locked(
+            &mut engine,
+            &mut self.active,
+            self.domain_hosts.as_ref(),
+            self.render_plane.as_ref(),
+        );
         let step = engine.system_mut().preparation_timeout(false);
         if step.state != SeatState::Greeter {
             return CommitOutcome::Deferred;
@@ -2804,6 +2831,9 @@ impl SeatEffectCommitter {
             AuthorityKind::GpuReset => {
                 let generation = engine.seal_effects();
                 engine.gpu_reset();
+                if let Some(plane) = &self.render_plane {
+                    plane.lock().expect("render plane lock").reset_gpus();
+                }
                 generation
             }
             AuthorityKind::CompositorLost => {
@@ -3008,6 +3038,7 @@ fn revoke_domain_locked(
     engine: &mut Engine,
     active: &mut Option<ActiveLogin>,
     domain_hosts: Option<&crate::domain::SharedDomainHosts>,
+    render_plane: Option<&Arc<Mutex<crate::render_plane::RenderPlane>>>,
 ) {
     let Some(login) = active.as_mut() else {
         return;
@@ -3016,6 +3047,12 @@ fn revoke_domain_locked(
         return;
     }
     let _ = engine.revoke_domain(login.domain, seatloom_protocol::Reason::Unavailable);
+    if let Some(plane) = render_plane {
+        plane
+            .lock()
+            .expect("render plane lock")
+            .revoke_domain(login.domain);
+    }
     if let Some(hosts) = domain_hosts {
         retire_domain_hosts(hosts, login.domain, "revoked");
     }

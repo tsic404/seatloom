@@ -29,6 +29,7 @@ use crate::display_manager::{
     DisplayCommandQueue, DisplayManager, DisplayManagerConfig, DisplayOutput,
 };
 use crate::proc::ProcVerifier;
+use crate::render_plane::{RenderDeviceProvider, SystemRenderDeviceProvider};
 use crate::server::{self, DaemonConfig, DaemonHandle, TrustedInputQueue};
 
 use crate::vt::VtProof;
@@ -139,6 +140,7 @@ pub struct SeatRuntime {
     shutdown: Arc<AtomicBool>,
     flags: Arc<SeatFlags>,
     device_card: Option<String>,
+    render_plane: Option<Arc<Mutex<crate::render_plane::RenderPlane>>>,
 }
 
 impl SeatRuntime {
@@ -163,6 +165,95 @@ impl SeatRuntime {
         trusted_supervisor: Option<SupervisorBinding>,
         domain_host_launch: Option<crate::domain_supervision::DomainHostLaunch>,
     ) -> io::Result<Self> {
+        Self::start_inner(
+            spec,
+            seat,
+            display_outputs,
+            backend,
+            producer_socket,
+            control_socket,
+            authority_uid,
+            managed_display,
+            display,
+            quarantined,
+            vt_proof,
+            device_card,
+            trusted_supervisor,
+            domain_host_launch,
+            false,
+            None,
+        )
+    }
+
+    /// Formal managed entry: installs the production render-plane coordinator
+    /// around the real producer and control paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_managed(
+        spec: SeatSpec,
+        seat: SeatConfig,
+        display_outputs: Vec<DisplayOutput>,
+        backend: Box<dyn PresentationBackend>,
+        producer_socket: PathBuf,
+        control_socket: PathBuf,
+        authority_uid: u32,
+        managed_display: bool,
+        display: Option<SeatDisplayDeps>,
+        quarantined: bool,
+        vt_proof: Option<Arc<VtProof>>,
+        device_card: Option<String>,
+        trusted_supervisor: Option<SupervisorBinding>,
+        domain_host_launch: Option<crate::domain_supervision::DomainHostLaunch>,
+        render_provider: Arc<dyn RenderDeviceProvider>,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            spec,
+            seat,
+            display_outputs,
+            backend,
+            producer_socket,
+            control_socket,
+            authority_uid,
+            managed_display,
+            display,
+            quarantined,
+            vt_proof,
+            device_card,
+            trusted_supervisor,
+            domain_host_launch,
+            true,
+            Some(render_provider),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        spec: SeatSpec,
+        seat: SeatConfig,
+        display_outputs: Vec<DisplayOutput>,
+        backend: Box<dyn PresentationBackend>,
+        producer_socket: PathBuf,
+        control_socket: PathBuf,
+        authority_uid: u32,
+        managed_display: bool,
+        display: Option<SeatDisplayDeps>,
+        quarantined: bool,
+        vt_proof: Option<Arc<VtProof>>,
+        device_card: Option<String>,
+        trusted_supervisor: Option<SupervisorBinding>,
+        domain_host_launch: Option<crate::domain_supervision::DomainHostLaunch>,
+        enable_render_plane: bool,
+        render_provider: Option<Arc<dyn RenderDeviceProvider>>,
+    ) -> io::Result<Self> {
+        let render_plane = if enable_render_plane && managed_display && !quarantined {
+            let provider = render_provider.unwrap_or_else(|| {
+                Arc::new(SystemRenderDeviceProvider) as Arc<dyn RenderDeviceProvider>
+            });
+            Some(Arc::new(Mutex::new(
+                crate::render_plane::RenderPlane::with_provider(&seat.outputs, provider),
+            )))
+        } else {
+            None
+        };
         let engine = Engine::new(
             EngineConfig::new(seat.clone()),
             Arc::new(SystemClock),
@@ -194,6 +285,7 @@ impl SeatRuntime {
             managed_display,
             vt_proof.clone(),
             domain_host_launch,
+            render_plane.clone(),
         )?;
         let engine = handle.engine();
         let authority = handle.revocation_authority();
@@ -216,6 +308,9 @@ impl SeatRuntime {
             );
             manager.set_domain_hosts(handle.domain_hosts());
             manager.set_session_control_path(handle.session_control_path());
+            if let Some(plane) = &render_plane {
+                manager.set_render_plane(plane.clone());
+            }
             gate = Some(manager.gate());
             if !quarantined {
                 manager
@@ -256,6 +351,7 @@ impl SeatRuntime {
                 vt_proof,
             }),
             device_card,
+            render_plane,
         })
     }
 
@@ -347,6 +443,7 @@ impl SeatRuntime {
             &self.engine,
             self.gate.as_ref(),
             self.flags.vt_proof.as_ref(),
+            self.render_plane.as_ref(),
         );
         self.flags.quarantined.store(true, Ordering::SeqCst);
         self.shutdown.store(true, Ordering::SeqCst);
@@ -357,6 +454,23 @@ impl SeatRuntime {
 
     pub fn device_card(&self) -> Option<&str> {
         self.device_card.as_deref()
+    }
+
+    pub fn render_plane(&self) -> Option<Arc<Mutex<crate::render_plane::RenderPlane>>> {
+        self.render_plane.clone()
+    }
+
+    pub fn configure_managed_render_device(
+        &self,
+        node: &crate::managed_session::DeviceNode,
+        outputs: &[u64],
+    ) -> Result<(), String> {
+        self.render_plane
+            .as_ref()
+            .ok_or_else(|| "managed render plane is not enabled".to_string())?
+            .lock()
+            .expect("render plane lock")
+            .configure_managed_device(node, outputs)
     }
 
     pub fn set_input_enabled(&self, enabled: bool) {
@@ -394,6 +508,7 @@ pub fn isolate_runtime(
     engine: &Arc<Mutex<Engine>>,
     gate: Option<&Arc<crate::starter::StartGate>>,
     vt_proof: Option<&Arc<crate::vt::VtProof>>,
+    render_plane: Option<&Arc<Mutex<crate::render_plane::RenderPlane>>>,
 ) {
     if let Some(gate) = gate {
         gate.force_seal();
@@ -404,6 +519,13 @@ pub fn isolate_runtime(
         engine.system_mut().quarantine();
         for output_id in engine.output_ids() {
             engine.quarantine_output(output_id, seatloom_core::QuarantineReason::StopScanUnproven);
+        }
+    }
+    if let Some(plane) = render_plane {
+        let mut plane = plane.lock().expect("render plane lock");
+        let outputs = plane.outputs();
+        for output_id in outputs {
+            plane.quarantine_output(output_id);
         }
     }
     if let Some(proof) = vt_proof {
@@ -817,7 +939,8 @@ pub fn logical_seats(deployment: &[String], filter: &[String]) -> Result<Vec<Sea
 pub(crate) mod tests {
     use super::*;
     use std::os::fd::BorrowedFd;
-    use std::sync::atomic::AtomicUsize;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
 
     use seatloom_core::auth::{AuthPermit, PendingAuthentication};
@@ -832,6 +955,79 @@ pub(crate) mod tests {
     use crate::control::{ControlRequest, ControlResponse, TrustedInputEvent};
     use crate::display_manager::{DisplayCommand, DisplayManagerConfig};
     use crate::effect::AuthorityKind;
+    use crate::render_workers::{ManagedRenderDeviceProvider, ManagedRenderWorkerConfig};
+
+    fn managed_worker_fixture(
+        root: &std::path::Path,
+    ) -> (
+        crate::managed_session::DeviceNode,
+        Arc<ManagedRenderDeviceProvider>,
+        PathBuf,
+    ) {
+        let sysfs = root.join("sysfs");
+        let parent = sysfs.join("devices/pci0000:00/0000:00:02.0");
+        let render = sysfs.join("class/drm/renderD128");
+        std::fs::create_dir_all(&parent).expect("gpu parent");
+        std::fs::create_dir_all(&render).expect("render node");
+        symlink(&parent, render.join("device")).expect("render device link");
+        let parent = std::fs::canonicalize(parent).expect("canonical gpu parent");
+        let device = crate::managed_session::DeviceNode {
+            major: 226,
+            minor: 0,
+            rdev: 226,
+            gpu_parent: Some(parent),
+            connectors: vec!["DP-1".to_string()],
+        };
+        let mode_file = root.join("worker-mode");
+        let profile_file = root.join("profiles.json");
+        let executable = root.join("render-worker");
+        let script = format!(
+            "#!/bin/sh\n\
+             [ \"$(cat {mode})\" = absent ] && exit 1\n\
+             IFS= read -r req\n\
+             gpu=$(printf '%s' \"$req\" | sed -n 's/.*\"gpu_generation\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+             worker=$(printf '%s' \"$req\" | sed -n 's/.*\"worker_generation\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+             printf '{{\"gpu_generation\":%s,\"worker_generation\":%s,\"proofs\":[{{\"api\":\"vulkan\",\"fence_proven\":true,\"formats\":[{{\"fourcc\":{fourcc},\"modifier\":0}}],\"sync_types\":[1],\"max_width\":4096,\"max_height\":4096,\"effects\":[]}}],\"software\":null}}\\n' \"$gpu\" \"$worker\"\n\
+             while [ ! -f {stop} ]; do sleep 0.02; done\n",
+            mode = mode_file.display(),
+            fourcc = seatloom_core::FOURCC_XR24,
+            stop = root.join("worker-stop").display(),
+        );
+        std::fs::write(&executable, script).expect("worker script");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+            .expect("worker mode");
+        std::fs::write(&mode_file, "current").expect("worker mode file");
+        let profiles = serde_json::json!({
+            "schema_version": 1,
+            "profiles": [{
+                "device_identity": device.control_domain(),
+                "api": "vulkan",
+                "fourcc": seatloom_core::FOURCC_XR24,
+                "modifier": 0,
+                "sync": 1,
+                "profile_version": 1,
+                "evidence_digest": "reset-test-proof",
+                "validated_at_ns": 1,
+                "submit_reserve_ns": 1_000_000,
+                "verified_cost_bound_ns": 1_000_000,
+                "target_ns": 10_000_000,
+                "max_queue_depth": 4,
+            }]
+        });
+        std::fs::write(&profile_file, profiles.to_string()).expect("profile file");
+        std::fs::set_permissions(&profile_file, std::fs::Permissions::from_mode(0o600))
+            .expect("profile mode");
+        let provider = Arc::new(ManagedRenderDeviceProvider::with_worker(
+            ManagedRenderWorkerConfig {
+                executable,
+                profiles: profile_file,
+                sysfs_root: sysfs,
+                service_uid: None,
+                probe_timeout: std::time::Duration::from_secs(5),
+            },
+        ));
+        (device, provider, mode_file)
+    }
 
     struct DenyAuth;
     struct DenyPending;
@@ -3170,5 +3366,71 @@ pub(crate) mod tests {
         assert_eq!(seat_snapshot(a), a_before);
         assert_eq!(seat_snapshot(b), b_before);
         supervisor.stop();
+    }
+
+    #[test]
+    fn managed_gpu_reset_hook_resets_render_plane_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let (node, provider, mode_file) = managed_worker_fixture(dir.path());
+        let runtime = SeatRuntime::start_managed(
+            SeatSpec {
+                seat_id: 1,
+                name: "primary".to_string(),
+            },
+            SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            },
+            vec![DisplayOutput {
+                output_id: 1,
+                width: 640,
+                height: 480,
+            }],
+            Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
+            dir.path().join("producer.sock"),
+            dir.path().join("control.sock"),
+            uid,
+            true,
+            Some(desktop_config("primary")),
+            false,
+            Some(Arc::new(VtProof::new(true))),
+            Some("card0".to_string()),
+            Some(crate::domain::self_binding()),
+            None,
+            provider,
+        )
+        .expect("managed seat runtime");
+        let plane = runtime.render_plane().expect("managed render plane");
+        {
+            let mut plane = plane.lock().expect("render plane");
+            plane.set_now_ns(1_000);
+            plane.login_domain(1, 1);
+        }
+        runtime
+            .configure_managed_render_device(&node, &[1])
+            .expect("managed device configured");
+        {
+            let plane = plane.lock().expect("render plane");
+            assert_eq!(plane.profile_count(), 1);
+            assert!(plane.pool_input_open(1));
+        }
+
+        std::fs::write(&mode_file, "absent").expect("worker unavailable");
+
+        let outcome = runtime
+            .display()
+            .expect("display manager")
+            .lock()
+            .expect("display manager")
+            .committer()
+            .commit_authority(AuthorityKind::GpuReset);
+        assert!(matches!(
+            outcome,
+            crate::effect::CommitOutcome::Committed(())
+        ));
+        let plane = plane.lock().expect("render plane");
+        assert!(!plane.pool_input_open(1));
+        assert!(!plane.queue_input_open(1));
     }
 }
