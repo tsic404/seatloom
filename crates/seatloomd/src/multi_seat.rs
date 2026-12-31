@@ -987,7 +987,7 @@ pub(crate) mod tests {
              IFS= read -r req\n\
              gpu=$(printf '%s' \"$req\" | sed -n 's/.*\"gpu_generation\":\\([0-9][0-9]*\\).*/\\1/p')\n\
              worker=$(printf '%s' \"$req\" | sed -n 's/.*\"worker_generation\":\\([0-9][0-9]*\\).*/\\1/p')\n\
-             printf '{{\"gpu_generation\":%s,\"worker_generation\":%s,\"proofs\":[{{\"api\":\"vulkan\",\"fence_proven\":true,\"formats\":[{{\"fourcc\":{fourcc},\"modifier\":0}}],\"sync_types\":[1],\"max_width\":4096,\"max_height\":4096,\"effects\":[]}}],\"software\":null}}\\n' \"$gpu\" \"$worker\"\n\
+             printf '{{\"gpu_generation\":%s,\"worker_generation\":%s,\"proofs\":[{{\"api\":\"vulkan\",\"fence_proven\":true,\"acquire_proven\":true,\"release_proven\":true,\"formats\":[{{\"fourcc\":{fourcc},\"modifier\":0}}],\"sync_types\":[1],\"max_width\":4096,\"max_height\":4096,\"effects\":[]}}],\"software\":null}}\\n' \"$gpu\" \"$worker\"\n\
              while [ ! -f {stop} ]; do sleep 0.02; done\n",
             mode = mode_file.display(),
             fourcc = seatloom_core::FOURCC_XR24,

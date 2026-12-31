@@ -6,6 +6,7 @@ members = [
     "crates/seatloom-domain-host",
     "crates/seatloom-sdk",
     "crates/seatloomd",
+    "crates/seatloom-renderer",
     "crates/seatloom-example-producer",
     "crates/seatloom-example-compositor",
 ]

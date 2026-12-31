@@ -52,6 +52,10 @@ pub struct ApiProof {
     pub api: RenderApi,
     /// The initialization handshake proved a working fence for this API.
     pub fence_proven: bool,
+    /// A producer-to-renderer handoff was observed after its acquire fence.
+    pub acquire_proven: bool,
+    /// A renderer-to-consumer handoff was observed after its release fence.
+    pub release_proven: bool,
     pub formats: Vec<FormatSupport>,
     pub sync_types: Vec<u16>,
     pub max_width: u32,
@@ -91,6 +95,41 @@ impl ApiProof {
         }
         Ok(())
     }
+}
+
+/// Names the first capability stage a Worker probe left unproven, or `None`
+/// when the proof covers every stage a ready Worker must have exercised.
+pub fn proof_defect(proof: &ApiProof) -> Option<&'static str> {
+    if !proof.fence_proven {
+        return Some("fence");
+    }
+    if !proof.acquire_proven {
+        return Some("acquire");
+    }
+    if !proof.release_proven {
+        return Some("release");
+    }
+    if proof.formats.is_empty() {
+        return Some("formats");
+    }
+    if proof.sync_types.is_empty() {
+        return Some("sync");
+    }
+    if proof.max_width == 0 || proof.max_height == 0 {
+        return Some("size");
+    }
+    None
+}
+
+/// FNV-1a over an input byte stream, used to compare a Worker's declared read
+/// checksum with the bytes the Engine actually exported for the task.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -389,6 +428,7 @@ pub struct GpuPool {
     trusted_limit: u32,
     resource_owners: BTreeMap<u64, DomainId>,
     input_open: BTreeMap<DomainId, bool>,
+    probe_diagnostics: BTreeMap<GpuId, String>,
 }
 
 type CapabilityHistory =
@@ -419,6 +459,7 @@ impl GpuPool {
             trusted_limit,
             resource_owners: BTreeMap::new(),
             input_open: BTreeMap::new(),
+            probe_diagnostics: BTreeMap::new(),
         }
     }
 
@@ -592,6 +633,33 @@ impl GpuPool {
         Ok(token)
     }
 
+    /// Allocate an execution generation for a software Worker probe. Software
+    /// Workers use their own execution generation and never a GPU generation.
+    pub fn allocate_software_generation(&mut self) -> u64 {
+        let generation = self.next_worker_generation;
+        self.next_worker_generation += 1;
+        generation
+    }
+
+    /// Bind a freshly probed software Worker to a Domain at the execution
+    /// generation used for its probe handshake.
+    pub fn set_software_evidence_at(
+        &mut self,
+        domain: DomainId,
+        proof: ApiProof,
+        worker_generation: u64,
+    ) {
+        self.software_evidence.insert(domain, proof);
+        self.software.insert(
+            domain,
+            SoftwareRecord {
+                worker_generation,
+                state: WorkerState::Ready,
+            },
+        );
+        self.refresh_capabilities();
+    }
+
     /// Mark probe candidates whose deadline passed as isolated. Late
     /// completions for them are refused by `finish_probe`.
     pub fn expire_probes(&mut self) -> Vec<u64> {
@@ -641,56 +709,83 @@ impl GpuPool {
             return ProbeOutcome::Rejected(ProbeRejection::DeadlineExceeded);
         }
         pending.active = false;
-        let usable = result.proofs.iter().any(|proof| proof.fence_proven);
-        let outcome = if usable {
-            let worker = self
-                .workers
-                .get_mut(&token.worker_generation)
-                .expect("probe owns a worker record");
-            worker.result = result;
-            worker.state = WorkerState::Ready;
-            if let Some(record) = self.gpus.get_mut(&gpu) {
-                record.current_worker = Some(token.worker_generation);
-                record.sealed = false;
-            }
-            ProbeOutcome::Accepted {
-                worker_generation: token.worker_generation,
-            }
+        // A Worker is ready only when one proof exercised every capability it
+        // reports: fence, a non-empty format/sync set and a real size bound.
+        let any_complete = result
+            .proofs
+            .iter()
+            .any(|proof| proof_defect(proof).is_none());
+        let defect = if any_complete {
+            None
+        } else if let Some(proof) = result.proofs.first() {
+            Some(proof_defect(proof).unwrap_or("proof"))
         } else {
-            if let Some(worker) = self.workers.get_mut(&token.worker_generation) {
+            Some("proof")
+        };
+        let outcome = match defect {
+            None => {
+                let worker = self
+                    .workers
+                    .get_mut(&token.worker_generation)
+                    .expect("probe owns a worker record");
                 worker.result = result;
-                worker.state = WorkerState::Failed;
+                worker.state = WorkerState::Ready;
+                if let Some(record) = self.gpus.get_mut(&gpu) {
+                    record.current_worker = Some(token.worker_generation);
+                    record.sealed = false;
+                }
+                self.probe_diagnostics.remove(&gpu);
+                ProbeOutcome::Accepted {
+                    worker_generation: token.worker_generation,
+                }
             }
-            ProbeOutcome::Failed {
-                worker_generation: token.worker_generation,
+            Some(defect) => {
+                let reason = if result.proofs.is_empty() {
+                    "worker probe closed: no capability proof".to_string()
+                } else {
+                    format!("worker probe closed: incomplete {defect} evidence")
+                };
+                self.probe_diagnostics.insert(gpu, reason);
+                if let Some(worker) = self.workers.get_mut(&token.worker_generation) {
+                    worker.result = result;
+                    worker.state = WorkerState::Failed;
+                }
+                ProbeOutcome::Failed {
+                    worker_generation: token.worker_generation,
+                }
             }
         };
         self.refresh_capabilities();
         outcome
     }
 
-    pub fn set_software_evidence(&mut self, domain: DomainId, proof: Option<ApiProof>) {
-        match proof {
-            Some(proof) => {
-                self.software_evidence.insert(domain, proof);
-                if !self.software.contains_key(&domain) {
-                    let generation = self.next_worker_generation;
-                    self.next_worker_generation += 1;
-                    self.software.insert(
-                        domain,
-                        SoftwareRecord {
-                            worker_generation: generation,
-                            state: WorkerState::Ready,
-                        },
-                    );
-                }
-            }
-            None => {
-                self.software_evidence.remove(&domain);
-                self.software.remove(&domain);
+    /// Why the latest Worker probe stayed closed, if it did. The reason names
+    /// the missing evidence stage so a deployment can diagnose it.
+    pub fn probe_diagnostic(&self, gpu: GpuId) -> Option<&str> {
+        self.probe_diagnostics.get(&gpu).map(String::as_str)
+    }
+
+    pub fn clear_software_evidence(&mut self, domain: DomainId) {
+        self.software_evidence.remove(&domain);
+        self.software.remove(&domain);
+        self.refresh_capabilities();
+    }
+
+    /// Seal the software Worker generation that actually exited: its evidence,
+    /// read ticket generation and ordinary input route are closed before the
+    /// next probe is attempted.
+    pub fn software_worker_exited(&mut self, worker_generation: u64) -> Vec<DomainId> {
+        let mut affected = Vec::new();
+        for (domain, record) in self.software.iter_mut() {
+            if record.worker_generation == worker_generation {
+                record.state = WorkerState::Stopped;
+                self.software_evidence.remove(domain);
+                self.input_open.insert(*domain, false);
+                affected.push(*domain);
             }
         }
         self.refresh_capabilities();
+        affected
     }
 
     pub fn software_worker_generation(&self, domain: DomainId) -> Option<u64> {
@@ -878,7 +973,7 @@ impl GpuPool {
         seat: SeatId,
         gpus: &[GpuId],
     ) -> Result<&DomainBinding, BindError> {
-        if gpus.is_empty() {
+        if gpus.is_empty() && !self.software_evidence.contains_key(&domain) {
             return Err(BindError::NoGpu);
         }
         for gpu in gpus {
@@ -1038,6 +1133,9 @@ impl GpuPool {
         self.input_open.insert(domain, false);
         self.resource_owners.retain(|_, owner| *owner != domain);
         self.bindings.remove(&domain);
+        self.software.remove(&domain);
+        self.software_evidence.remove(&domain);
+        self.refresh_capabilities();
     }
 
     pub fn ensure_trusted_key(&mut self, key: TrustedQuotaKey) -> &mut TrustedQuotaEntry {
@@ -1200,6 +1298,11 @@ impl GpuPool {
             if entry.source.is_some_and(|gpu| !binding.gpus.contains(&gpu)) {
                 continue;
             }
+            if entry.key.api == RenderApi::Software
+                && self.software_worker_generation(domain).is_none()
+            {
+                continue;
+            }
             let cell = TargetCell {
                 capability_generation: entry.generation,
                 ready: entry.state.is_ok(),
@@ -1219,6 +1322,10 @@ impl GpuPool {
                     .to_string()
                 }),
             };
+            match targets.get(&entry.key.target) {
+                Some(existing) if existing.ready || !cell.ready => continue,
+                _ => {}
+            }
             targets.insert(entry.key.target.clone(), cell);
         }
         DomainCapabilityView {
@@ -1270,6 +1377,45 @@ impl GpuPool {
                             };
                             next.entry(key).or_insert((Ok(proof.api), Some(*gpu)));
                         }
+                    }
+                }
+            }
+        }
+        let software_domains: Vec<DomainId> = self
+            .software
+            .iter()
+            .filter(|(domain, record)| {
+                record.state == WorkerState::Ready && self.software_evidence.contains_key(domain)
+            })
+            .map(|(domain, _)| *domain)
+            .collect();
+        for domain in software_domains {
+            let Some(proof) = self.software_evidence.get(&domain) else {
+                continue;
+            };
+            for format in &proof.formats {
+                for &sync_type in &proof.sync_types {
+                    let effects: Vec<Option<String>> = if proof.effects.is_empty() {
+                        vec![None]
+                    } else {
+                        proof
+                            .effects
+                            .iter()
+                            .map(|effect| Some(effect.clone()))
+                            .chain(std::iter::once(None))
+                            .collect()
+                    };
+                    for effect in effects {
+                        let key = CapabilityKey {
+                            target: format!("{}x{}", proof.max_width, proof.max_height),
+                            api: proof.api,
+                            format: *format,
+                            sync_type,
+                            width: proof.max_width,
+                            height: proof.max_height,
+                            effect,
+                        };
+                        next.entry(key).or_insert((Ok(proof.api), None));
                     }
                 }
             }
@@ -1359,10 +1505,19 @@ mod tests {
         }
     }
 
+    fn other_format() -> FormatSupport {
+        FormatSupport {
+            fourcc: FOURCC + 1,
+            modifier: 0,
+        }
+    }
+
     fn api_proof(api: RenderApi) -> ApiProof {
         ApiProof {
             api,
             fence_proven: true,
+            acquire_proven: true,
+            release_proven: true,
             formats: vec![format()],
             sync_types: vec![1],
             max_width: 8192,
@@ -1380,6 +1535,8 @@ mod tests {
         ApiProof {
             api,
             fence_proven,
+            acquire_proven: true,
+            release_proven: true,
             formats,
             sync_types: vec![1],
             max_width,
@@ -1507,13 +1664,13 @@ mod tests {
         replace_worker(
             &mut pool,
             1,
-            vec![proof_with(RenderApi::Gl, true, 8192, Vec::new())],
+            vec![proof_with(RenderApi::Gl, true, 8192, vec![other_format()])],
         );
         assert_eq!(
             pool.select_target(1, &req, ApiPreference::Auto),
             TargetSelection::Unavailable(RequirementFailure::MissingFormat)
         );
-        pool.set_software_evidence(1, Some(api_proof(RenderApi::Software)));
+        pool.set_software_evidence_at(1, api_proof(RenderApi::Software), 200);
         assert_eq!(
             pool.select_target(1, &req, ApiPreference::Auto),
             TargetSelection::Software {
@@ -1522,7 +1679,7 @@ mod tests {
         );
         assert_eq!(pool.hardware_worker_count(), 1);
         assert_eq!(pool.worker_count(WorkerKind::Software), 1);
-        pool.set_software_evidence(1, None);
+        pool.clear_software_evidence(1);
         assert_eq!(
             pool.select_target(1, &req, ApiPreference::Explicit(RenderApi::Gl)),
             TargetSelection::Unavailable(RequirementFailure::MissingFormat)
@@ -1533,6 +1690,75 @@ mod tests {
             pool.select_target(1, &req, ApiPreference::Auto),
             TargetSelection::Disabled
         );
+    }
+
+    #[test]
+    fn incomplete_probe_evidence_keeps_worker_closed_with_stage_diagnostic() {
+        let mut pool = GpuPool::new(1, 1);
+        pool.grant_device(grant(1, "A", 101, true, true, &["renderD128"], &[10]))
+            .unwrap();
+        let token = pool.begin_probe(1, 100).expect("probe starts");
+        assert_eq!(
+            pool.finish_probe(
+                token,
+                probe_result(vec![proof_with(RenderApi::Gl, true, 8192, Vec::new())])
+            ),
+            ProbeOutcome::Failed {
+                worker_generation: token.worker_generation
+            }
+        );
+        assert_eq!(pool.schedulable_gpus(), BTreeSet::new());
+        assert_eq!(
+            pool.probe_diagnostic(1),
+            Some("worker probe closed: incomplete formats evidence")
+        );
+        let token = pool.begin_probe(1, 100).expect("probe restarts");
+        let mut no_sync = api_proof(RenderApi::Gl);
+        no_sync.sync_types.clear();
+        assert_eq!(
+            pool.finish_probe(token, probe_result(vec![no_sync])),
+            ProbeOutcome::Failed {
+                worker_generation: token.worker_generation
+            }
+        );
+        assert_eq!(
+            pool.probe_diagnostic(1),
+            Some("worker probe closed: incomplete sync evidence")
+        );
+        let token = pool.begin_probe(1, 100).expect("probe restarts");
+        let mut no_acquire = api_proof(RenderApi::Gl);
+        no_acquire.acquire_proven = false;
+        assert_eq!(
+            pool.finish_probe(token, probe_result(vec![no_acquire])),
+            ProbeOutcome::Failed {
+                worker_generation: token.worker_generation
+            }
+        );
+        assert_eq!(
+            pool.probe_diagnostic(1),
+            Some("worker probe closed: incomplete acquire evidence")
+        );
+        let token = pool.begin_probe(1, 100).expect("probe restarts");
+        let mut no_release = api_proof(RenderApi::Gl);
+        no_release.release_proven = false;
+        assert_eq!(
+            pool.finish_probe(token, probe_result(vec![no_release])),
+            ProbeOutcome::Failed {
+                worker_generation: token.worker_generation
+            }
+        );
+        assert_eq!(
+            pool.probe_diagnostic(1),
+            Some("worker probe closed: incomplete release evidence")
+        );
+        let token = pool.begin_probe(1, 100).expect("probe restarts");
+        assert_eq!(
+            pool.finish_probe(token, probe_result(vec![api_proof(RenderApi::Gl)])),
+            ProbeOutcome::Accepted {
+                worker_generation: token.worker_generation
+            }
+        );
+        assert_eq!(pool.probe_diagnostic(1), None);
     }
 
     #[test]
@@ -1612,7 +1838,7 @@ mod tests {
             pool.select_target(1, &req, ApiPreference::Auto),
             TargetSelection::Unavailable(RequirementFailure::MissingModifier)
         );
-        pool.set_software_evidence(1, Some(api_proof(RenderApi::Software)));
+        pool.set_software_evidence_at(1, api_proof(RenderApi::Software), 200);
         assert_eq!(
             pool.select_target(1, &req, ApiPreference::Auto),
             TargetSelection::Software {
@@ -1628,6 +1854,28 @@ mod tests {
             .unwrap();
         assert_eq!(pool.begin_probe(2, 100), Err(ProbeError::DisplayOnlyGpu));
         assert_eq!(pool.hardware_worker_count(), 1);
+    }
+
+    #[test]
+    fn software_tier_publishes_its_own_capability_and_generation() {
+        let mut pool = GpuPool::new(2, 1);
+        pool.set_software_evidence_at(1, api_proof(RenderApi::Software), 100);
+        pool.bind_domain(1, 1, &[]).unwrap();
+        let view = pool.domain_capability_view(1);
+        assert!(view
+            .targets
+            .values()
+            .any(|cell| cell.ready && cell.api.as_deref() == Some("software")));
+        let generation = pool.software_worker_generation(1).unwrap();
+        pool.revoke_domain(1);
+        assert_eq!(pool.software_worker_generation(1), None);
+        assert!(
+            pool.domain_capability_view(1).targets.is_empty(),
+            "revoked domain sees no software capability"
+        );
+        pool.set_software_evidence_at(1, api_proof(RenderApi::Software), 101);
+        assert!(pool.software_worker_generation(1).unwrap() > generation);
+        assert!(pool.bind_domain(1, 1, &[]).is_ok());
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::stat::fstat;
@@ -87,6 +88,13 @@ struct BufferState {
     phase: BufferPhase,
     current_frame: Option<u64>,
     release_request_id: Option<u64>,
+}
+
+#[derive(Debug)]
+struct RenderProduct {
+    frame_id: u64,
+    fd: OwnedFd,
+    checksum: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +235,7 @@ struct Connection {
     outstanding: HashMap<u64, Pending>,
     event_id: u64,
     buffers: HashMap<u64, BufferState>,
+    render_products: HashMap<u64, RenderProduct>,
     frames: HashMap<u64, FrameState>,
     queue: VecDeque<u64>,
     input_events: Vec<DeviceInputDelivery>,
@@ -509,6 +518,11 @@ pub struct Engine {
     /// names outside the table). The map is bounded by the table size plus one
     /// bucket, so client-supplied strings cannot grow it.
     capability_refusals: std::collections::BTreeMap<String, u64>,
+    /// Checksum of the render-worker product handed to the backend on the
+    /// most recent submission, when the buffer carried one.
+    last_consumed_product_checksum: Option<u64>,
+    last_flip_scanout_complete: bool,
+    last_flip_copy_complete: bool,
 }
 
 /// Actual system presentation receipt derived from a confirmed hardware flip.
@@ -695,6 +709,9 @@ impl Engine {
             next_snapshot_id: 1,
             capability_refusals: std::collections::BTreeMap::new(),
             next_barrier_id: 1,
+            last_consumed_product_checksum: None,
+            last_flip_scanout_complete: false,
+            last_flip_copy_complete: false,
         };
         engine.refresh_probed_paths();
         Ok(engine)
@@ -1720,6 +1737,105 @@ impl Engine {
             .map(|buffer| buffer.descriptor.clone())
     }
 
+    /// Copy plane 0 of the registered buffer storage to a path so the managed
+    /// render Worker can read the exact bytes the Domain submitted.
+    pub fn export_buffer_plane(
+        &self,
+        connection: u64,
+        buffer_id: u64,
+        path: &std::path::Path,
+    ) -> Option<u64> {
+        let conn = self.connections.get(&connection)?;
+        let buffer = conn.buffers.get(&buffer_id)?;
+        let plane = buffer.descriptor.planes.first()?;
+        let storage = &buffer.fds;
+        let fd = storage.get(plane.fd_slot as usize)?;
+        let row_bytes = buffer.descriptor.width.checked_mul(4)?;
+        if row_bytes > plane.stride {
+            return None;
+        }
+        let height = buffer.descriptor.height;
+        let mut bytes = Vec::with_capacity((row_bytes as usize).checked_mul(height as usize)?);
+        let mut row = vec![0u8; row_bytes as usize];
+        for y in 0..height {
+            let offset = i64::from(plane.offset) + i64::from(y) * i64::from(plane.stride);
+            // SAFETY: the source fd belongs to a registered buffer on this
+            // connection and each read is bounded by the descriptor geometry.
+            let read = unsafe {
+                nix::libc::pread(
+                    std::os::fd::AsRawFd::as_raw_fd(fd),
+                    row.as_mut_ptr() as *mut std::os::raw::c_void,
+                    row.len(),
+                    offset,
+                )
+            };
+            if read != row_bytes as isize {
+                return None;
+            }
+            bytes.extend_from_slice(&row);
+        }
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .ok()?;
+        std::io::Write::write_all(&mut file, &bytes).ok()?;
+        Some(bytes.len() as u64)
+    }
+
+    /// Install a render-worker product as the storage the terminal consumes
+    /// for this buffer/frame. Returns the checksum of the product file.
+    pub fn install_render_product(
+        &mut self,
+        connection: u64,
+        buffer_id: u64,
+        frame_id: u64,
+        path: &std::path::Path,
+    ) -> Option<u64> {
+        let mut file = std::fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut body).ok()?;
+        let checksum = fnv1a(&body);
+        let fd: OwnedFd = file.into();
+        let conn = self.connections.get_mut(&connection)?;
+        conn.render_products.insert(
+            buffer_id,
+            RenderProduct {
+                frame_id,
+                fd,
+                checksum,
+            },
+        );
+        Some(checksum)
+    }
+
+    pub fn clear_render_product(&mut self, connection: u64, buffer_id: u64) {
+        if let Some(conn) = self.connections.get_mut(&connection) {
+            conn.render_products.remove(&buffer_id);
+        }
+    }
+
+    /// Checksum of the product handed to the backend for the most recent
+    /// submission that carried a render product.
+    pub fn last_consumed_product_checksum(&self) -> Option<u64> {
+        self.last_consumed_product_checksum
+    }
+
+    /// Scanner/copy completion evidence from the most recent confirmed flip.
+    pub fn last_flip_evidence(&self) -> (bool, bool) {
+        (
+            self.last_flip_scanout_complete,
+            self.last_flip_copy_complete,
+        )
+    }
+
     /// Connection-scoped event sequence, shared by all asynchronous events.
     /// Input events use the same sequence as presented/reusable/revoked.
     pub fn allocate_event_id(&mut self, connection: u64) -> Option<u64> {
@@ -2410,6 +2526,7 @@ impl Engine {
                 outstanding: HashMap::new(),
                 event_id: 0,
                 buffers: HashMap::new(),
+                render_products: HashMap::new(),
                 frames: HashMap::new(),
                 queue: VecDeque::new(),
                 input_events: Vec::new(),
@@ -2849,6 +2966,8 @@ impl Engine {
         layer_ids: Vec<u64>,
         submission_sequence: u64,
     ) -> Vec<WireMessage> {
+        self.last_flip_scanout_complete = false;
+        self.last_flip_copy_complete = false;
         self.record_flip(
             connection,
             frame_id,
@@ -4087,6 +4206,8 @@ impl Engine {
                     layer_ids,
                     submission_sequence,
                 }) => {
+                    self.last_flip_scanout_complete = scanout_complete;
+                    self.last_flip_copy_complete = copy_complete;
                     self.begin_execution(connection, frame_id, evidence_path);
                     events.extend(self.record_flip(
                         connection,
@@ -4153,11 +4274,33 @@ impl Engine {
         buffer_id: u64,
         frame: &BackendFrame,
     ) -> Option<BackendDecision> {
-        let storage_buffer = self
+        // A managed render-worker product replaces the producer buffer's
+        // storage for this frame only; the terminal consumes the product.
+        let has_product = self
             .connections
             .get(&connection)
-            .and_then(|conn| conn.buffers.get(&buffer_id))?;
-        let storage: Vec<BorrowedFd<'_>> = storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
+            .and_then(|conn| conn.render_products.get(&buffer_id))
+            .is_some_and(|product| product.frame_id == frame.frame_id);
+        if !has_product {
+            let storage_buffer = self.connections.get(&connection)?.buffers.get(&buffer_id)?;
+            let storage: Vec<BorrowedFd<'_>> =
+                storage_buffer.fds.iter().map(|fd| fd.as_fd()).collect();
+            return Some(
+                self.backend
+                    .lock()
+                    .expect("backend lock")
+                    .submit(frame, &storage),
+            );
+        }
+        let product = self
+            .connections
+            .get_mut(&connection)?
+            .render_products
+            .remove(&buffer_id)?;
+        let checksum = product.checksum;
+        let fd = product.fd;
+        self.last_consumed_product_checksum = Some(checksum);
+        let storage: Vec<BorrowedFd<'_>> = vec![fd.as_fd()];
         Some(
             self.backend
                 .lock()
@@ -5310,6 +5453,15 @@ fn fence_is_ready(fd: BorrowedFd<'_>) -> bool {
         Ok(ready) => ready > 0,
         Err(_) => false,
     }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 #[cfg(test)]

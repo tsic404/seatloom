@@ -656,6 +656,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "seatloom-renderer"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "seatloom-sdk"
 version = "0.1.0"
 dependencies = [
