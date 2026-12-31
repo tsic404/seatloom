@@ -25,10 +25,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::deployment::DeploymentConfig;
 use crate::frame_scheduling::{DeviceProfile, ProfileKey};
-use crate::gpu_workers::{ApiProof, GpuId, ProbeResult, RenderNode};
+use crate::gpu_workers::{ApiProof, GpuId, ProbeResult, RenderApi, RenderNode};
 use crate::managed_session::DeviceNode;
 use crate::render_plane::{
-    ManagedDeviceProfile, ProbeEvidence, ProbeRequest, RenderDeviceProvider,
+    ManagedDeviceProfile, ProbeEvidence, ProbeRequest, RenderDeviceProvider, SoftwareProbeRequest,
+    SoftwareTaskRequest, SoftwareTaskResult,
 };
 
 const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
@@ -63,7 +64,8 @@ pub struct ManagedRenderDeviceProvider {
 
 struct SupervisedWorker {
     child: Child,
-    _stdin: Option<ChildStdin>,
+    stdin: Option<ChildStdin>,
+    responses: Option<mpsc::Receiver<String>>,
     worker_generation: u64,
 }
 
@@ -79,17 +81,17 @@ impl Drop for ManagedRenderDeviceProvider {
 
 impl ManagedRenderDeviceProvider {
     pub fn from_deployment(config: &DeploymentConfig) -> Self {
-        let worker = config
-            .render_worker_executable
-            .as_ref()
-            .zip(config.render_worker_profiles.as_ref())
-            .map(|(executable, profiles)| ManagedRenderWorkerConfig {
-                executable: executable.clone(),
-                profiles: profiles.clone(),
-                sysfs_root: PathBuf::from("/sys"),
-                service_uid: Some(config.service_uid),
-                probe_timeout: PROBE_TIMEOUT,
-            });
+        let worker =
+            config
+                .render_worker_executable
+                .as_ref()
+                .map(|executable| ManagedRenderWorkerConfig {
+                    executable: executable.clone(),
+                    profiles: config.render_worker_profiles.clone().unwrap_or_default(),
+                    sysfs_root: PathBuf::from("/sys"),
+                    service_uid: Some(config.service_uid),
+                    probe_timeout: PROBE_TIMEOUT,
+                });
         Self {
             sysfs_root: PathBuf::from("/sys"),
             worker,
@@ -113,6 +115,16 @@ impl ManagedRenderDeviceProvider {
         }
     }
 
+    /// Terminate the supervised child but keep its slot, so supervision
+    /// observes the exit through the normal `poll_exited_worker` path.
+    pub fn terminate_worker_process(&self, gpu: GpuId) -> bool {
+        let mut workers = self.workers.lock().expect("worker map");
+        let Some(worker) = workers.get_mut(&gpu) else {
+            return false;
+        };
+        worker.child.kill().is_ok()
+    }
+
     pub fn poll_exited_worker(&self, gpu: GpuId) -> Option<u64> {
         let mut workers = self.workers.lock().expect("worker map");
         let exited = match workers.get_mut(&gpu)?.child.try_wait() {
@@ -134,7 +146,7 @@ struct WorkerRequest<'a> {
     worker_generation: u64,
     topology_generation: u64,
     device_identity: String,
-    render_node: &'a str,
+    render_node: Option<&'a str>,
     render_node_dev: u64,
     outputs: &'a [u64],
 }
@@ -217,7 +229,10 @@ impl RenderDeviceProvider for ManagedRenderDeviceProvider {
 
     fn probe(&self, request: &ProbeRequest) -> Option<ProbeEvidence> {
         let worker = self.worker.as_ref()?;
-        let node = self.render_nodes(&request.device).into_iter().next()?;
+        // A device without a render node can still probe the software tier;
+        // hardware proofs stay closed and are reported as closed by the
+        // Worker itself rather than silently omitted.
+        let node = self.render_nodes(&request.device).into_iter().next();
         self.stop_worker(request.gpu);
         let payload = WorkerRequest {
             gpu: request.gpu,
@@ -225,11 +240,11 @@ impl RenderDeviceProvider for ManagedRenderDeviceProvider {
             worker_generation: request.worker_generation,
             topology_generation: request.topology_generation,
             device_identity: request.device.control_domain(),
-            render_node: &node.node_name,
-            render_node_dev: node.dev_id,
+            render_node: node.as_ref().map(|node| node.node_name.as_str()),
+            render_node_dev: node.as_ref().map_or(0, |node| node.dev_id),
             outputs: &request.outputs,
         };
-        let (response, child, stdin) = run_worker(worker, &payload)?;
+        let (response, child, stdin, responses) = run_worker(worker, &payload)?;
         let profiles = load_profiles(
             worker,
             request.gpu,
@@ -241,7 +256,8 @@ impl RenderDeviceProvider for ManagedRenderDeviceProvider {
             request.gpu,
             SupervisedWorker {
                 child,
-                _stdin: stdin,
+                stdin,
+                responses: Some(responses),
                 worker_generation: request.worker_generation,
             },
         );
@@ -251,12 +267,131 @@ impl RenderDeviceProvider for ManagedRenderDeviceProvider {
         };
         Some(ProbeEvidence { result, profiles })
     }
+
+    fn probe_software(&self, request: &SoftwareProbeRequest) -> Option<ProbeEvidence> {
+        let worker = self.worker.as_ref()?;
+        self.stop_worker(0);
+        let payload = WorkerRequest {
+            gpu: 0,
+            gpu_generation: 0,
+            worker_generation: request.worker_generation,
+            topology_generation: request.topology_generation,
+            device_identity: request.device_identity.clone(),
+            render_node: None,
+            render_node_dev: 0,
+            outputs: &request.outputs,
+        };
+        let (response, child, stdin, responses) = run_worker(worker, &payload)?;
+        let profiles = load_profiles(worker, 0, 0, request.worker_generation).unwrap_or_default();
+        self.workers.lock().expect("worker map").insert(
+            0,
+            SupervisedWorker {
+                child,
+                stdin,
+                responses: Some(responses),
+                worker_generation: request.worker_generation,
+            },
+        );
+        let result = ProbeResult {
+            proofs: Vec::new(),
+            software: response.software,
+        };
+        Some(ProbeEvidence { result, profiles })
+    }
+
+    fn execute_software_task(
+        &self,
+        request: &SoftwareTaskRequest,
+        timeout: Duration,
+    ) -> Option<SoftwareTaskResult> {
+        let mut workers = self.workers.lock().expect("worker map");
+        let worker = workers.get_mut(&0)?;
+        if worker.worker_generation != request.worker_generation {
+            return None;
+        }
+        let payload = TaskRequest {
+            task_id: request.task_id,
+            gpu_generation: 0,
+            worker_generation: request.worker_generation,
+            width: request.width,
+            height: request.height,
+            sync_type: request.sync_type,
+            input: request.input.to_string_lossy().into_owned(),
+            output: request.output.to_string_lossy().into_owned(),
+        };
+        let mut body = serde_json::to_vec(&payload).ok()?;
+        body.push(b'\n');
+        let stdin = worker.stdin.as_mut()?;
+        if stdin.write_all(&body).is_err() || stdin.flush().is_err() {
+            return None;
+        }
+        let responses = worker.responses.as_ref()?;
+        let line = responses.recv_timeout(timeout).ok()?;
+        let response: TaskResponse = serde_json::from_str(line.trim()).ok()?;
+        let expected = u64::from(request.width) * u64::from(request.height) * 4;
+        if response.error.is_some()
+            || response.task_id != request.task_id
+            || response.worker_generation != request.worker_generation
+            || response.gpu_generation != 0
+            || !response.fence_proven
+            || response.sync_type != request.sync_type
+            || response.input_bytes != expected
+            || response.output_bytes != expected
+            || response.output_checksum == 0
+        {
+            return None;
+        }
+        Some(SoftwareTaskResult {
+            task_id: response.task_id,
+            worker_generation: response.worker_generation,
+            sync_type: response.sync_type,
+            input_bytes: response.input_bytes,
+            input_checksum: response.input_checksum,
+            output_bytes: response.output_bytes,
+            output_checksum: response.output_checksum,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct TaskRequest {
+    task_id: u64,
+    gpu_generation: u64,
+    worker_generation: u64,
+    width: u32,
+    height: u32,
+    sync_type: u16,
+    input: String,
+    output: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TaskResponse {
+    task_id: u64,
+    error: Option<String>,
+    gpu_generation: u64,
+    worker_generation: u64,
+    api: String,
+    fence_proven: bool,
+    sync_type: u16,
+    input_bytes: u64,
+    input_checksum: u64,
+    output_bytes: u64,
+    output_checksum: u64,
+    width: u32,
+    height: u32,
 }
 
 fn run_worker(
     worker: &ManagedRenderWorkerConfig,
     request: &WorkerRequest<'_>,
-) -> Option<(WorkerResponse, Child, Option<ChildStdin>)> {
+) -> Option<(
+    WorkerResponse,
+    Child,
+    Option<ChildStdin>,
+    mpsc::Receiver<String>,
+)> {
     let mut body = serde_json::to_vec(request).ok()?;
     body.push(b'\n');
     let mut command = Command::new(&worker.executable);
@@ -303,14 +438,16 @@ fn run_worker(
     let stdout = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut text = String::new();
-        let result = reader.read_line(&mut text).map(|_| text);
-        let _ = sender.send(result);
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
     });
     let text = match receiver.recv_timeout(worker.probe_timeout) {
-        Ok(Ok(text)) => text,
-        _ => {
+        Ok(text) => text,
+        Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -332,7 +469,7 @@ fn run_worker(
         let _ = child.wait();
         return None;
     }
-    Some((response, child, Some(stdin)))
+    Some((response, child, Some(stdin), receiver))
 }
 
 fn load_profiles(
@@ -341,6 +478,9 @@ fn load_profiles(
     gpu_generation: u64,
     worker_generation: u64,
 ) -> Option<Vec<ManagedDeviceProfile>> {
+    if worker.profiles.as_os_str().is_empty() {
+        return None;
+    }
     let body = read_protected(&worker.profiles, worker.service_uid)?;
     let file: ProfileFile = serde_json::from_str(&body).ok()?;
     if file.schema_version != 1 {
@@ -355,7 +495,11 @@ fn load_profiles(
                 device_identity: row.device_identity,
                 profile: DeviceProfile {
                     key: ProfileKey {
-                        gpu,
+                        gpu: if row.api == RenderApi::Software.label() {
+                            0
+                        } else {
+                            gpu
+                        },
                         api: row.api,
                         format: format!("{:08x}:{}", row.fourcc, row.modifier),
                         sync: row.sync.to_string(),

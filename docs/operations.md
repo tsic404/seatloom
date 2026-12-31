@@ -142,6 +142,8 @@ cannot substitute another file. Required keys:
 | `anchor_entry` | fixed anchor entry; this build accepts `session-anchor` |
 | `user_session_entry` | absolute fixed human-login session entry; re-read from this protected config at submission and PAM handoff and required to match `--session-command` |
 | `domain_host_executable` | absolute path of the managed `seatloom-domain-host` executable the daemon launches |
+| `render_worker_executable` | optional absolute path of the managed `seatloom-renderer` Worker executable the daemon launches for render probes; absent keeps render admission fail-closed |
+| `render_worker_profiles` | optional absolute path of the deployment-supplied capability profile file; its rows are not shipped with the package |
 | `domain_host_display_min`, `domain_host_display_max` | inclusive X11 display-number range allocated to managed domain hosts (`1..=65535`, maximum not below minimum) |
 | `domain_host_attach_timeout_ms`, `domain_host_stop_timeout_ms` | bounds for the host attach proof and for supervised stop/exit proof |
 | `seat_unit_template` | static per-seat template instance pattern `<prefix>@%i.service` (`%s` alias); `SystemSeat` is escaped with `systemd-escape` and must round-trip |
@@ -435,6 +437,41 @@ sudo systemctl enable --now seatloomd
 stack (no password prompt, scoped to the service account, paired
 `pam_systemd` registration and teardown). The literal PAM service names are
 release values and must match the deployment config.
+
+### Managed render Worker
+
+The package installs `seatloom-renderer` next to `seatloomd` (for the default
+prefix, `/usr/local/bin/seatloom-renderer`). Point `render_worker_executable`
+in the protected deployment config at that path and set
+`render_worker_profiles` to the deployment-owned capability profile file (for
+example `/etc/seatloom/render-profiles.json`, mode `0600`, owned by root or the
+service account). `packaging/deployment.json.example` carries both keys. The
+profile rows themselves are deployment-side admission data and are not shipped
+with the package: an absent file leaves admission fail-closed while the probe
+still publishes the GPU/Worker snapshot.
+
+On startup the managed entry spawns one Worker per admitted device and sends
+one probe request line; the Worker answers with its GPU/Worker generation,
+per-API capability proofs and an optional software proof. Hardware proofs are
+only published when the backend actually initialized, imported the formats and
+completed a cross-context native-fence handshake (GL/GLES via EGL/GBM) that
+proves producer-to-renderer acquire and renderer-to-consumer release for each
+advertised format; a tier whose probe did not pass stays closed and is named in
+the Worker's diagnostics, never silently switched to another API. The CPU
+software tier is always probed and
+composes a real linear frame before reporting its proof. Automatic selection
+prefers qualified hardware and falls back to the Domain's single software
+instance only when no hardware candidate qualifies; explicit API requests
+never switch APIs.
+
+To verify the software tier on a host without a usable render node:
+
+```sh
+seatloom-renderer software --output /tmp/frame.rgba --width 320 --height 240
+```
+
+The command composes one frame, writes the raw linear pixels and prints the
+proof summary (formats, sync types, checksum, sampled pixel).
 
 Both `seatloomd.service` and the per-seat template run as the dedicated
 non-root `seatloom` account. `seatloomd` has only `CAP_SETUID` and

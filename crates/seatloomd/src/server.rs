@@ -913,16 +913,85 @@ fn reader_loop(
             let descriptor = guard.connection_buffer_descriptor(connection, submit.buffer_id);
             match (domain, descriptor) {
                 (Some(domain), Some(descriptor)) => {
-                    if let Err(rejection) =
-                        plane.lock().expect("render plane lock").prepare_submission(
-                            connection,
-                            header.request_id,
-                            domain,
-                            &descriptor,
-                            submit,
-                        )
-                    {
+                    let prepared = plane.lock().expect("render plane lock").prepare_submission(
+                        connection,
+                        header.request_id,
+                        domain,
+                        &descriptor,
+                        submit,
+                    );
+                    if let Err(rejection) = prepared {
                         rejected = Some(rejection);
+                    }
+                    let task = {
+                        let plane_guard = plane.lock().expect("render plane lock");
+                        plane_guard
+                            .software_task_pending(connection, submit.frame_id)
+                            .then(|| plane_guard.software_task_paths(connection, submit.frame_id))
+                    };
+                    if rejected.is_none() {
+                        if let Some((input, output)) = task {
+                            if let Some(directory) = input.parent() {
+                                let _ = std::fs::create_dir_all(directory);
+                            }
+                            if guard
+                                .export_buffer_plane(connection, submit.buffer_id, &input)
+                                .is_none()
+                            {
+                                let detail = "cannot export software task input".to_string();
+                                plane
+                                    .lock()
+                                    .expect("render plane lock")
+                                    .cancel_software_submission(
+                                        connection,
+                                        submit.frame_id,
+                                        &detail,
+                                    );
+                                rejected = Some(crate::render_plane::PlaneRejection {
+                                    reason: Reason::Unavailable,
+                                    detail,
+                                });
+                            } else {
+                                let task = plane
+                                    .lock()
+                                    .expect("render plane lock")
+                                    .execute_software_task_for_submission(
+                                        connection,
+                                        submit.frame_id,
+                                        domain,
+                                        &descriptor,
+                                    );
+                                match task {
+                                    Ok(_) => {
+                                        if guard
+                                            .install_render_product(
+                                                connection,
+                                                submit.buffer_id,
+                                                submit.frame_id,
+                                                &output,
+                                            )
+                                            .is_none()
+                                        {
+                                            let detail =
+                                                "cannot install software task product".to_string();
+                                            plane
+                                                .lock()
+                                                .expect("render plane lock")
+                                                .cancel_software_submission(
+                                                    connection,
+                                                    submit.frame_id,
+                                                    &detail,
+                                                );
+                                            rejected = Some(crate::render_plane::PlaneRejection {
+                                                reason: Reason::Unavailable,
+                                                detail,
+                                            });
+                                        }
+                                    }
+                                    Err(rejection) => rejected = Some(rejection),
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -959,10 +1028,13 @@ fn reader_loop(
             },
         );
         if let Some(plane) = render_plane.as_ref() {
-            plane
-                .lock()
-                .expect("render plane lock")
-                .observe_outcome(connection, &outcome.out);
+            let (scanout_complete, copy_complete) = guard.last_flip_evidence();
+            plane.lock().expect("render plane lock").observe_outcome(
+                connection,
+                &outcome.out,
+                scanout_complete,
+                copy_complete,
+            );
         }
         let sent = sender.send(WriterCommand::Messages(outcome.out)).is_ok();
         drop(guard);

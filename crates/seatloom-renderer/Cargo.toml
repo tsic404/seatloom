@@ -1,0 +1,16 @@
+[package]
+name = "seatloom-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom managed render Worker: capability probe and pixel renderer"
+
+[[bin]]
+name = "seatloom-renderer"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+nix.workspace = true
