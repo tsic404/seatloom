@@ -1,0 +1,25 @@
+[package]
+name = "seatloom-logind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom narrow login authority proxy and delegation wire protocol"
+
+[lib]
+name = "seatloom_logind"
+path = "src/lib.rs"
+
+[[bin]]
+name = "seatloom-logind"
+path = "src/bin/seatloom-logind.rs"
+
+[dependencies]
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true

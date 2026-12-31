@@ -241,6 +241,8 @@ compositor for its producer handshake. The credential never appears in argv,
 the environment, logs, diagnostics or trace.
 
 `packaging/seatloomd.service`, `packaging/seatloom-session-anchor@.service`,
+`packaging/seatloom-logind.service`, `packaging/seatloom-logind.socket`,
+`packaging/seatloomd-logind.socket`,
 `packaging/tmpfiles.d/seatloom.conf`, `packaging/seatloomd.env.example` and
 both PAM stacks (`packaging/pam.d/seatloom` for human login,
 `packaging/pam.d/seatloom-greeter` for the anchor's device session) are

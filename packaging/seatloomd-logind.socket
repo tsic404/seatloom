@@ -1,0 +1,19 @@
+[Unit]
+Description=Seatloom login delegation socket for the current daemon generation
+Documentation=file:/usr/local/share/doc/seatloom/README.md
+Before=seatloomd.service
+
+[Socket]
+ListenSequentialPacket=/run/seatloom/seatloomd-logind.sock
+Accept=no
+Service=seatloomd.service
+SocketUser=root
+SocketGroup=seatloom
+SocketMode=0660
+FileDescriptorName=logind-delegate
+FlushPending=yes
+ExecStartPost=/usr/libexec/seatloom/seatloom-listener-proof publish ${INVOCATION_ID}
+ExecStopPost=/usr/libexec/seatloom/seatloom-listener-proof revoke ${INVOCATION_ID}
+
+[Install]
+WantedBy=sockets.target

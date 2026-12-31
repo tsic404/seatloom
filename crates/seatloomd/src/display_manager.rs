@@ -576,6 +576,12 @@ impl DisplayManager {
         self.view.clone()
     }
 
+    /// Current authority-backed view generation. Login delegation rechecks
+    /// every attempt against this live value instead of a startup snapshot.
+    pub fn view_generation(&self) -> u64 {
+        self.authority.view_generation()
+    }
+
     #[cfg(test)]
     pub(crate) fn form_handle(&self) -> crate::revocation::FormHandle {
         self.view.handle()

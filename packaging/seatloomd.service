@@ -2,6 +2,8 @@
 Description=Seatloom system compositor and display manager
 Documentation=file:/usr/local/share/doc/seatloom/README.md
 After=systemd-user-sessions.service
+Requires=seatloomd-logind.socket
+After=seatloomd-logind.socket
 Conflicts=getty@tty1.service
 Before=graphical.target
 

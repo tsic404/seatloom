@@ -76,6 +76,12 @@ pub struct DeploymentConfig {
     pub greeter_pam_stack_verified: bool,
     pub channel_path: PathBuf,
     pub channel_mode: u32,
+    /// Fixed login delegation proxy unit, executable and socket endpoints
+    /// frozen by the login delegation contract.
+    pub logind_unit: String,
+    pub logind_executable: PathBuf,
+    pub logind_socket: PathBuf,
+    pub logind_delegate_socket: PathBuf,
     pub systemd_version_min: u32,
     pub logind_version_min: u32,
     pub session_start_timeout_ms: u64,
@@ -342,6 +348,26 @@ impl DeploymentConfig {
                 "channel_mode {channel_mode:04o} must be owner rw and closed to other users"
             )));
         }
+        let logind_unit = string("logind_unit", "fixed login delegation proxy unit")?;
+        let logind_executable = path(
+            "logind_executable",
+            "fixed login delegation proxy executable path",
+        )?;
+        let logind_socket = path("logind_socket", "login delegation proxy socket path")?;
+        let logind_delegate_socket = path(
+            "logind_delegate_socket",
+            "login delegation trusted start entry socket path",
+        )?;
+        if logind_unit != seatloom_logind::wire::PROXY_UNIT
+            || logind_executable.as_os_str() != seatloom_logind::wire::PROXY_EXECUTABLE
+            || logind_socket.as_os_str() != seatloom_logind::wire::PROXY_SOCKET_PATH
+            || logind_delegate_socket.as_os_str() != seatloom_logind::wire::DELEGATE_SOCKET_PATH
+        {
+            return Err(DeploymentError::Invalid(
+                "login delegation proxy unit, executable and sockets are fixed deployment values"
+                    .to_string(),
+            ));
+        }
         let systemd_version_min = positive_u32("systemd_version_min", "supported systemd version")?;
         let logind_version_min = positive_u32("logind_version_min", "supported logind version")?;
         let session_start_timeout_ms =
@@ -448,6 +474,10 @@ impl DeploymentConfig {
             greeter_pam_stack_verified,
             channel_path,
             channel_mode,
+            logind_unit,
+            logind_executable,
+            logind_socket,
+            logind_delegate_socket,
             systemd_version_min,
             logind_version_min,
             session_start_timeout_ms,
@@ -675,6 +705,10 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+            "logind_unit": "seatloom-logind.service",
+            "logind_executable": "/usr/libexec/seatloom/seatloom-logind",
+            "logind_socket": "/run/seatloom/seatloom-logind.sock",
+            "logind_delegate_socket": "/run/seatloom/seatloomd-logind.sock",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,
@@ -791,6 +825,10 @@ mod tests {
             "greeter_pam_stack_verified",
             "channel_path",
             "channel_mode",
+            "logind_unit",
+            "logind_executable",
+            "logind_socket",
+            "logind_delegate_socket",
             "systemd_version_min",
             "logind_version_min",
             "session_start_timeout_ms",

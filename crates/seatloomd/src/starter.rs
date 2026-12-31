@@ -944,6 +944,10 @@ mod tests {
             challenge_generation: 1,
             purpose: seatloom_core::AuthPurpose::Login,
             pam_service: "seatloom".to_string(),
+            deadline_monotonic_ns: u64::MAX,
+            config_generation: "gen-1".to_string(),
+            attempt_id: 1,
+            view_generation: 1,
         }
     }
 

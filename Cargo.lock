@@ -646,6 +646,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "seatloom-logind"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "seatloom-plugin-host"
 version = "0.1.0"
 dependencies = [
@@ -695,6 +707,7 @@ dependencies = [
  "nix",
  "seatloom-core",
  "seatloom-domain-host",
+ "seatloom-logind",
  "seatloom-protocol",
  "seatloom-sdk",
  "serde",

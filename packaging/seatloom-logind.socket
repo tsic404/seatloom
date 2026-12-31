@@ -1,0 +1,14 @@
+[Unit]
+Description=Seatloom login delegation proxy socket
+Documentation=file:/usr/local/share/doc/seatloom/README.md
+Before=seatloomd.service
+
+[Socket]
+ListenSequentialPacket=/run/seatloom/seatloom-logind.sock
+SocketUser=seatloom
+SocketGroup=seatloom
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

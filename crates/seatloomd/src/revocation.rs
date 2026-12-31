@@ -2524,6 +2524,16 @@ impl RevocationAuthority {
                 AuthPurpose::Login
             },
             pam_service: binding.config.pam_service.clone(),
+            deadline_monotonic_ns: {
+                let remaining = binding
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                seatloom_logind::monotonic_now_ns()
+                    .saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)
+            },
+            config_generation: binding.config.generation.clone(),
+            attempt_id: binding.attempt_id,
+            view_generation: binding.view_generation,
         };
         if let Some(form) = ledger
             .form
@@ -3024,6 +3034,10 @@ mod tests {
             challenge_generation: challenge.generation,
             purpose: AuthPurpose::Login,
             pam_service: "seatloom".to_string(),
+            deadline_monotonic_ns: u64::MAX,
+            config_generation: "test".to_string(),
+            attempt_id: 1,
+            view_generation: 1,
         }
     }
 
