@@ -75,6 +75,17 @@ pub struct X11WindowObservation {
     pub lease_token: Option<u64>,
 }
 
+/// A verified X11 window that was hidden, destroyed or lost with its
+/// connection. The host retires the corresponding domain window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11WindowRemoval {
+    pub launch_id: LaunchId,
+    pub endpoint: EndpointRef,
+    pub owner: ProcessIdentity,
+    pub window: u64,
+    pub view: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveConnection {
     launch_id: LaunchId,
@@ -118,6 +129,7 @@ pub struct X11OriginAttributor {
     connections: HashMap<u64, ActiveConnection>,
     surfaces: BTreeMap<(u32, u64), SurfaceState>,
     pending_dropped: Vec<u64>,
+    window_removals: Vec<X11WindowRemoval>,
 }
 
 impl X11OriginAttributor {
@@ -129,6 +141,7 @@ impl X11OriginAttributor {
             connections: HashMap::new(),
             surfaces: BTreeMap::new(),
             pending_dropped: Vec::new(),
+            window_removals: Vec::new(),
         }
     }
 
@@ -246,7 +259,7 @@ impl X11OriginAttributor {
     }
 
     fn drop_connection(&mut self, reference: u64) {
-        self.connections.remove(&reference);
+        let connection = self.connections.remove(&reference);
         let keys: Vec<(u32, u64)> = self
             .surfaces
             .iter()
@@ -257,6 +270,18 @@ impl X11OriginAttributor {
             if let Some(surface) = self.surfaces.remove(&key) {
                 if let Some(token) = surface.pending.and_then(|pending| pending.token) {
                     self.pending_dropped.push(token);
+                }
+                if let Some(connection) = connection {
+                    if !surface.visible {
+                        continue;
+                    }
+                    self.window_removals.push(X11WindowRemoval {
+                        launch_id: connection.launch_id,
+                        endpoint: self.endpoint,
+                        owner: connection.process,
+                        window: u64::from(key.0),
+                        view: key.1,
+                    });
                 }
             }
         }
@@ -424,18 +449,40 @@ impl X11OriginAttributor {
         if !matches_owner {
             return;
         }
-        if destroy {
+        let removed = if destroy {
             if let Some(surface) = self.surfaces.remove(&key) {
                 if let Some(token) = surface.pending.and_then(|pending| pending.token) {
                     self.pending_dropped.push(token);
                 }
+                surface.visible
+            } else {
+                false
             }
         } else if let Some(surface) = self.surfaces.get_mut(&key) {
+            let was_visible = surface.visible;
             surface.visible = false;
             if let Some(token) = surface.pending.take().and_then(|pending| pending.token) {
                 self.pending_dropped.push(token);
             }
+            was_visible
+        } else {
+            false
+        };
+        if removed {
+            if let Some(connection) = self.connections.get(&origin.window_owner_ref) {
+                self.window_removals.push(X11WindowRemoval {
+                    launch_id: connection.launch_id,
+                    endpoint: self.endpoint,
+                    owner: connection.process,
+                    window: u64::from(xid),
+                    view: window_generation,
+                });
+            }
         }
+    }
+
+    pub fn take_window_removals(&mut self) -> Vec<X11WindowRemoval> {
+        std::mem::take(&mut self.window_removals)
     }
 
     fn apply_artifact(&mut self, input: ArtifactInput) {
@@ -774,6 +821,81 @@ mod tests {
             .synchronize(&mut backend, &access(vec![(launch, owner)]))
             .unwrap();
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn hidden_destroyed_and_revoked_x11_windows_are_reported_for_retirement() {
+        let launch = launch_id(1);
+        let owner = process(10);
+        let paired_access = access(vec![(launch, owner)]);
+        let mut found = attributor();
+        found
+            .pair(
+                launch,
+                owner,
+                endpoint(),
+                X11ClientRef {
+                    instance_generation: 3,
+                    connection_ref: 41,
+                },
+            )
+            .unwrap();
+        let mut backend = FakeBackend::default().live(41);
+
+        backend.push(upsert(3, 100, 7, 41));
+        backend.push(frame(3, 100, 7, 41, 1, 901));
+        assert_eq!(
+            found
+                .synchronize(&mut backend, &paired_access)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(found.take_window_removals().is_empty());
+
+        backend.push(hide(3, 100, 7, 41));
+        assert!(found
+            .synchronize(&mut backend, &paired_access)
+            .unwrap()
+            .is_empty());
+        let hidden = found.take_window_removals();
+        assert_eq!(hidden.len(), 1);
+        assert_eq!((hidden[0].window, hidden[0].view), (100, 7));
+
+        backend.push(upsert(3, 101, 8, 41));
+        backend.push(frame(3, 101, 8, 41, 1, 902));
+        assert_eq!(
+            found
+                .synchronize(&mut backend, &paired_access)
+                .unwrap()
+                .len(),
+            1
+        );
+        backend.push(destroy(3, 101, 8, 41));
+        assert!(found
+            .synchronize(&mut backend, &paired_access)
+            .unwrap()
+            .is_empty());
+        let destroyed = found.take_window_removals();
+        assert_eq!(destroyed.len(), 1);
+        assert_eq!((destroyed[0].window, destroyed[0].view), (101, 8));
+
+        backend.push(upsert(3, 102, 9, 41));
+        backend.push(frame(3, 102, 9, 41, 1, 903));
+        assert_eq!(
+            found
+                .synchronize(&mut backend, &paired_access)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(found
+            .synchronize(&mut backend, &access(vec![]))
+            .unwrap()
+            .is_empty());
+        let revoked = found.take_window_removals();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!((revoked[0].window, revoked[0].view), (102, 9));
     }
 
     #[test]
