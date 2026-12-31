@@ -17,6 +17,7 @@ pub mod login_session;
 pub mod measure;
 pub mod model;
 pub mod presentation;
+pub mod removal;
 pub mod render;
 pub mod session;
 pub mod support;
@@ -79,6 +80,10 @@ pub use model::*;
 pub use presentation::{
     select_path, FlowError, FrameCandidate, OutputCapabilities, OutputFormats, PresentationFlow,
     PresentationPath, PresentationState, SelectionFailure,
+};
+pub use removal::{
+    RemovalAcceptance, RemovalClosureProof, RemovalPhase, RemovalProgress, RemovalRecord,
+    RemovalSource, SeatRemovalOutcome, REMOVAL_SAFETY_BUDGET_NS,
 };
 pub use session::{SeatDevice, SeatDeviceOpener, SeatSession, SessionEvent, SessionRequest};
 pub use support::{

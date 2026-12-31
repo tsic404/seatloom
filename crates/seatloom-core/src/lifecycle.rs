@@ -9,6 +9,8 @@
 
 use serde::Serialize;
 
+use crate::removal::RemovalPhase;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeatState {
@@ -172,6 +174,7 @@ pub enum LifecycleReason {
     ControlPlaneLost,
     ControlPlaneRestored,
     AuthorityProofMissing,
+    AuthorityRemoved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +217,7 @@ pub struct SeatLifecycle {
     first_frame_proven: bool,
     retire_target: Option<RetireTarget>,
     pending_resume: Option<PendingResume>,
+    removal: Option<RemovalPhase>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,6 +248,7 @@ impl SeatLifecycle {
             first_frame_proven: false,
             retire_target: None,
             pending_resume: None,
+            removal: None,
         }
     }
 
@@ -329,6 +334,29 @@ impl SeatLifecycle {
 
     pub fn first_frame_proven(&self) -> bool {
         self.first_frame_proven
+    }
+
+    /// Removal phase once device authority or authorized deletion accepted
+    /// this Seat's removal. Old objects never leave this record.
+    pub fn removal_phase(&self) -> Option<RemovalPhase> {
+        self.removal
+    }
+
+    pub fn removal_pending(&self) -> bool {
+        matches!(
+            self.removal,
+            Some(RemovalPhase::Retiring | RemovalPhase::Quarantined)
+        )
+    }
+
+    /// A removed Seat's old object is permanently inoperable, including once
+    /// its resources are reclaimed. No transition or recovery can reopen it.
+    pub fn removal_terminal(&self) -> bool {
+        self.removal.is_some()
+    }
+
+    pub fn removal_reclaimed(&self) -> bool {
+        self.removal == Some(RemovalPhase::Reclaimed)
     }
 
     fn step(&self, previous: SeatState) -> LifecycleStep {
@@ -431,7 +459,11 @@ impl SeatLifecycle {
         self.producer_ready = false;
         self.first_frame_proven = false;
         self.pending_resume = None;
-        if !matches!(self.state, SeatState::Paused | SeatState::Quarantined) {
+        // A removed Seat has no Greeter to return to: cleanup only withdraws
+        // the attempt and never publishes a new challenge or state.
+        if !self.removal_terminal()
+            && !matches!(self.state, SeatState::Paused | SeatState::Quarantined)
+        {
             self.challenge_generation += 1;
             self.state = SeatState::Greeter;
             step.create_challenge = true;
@@ -821,6 +853,16 @@ impl SeatLifecycle {
     }
 
     pub fn compositor_disconnected(&mut self) -> LifecycleStep {
+        if self.removal_terminal() {
+            let previous = self.state;
+            let mut step = self.step(previous);
+            step.seal_normal_input = true;
+            self.producer_generation += 1;
+            self.producer_ready = false;
+            self.first_frame_proven = false;
+            step.reason = Some(LifecycleReason::CompositorDisconnected);
+            return step;
+        }
         match self.state {
             SeatState::Desktop
             | SeatState::Preparing
@@ -861,7 +903,9 @@ impl SeatLifecycle {
     }
 
     pub fn vt_yield(&mut self, proof: TransitionProof) -> LifecycleStep {
-        if matches!(self.state, SeatState::Paused | SeatState::Quarantined) {
+        if self.removal_terminal()
+            || matches!(self.state, SeatState::Paused | SeatState::Quarantined)
+        {
             return self.invalid(LifecycleReason::InvalidState);
         }
         let previous = self.state;
@@ -1005,10 +1049,12 @@ impl SeatLifecycle {
     }
 
     pub fn hotplug(&mut self, layout_generation: u32) -> LifecycleStep {
-        if matches!(
-            self.state,
-            SeatState::Paused | SeatState::Quarantined | SeatState::Checking
-        ) {
+        if self.removal_terminal()
+            || matches!(
+                self.state,
+                SeatState::Paused | SeatState::Quarantined | SeatState::Checking
+            )
+        {
             return self.invalid(LifecycleReason::InvalidState);
         }
         let previous = self.state;
@@ -1034,6 +1080,9 @@ impl SeatLifecycle {
     }
 
     pub fn suspend(&mut self) -> LifecycleStep {
+        if self.removal_terminal() {
+            return self.invalid(LifecycleReason::InvalidState);
+        }
         let had_pending_resume = self.pending_resume.take().is_some();
         if self.state == SeatState::Paused && had_pending_resume {
             self.effects_sealed = true;
@@ -1081,6 +1130,9 @@ impl SeatLifecycle {
         self.producer_ready = false;
         self.first_frame_proven = false;
         self.state = SeatState::Quarantined;
+        if self.removal.is_some() {
+            self.removal = Some(RemovalPhase::Quarantined);
+        }
         step.state = self.state;
         step
     }
@@ -1120,10 +1172,15 @@ impl SeatLifecycle {
         self.effects_sealed = true;
         self.producer_ready = false;
         self.first_frame_proven = false;
-        if safe_state_proven {
+        // Removal never regresses to a resumable safe state: losing the
+        // control plane while retiring quarantines the old resources.
+        if safe_state_proven && !self.removal_terminal() {
             self.state = SeatState::Paused;
         } else {
             self.state = SeatState::Quarantined;
+            if self.removal.is_some() && !self.removal_reclaimed() {
+                self.removal = Some(RemovalPhase::Quarantined);
+            }
             step.isolate_outputs = true;
         }
         step.state = self.state;
@@ -1134,7 +1191,9 @@ impl SeatLifecycle {
     /// Control plane restored: old grants, producers and sessions are not
     /// revived; the Seat restarts from checking under fresh authority proofs.
     pub fn control_plane_restored(&mut self) -> LifecycleStep {
-        if !matches!(self.state, SeatState::Paused | SeatState::Quarantined) {
+        if self.removal_terminal()
+            || !matches!(self.state, SeatState::Paused | SeatState::Quarantined)
+        {
             return self.invalid(LifecycleReason::InvalidState);
         }
         let previous = self.state;
@@ -1152,7 +1211,9 @@ impl SeatLifecycle {
     }
 
     pub fn recover_from_quarantine(&mut self, proof: AuthorityRecoveryProof) -> LifecycleStep {
-        if self.state != SeatState::Quarantined {
+        // A removed Seat's old object stays inoperable; recovery applies only
+        // to a fresh same-name Seat with its own reference and generation.
+        if self.removal_terminal() || self.state != SeatState::Quarantined {
             return self.invalid(LifecycleReason::InvalidState);
         }
         let previous = self.state;
@@ -1182,8 +1243,102 @@ impl SeatLifecycle {
         self.producer_ready = false;
         self.first_frame_proven = false;
         self.state = SeatState::Quarantined;
+        if self.removal.is_some() && !self.removal_reclaimed() {
+            self.removal = Some(RemovalPhase::Quarantined);
+        }
         step.state = self.state;
         step
+    }
+
+    /// Step 1 of removal (C-87-R1): seal the gate and accept the removal.
+    /// Every state accepts removal; a Seat that was already quarantined stays
+    /// quarantined, all others enter internal `retiring`. The caller has
+    /// already bound the removal to the current seat generation.
+    pub fn accept_removal(&mut self) -> LifecycleStep {
+        let previous = self.state;
+        if self.removal.is_some() {
+            return self.invalid(LifecycleReason::AuthorityRemoved);
+        }
+        let mut step = self.step(previous);
+        let quarantined = previous == SeatState::Quarantined;
+        self.removal = Some(if quarantined {
+            RemovalPhase::Quarantined
+        } else {
+            RemovalPhase::Retiring
+        });
+        if !quarantined {
+            self.state = SeatState::Retiring;
+        }
+        self.effects_sealed = true;
+        self.pause_generation += 1;
+        self.pending_resume = None;
+        self.producer_ready = false;
+        self.first_frame_proven = false;
+        self.authorized_login = None;
+        self.authorized_domain = None;
+        self.retire_target = None;
+        // Old challenges are invalid from the acceptance point; no new
+        // challenge is published for a removed Seat.
+        self.challenge_generation += 1;
+        step.state = self.state;
+        step.seal_normal_input = true;
+        step.isolate_outputs = true;
+        step.requires_full_snapshot = true;
+        step.requires_trusted_ui = true;
+        step.reason = Some(LifecycleReason::AuthorityRemoved);
+        step
+    }
+
+    /// The safety budget expired without a safe replacement or stop-scan
+    /// proof: the affected resources quarantine while accounting continues.
+    pub fn removal_timeout(&mut self) -> LifecycleStep {
+        if self.removal != Some(RemovalPhase::Retiring) {
+            return self.invalid(LifecycleReason::InvalidState);
+        }
+        let previous = self.state;
+        let mut step = self.step(previous);
+        self.removal = Some(RemovalPhase::Quarantined);
+        self.state = SeatState::Quarantined;
+        self.effects_sealed = true;
+        self.pending_resume = None;
+        self.producer_ready = false;
+        self.first_frame_proven = false;
+        step.state = self.state;
+        step.seal_normal_input = true;
+        step.isolate_outputs = true;
+        step.requires_full_snapshot = true;
+        step.reason = Some(LifecycleReason::StopScanUnproven);
+        step
+    }
+
+    /// All removal obligations are met: the Seat runtime resources may be
+    /// recycled while the old accounting stays inoperable.
+    pub fn mark_removal_reclaimed(&mut self) -> LifecycleStep {
+        if !self.removal_pending() {
+            return self.invalid(LifecycleReason::InvalidState);
+        }
+        let previous = self.state;
+        let mut step = self.step(previous);
+        self.removal = Some(RemovalPhase::Reclaimed);
+        self.state = SeatState::Quarantined;
+        self.effects_sealed = true;
+        step.state = self.state;
+        step.seal_normal_input = true;
+        step.isolate_outputs = true;
+        step.requires_full_snapshot = true;
+        step.reason = Some(LifecycleReason::AuthorityRemoved);
+        step
+    }
+
+    /// Re-confirm a same-name Seat under a newer generation (C-87-R6). The
+    /// new Seat is a separate object and inherits no authorization from the
+    /// removed one; old references stay bound to the old generation.
+    pub fn reissue_generation(&mut self, previous_generation: u32) -> bool {
+        if self.removal.is_some() || previous_generation < self.seat_generation {
+            return false;
+        }
+        self.seat_generation = previous_generation + 1;
+        true
     }
 }
 

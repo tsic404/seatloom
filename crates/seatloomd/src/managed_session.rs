@@ -348,6 +348,10 @@ pub enum ManagedEvent {
         kind: PauseKind,
     },
     SessionRevoked(&'static str),
+    /// The Seat disappeared while the login stays live (C-87-R2): the
+    /// supervisor stops preparing or rebuilding the old Seat without
+    /// closing the Session or its processes.
+    SeatAttachInvalid,
     OwnerChanged {
         new_owner: Option<String>,
     },
@@ -886,8 +890,11 @@ impl ManagedSeatSession {
                 ..
             } => {
                 if seat_name == self.system_seat {
-                    self.revoke("seat was removed");
-                    ManagedEvent::SessionRevoked("seat_removed")
+                    // C-87-R2: removal keeps a live Linux login. Only the old
+                    // Seat attachment becomes invalid; the Session stays open
+                    // and is ended solely by authorized logout or login-end.
+                    self.seat_attach_invalid("seat was removed");
+                    ManagedEvent::SeatAttachInvalid
                 } else {
                     ManagedEvent::Ignored(StaleReason::ForeignSession)
                 }
@@ -1054,6 +1061,14 @@ impl ManagedSeatSession {
         }
         self.revoked = true;
         self.current_owner_verified = false;
+        self.pending_pause = None;
+        self.release_device_and_control();
+    }
+
+    fn seat_attach_invalid(&mut self, _reason: &str) {
+        if self.revoked || self.closed {
+            return;
+        }
         self.pending_pause = None;
         self.release_device_and_control();
     }
@@ -2248,7 +2263,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn seat_removed_and_stream_end_revoke_the_session() {
+    fn seat_removed_keeps_the_login_and_stream_end_revokes_the_session() {
         let uid = nix::unistd::Uid::effective().as_raw();
         let session = session_fixture("c1", "seat0", "/org/freedesktop/login1/seat/seat0", uid);
         let authority = FakeLogind::new(":1.7", session, "/org/freedesktop/login1/seat/seat0");
@@ -2275,9 +2290,10 @@ pub(crate) mod tests {
                 seat_path: "/org/freedesktop/login1/seat/seat0".to_string(),
                 seat_name: "seat0".to_string(),
             }),
-            ManagedEvent::SessionRevoked("seat_removed")
+            ManagedEvent::SeatAttachInvalid
         ));
         assert!(!opened.is_device_active());
+        assert!(!opened.is_revoked());
         assert!(authority.calls().iter().any(|c| c == "ReleaseControl()"));
 
         let authority = FakeLogind::new(

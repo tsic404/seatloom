@@ -169,8 +169,9 @@ before it starts an anchor instance or opens a device session for that Seat.
 A missing or unknown seat is refused without disturbing seats that were
 already proven. This narrowed entry reconciles seats at startup only; it does
 not install the per-Seat logind event worker that would adopt a later
-`SeatNew` or retire on `SeatRemoved`, so those platform events are left to a
-later entry instead of running a half-open lifecycle path.
+`SeatNew`; device-authority removal is accepted through the supervisor's
+`seat_remove` control request, which seals the old Seat while keeping a live
+Linux login, and leaves the old reference `unavailable` to ordinary queries.
 
 #### Per-seat supervision unit
 
@@ -512,10 +513,34 @@ console; it does not create or identify logical Seats. When the host session
 cannot open an assigned card the daemon uses the deployment device permissions
 for that card. Two logical Seats mapped to the same underlying DRM card are
 both isolated under C-89 instead of being presented as independent. The
-non-managed logical-Seat path still defers Seat removal and retirement-query
-semantics to TSI-5334; the managed `--display-manager` path checks logind
-`ListSeats` at startup as described above and does not subscribe to later
-`SeatNew`/`SeatRemoved` events in this narrowed entry.
+non-managed logical-Seat path accepts device-authority or authorized logical
+removal through the targeted `seat_remove` request: the gate seals and every
+Domain authorization revokes immediately, the old reference becomes
+`unavailable` to queries and batches, and the removal record stays in the
+diagnostic trace. Crossing the 500 ms safety budget without a safe replacement
+or stop-scan proof quarantines the affected resources; `seat_removal_proof`
+records writer closure evidence and reclaims only once every obligation is
+met. Stop-scan proof comes only from the daemon's own display-writer
+`stop_scanout` receipt and safe-replacement proof only from runtime
+writer/plane receipts; caller-supplied fields never prove either. A
+re-confirmed same-name Seat gets a new reference and generation and
+never inherits old authorization. The removal accounting is persisted in
+`seat-state.json` next to the runtime control socket (0600, written
+atomically): a service restart re-admits a Seat whose previous life was
+removed under a fresh opaque reference and newer generation, keeps it
+quarantined while the old obligations are unsettled, and rejects every old
+reference; an unreadable or corrupt state file refuses startup instead of
+forgetting old accounting. The removal intent is written before the Seat is
+sealed, so a failed write answers an error rather than `accepted`, a crash or
+a failed follow-up write still rotates the reference on restart, and the same
+record lands on a retry once the disk recovers. Ledger writes run off the
+Engine locks and the watchdog queues them in the background, so a slow or
+failing disk never delays the 500 ms safety deadline or the display-writer
+stop handoff. A later generation's settled record never lifts an earlier
+generation's unsettled quarantine: the admission derives isolation from all
+unsettled removal records. The managed `--display-manager` path checks
+logind `ListSeats` at startup as described above and does not subscribe to
+later `SeatNew`/`SeatRemoved` events in this narrowed entry.
 
 With one Seat the producer socket is `--producer-socket`; with several, each
 Seat uses `<producer-socket>.seat-<id>`. The single public control socket
@@ -526,7 +551,7 @@ empty envelope on `seat_status` (no `seat_id`) returns a per-Seat `seats`
 record list. VT handoff is not enabled in this build: `SeatVtYield`,
 `SeatVtResume` and `DisplayVtYield` return `unavailable` without changing the
 Seat state rather than accepting caller-supplied proofs or fabricating a
-kernel VT. Seat removal and retirement-query semantics remain deferred.
+kernel VT.
 Credentials move only from the trusted
 form into the bound PAM challenge; they are zeroized on failure, cancellation
 and timeout and never enter the environment, command line, diagnostics or
@@ -554,6 +579,8 @@ recovery and test actions can use:
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --status
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --lock
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --logout
+sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --trace
+sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --trace
 ```
 
 `--lock` and `--logout` are display-manager commands: the manager seals input,
@@ -570,6 +597,14 @@ display-manager state machine, which is the sole effect writer.
 --status` reads the per-Seat state and evidence (`state`, `input_sealed`,
 `quarantined_outputs`, `trace_events`); omitting `--seat` on `seat_status`
 returns one record per Seat with `seat_id`, `seat_generation` and `state`.
+`--trace` prints the restricted diagnostic document instead: untargeted it
+lists each routed Seat's trace and every original removal record, and with
+`--seat`/`--seat-generation` it reaches a removed reference's own record. It
+is the operator-facing entrance to the same diagnostic as `TraceDump`.
+Diagnostics larger than one control frame are returned in pages carrying
+`next_cursor` (the next request passes it back as `cursor`); `--trace`
+follows the cursors and prints one merged document, and paging never drops an
+unsettled removal record.
 `seatloom-support --control-socket <path> --json` returns the support report
 with the Seat `state`, `device_generation`, output generations and refusal
 counters. VT yield and resume requests return `unavailable` in this build;
@@ -971,6 +1006,19 @@ and the ready file follow the real routing state.
   `trace_id`, `frame_id`, `output_id`, `output_generation`, `ticket_id`,
   `consumer_kind`, `reason_code`, `evidence_kind`, queue depth and deadlines.
   `FramePresented` is only recorded with `HardwareFlip` evidence.
+- Removal records are visible through this restricted diagnostic only (C-87-
+  R5): an untargeted `trace_dump` returns a `seatloom.diagnostic.v1`
+  document with each routed Seat's trace and every original removal record
+  (source, discovery instance, phase, last proven stage, closure flags and
+  the unmet obligations), and a targeted `trace_dump` on a removed reference
+  returns its trace and record. A document larger than one 64 KiB control
+  frame is split into bounded pages linked by `next_cursor`; `last_proven_stage`
+  and `unmet` follow the live read-ticket ledger, so settled read tickets are
+  not reported as an obligation and an in-flight one keeps `obligations_met`
+  unproven. Ordinary `seat_status` and batch queries keep returning
+  `unavailable` for removed, unknown and stale references. The
+  `seatloom-support --trace` command is the same authorized entrance and
+  follows the cursors into one document.
 - `SupportInfo` (control socket) returns the announced tiers, every closed tier
   with its unlift condition, per-output modes and refresh announcement, the
   seat state and the refusal counters. This is the authoritative "announced vs

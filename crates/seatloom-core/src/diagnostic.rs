@@ -48,6 +48,7 @@ pub enum TraceName {
     Hotplug,
     Suspend,
     Resume,
+    SeatRemoved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

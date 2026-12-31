@@ -270,7 +270,7 @@ fn control_drives_trusted_ui_lifecycle_quarantine_and_trace() {
     );
     assert!(matches!(response, ControlResponse::Err { error } if error == "unavailable"));
 
-    let response = control_call(&mut stream, ControlRequest::TraceDump);
+    let response = control_call(&mut stream, ControlRequest::TraceDump { cursor: None });
     match response {
         ControlResponse::Trace { json } => {
             assert!(json.contains("event_schema_version"));

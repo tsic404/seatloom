@@ -441,11 +441,37 @@ fn main() {
                 .collect();
         }
     }
-    let specs = match logical_seats(&configured_seats, &args.seat_name) {
+    let mut specs = match logical_seats(&configured_seats, &args.seat_name) {
         Ok(specs) => specs,
         Err(err) => {
             eprintln!("seatloomd: {err}");
             std::process::exit(2);
+        }
+    };
+    // Restart reconciliation (C-87-R4/R6): a seat whose previous life was
+    // removed is re-admitted under a fresh opaque reference and generation,
+    // quarantined while the old removal obligations are still unsettled.
+    let seat_state = match seatloomd::seat_state::SeatStateStore::open(&args.control_socket) {
+        Ok(store) => Arc::new(std::sync::Mutex::new(store)),
+        Err(err) => {
+            eprintln!("seatloomd: seat state unavailable: {err}");
+            std::process::exit(1);
+        }
+    };
+    let mut admissions = std::collections::BTreeMap::new();
+    for spec in specs.iter_mut() {
+        let admission = seat_state
+            .lock()
+            .expect("seat state lock")
+            .admit(&spec.name);
+        spec.seat_id = admission.seat_id;
+        admissions.insert(spec.name.clone(), admission);
+    }
+    let seat_ledger = match seatloomd::seat_state::SeatLedger::start(seat_state.clone()) {
+        Ok(ledger) => Arc::new(ledger),
+        Err(err) => {
+            eprintln!("seatloomd: seat ledger unavailable: {err}");
+            std::process::exit(1);
         }
     };
     let card_overrides = parse_seat_devices(&args.seat_device);
@@ -527,7 +553,25 @@ fn main() {
     let mut any_input_enabled = false;
     let mut any_greeter_ready = false;
     for spec in &specs {
-        if let Some(outcome) = launcher.launch(spec, total, shared_cards.contains(&spec.seat_id)) {
+        let admission = admissions.get(&spec.name).cloned();
+        let quarantined = shared_cards.contains(&spec.seat_id)
+            || admission
+                .as_ref()
+                .is_some_and(|admission| admission.quarantined);
+        if let Some(outcome) = launcher.launch(spec, total, quarantined) {
+            if let Some(admission) = admission.as_ref() {
+                if admission.seat_generation > 1 {
+                    let engine = outcome.runtime.engine();
+                    let mut engine = engine.lock().expect("engine lock");
+                    if !engine.reissue_generation(admission.seat_generation - 1) {
+                        eprintln!(
+                            "seatloomd: seat {}: could not install generation {}",
+                            spec.name, admission.seat_generation
+                        );
+                    }
+                }
+            }
+            outcome.runtime.attach_seat_ledger(seat_ledger.clone());
             add_seat(
                 &mut supervisor,
                 &mut workers,
@@ -711,7 +755,7 @@ impl SeatLauncher {
         let mut used_host_session = false;
         let backend: Box<dyn PresentationBackend> = if quarantined {
             eprintln!(
-                "seatloomd: seat {} shares DRM card {} with another Seat; isolating both under C-89",
+                "seatloomd: seat {} starts quarantined (shared DRM card {} or unsettled removal obligations)",
                 spec.name,
                 card.display()
             );
