@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ use crate::control::{self, ControlRequest, ControlResponse, SeatTarget, TrustedI
 use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::domain::{self, HostLaneBinding, HostLanes, SharedDomainHosts};
 use crate::domain_supervision::DomainHostLaunch;
+use crate::ops_access::{is_operations_role, ControlRoleProof, DenyAllRoles, RoleCheck};
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::render_plane::RenderPlane;
 use crate::revocation::RevocationAuthority;
@@ -86,6 +88,20 @@ impl DeviceInputSink {
             }
         }
         enabled
+    }
+
+    /// Publish whether a verified managed render path is effective and deliver
+    /// the capability change to producers that negotiated `render.v1`.
+    pub fn set_render_available(&self, available: bool) -> bool {
+        let mut engine = self.engine.lock().expect("engine lock");
+        let deliveries = engine.set_render_available(available);
+        let writers = self.writers.lock().expect("writers lock");
+        for delivery in deliveries {
+            if let Some(sender) = writers.get(&delivery.connection) {
+                let _ = sender.send(WriterCommand::Messages(delivery.events));
+            }
+        }
+        available
     }
 
     /// Route one libinput event. Every queued delivery is consumed so the
@@ -307,6 +323,7 @@ pub struct DaemonHandle {
     managed: bool,
     vt_proof: Option<Arc<VtProof>>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    system_seat: String,
 }
 
 impl DaemonHandle {
@@ -374,6 +391,10 @@ impl DaemonHandle {
         self.render_plane.clone()
     }
 
+    pub fn system_seat(&self) -> &str {
+        &self.system_seat
+    }
+
     /// In-process control dispatch for the multi-Seat supervisor. The caller
     /// has already authenticated the original peer and bound the Seat id and
     /// generation; no second socket endpoint exists to bypass that check.
@@ -390,6 +411,18 @@ impl DaemonHandle {
         request: ControlRequest,
         peer: ControlPeer,
     ) -> ControlResponse {
+        self.control_request_with_peer_role(request, peer, None)
+    }
+
+    /// In-process dispatch with an already verified operations role. The
+    /// multi-Seat supervisor verifies the role on its public socket before
+    /// calling this method.
+    pub(crate) fn control_request_with_peer_role(
+        &self,
+        request: ControlRequest,
+        peer: ControlPeer,
+        ops_role: Option<&str>,
+    ) -> ControlResponse {
         let mut retired = Vec::new();
         let response = handle_control_request_with_render(
             request,
@@ -404,6 +437,8 @@ impl DaemonHandle {
             peer,
             &mut retired,
             self.render_plane.as_ref(),
+            &self.system_seat,
+            ops_role,
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -419,6 +454,16 @@ impl DaemonHandle {
         request: ControlRequest,
         peer: ControlPeer,
     ) -> ControlResponse {
+        self.control_request_targeted_with_peer_role(target, request, peer, None)
+    }
+
+    pub(crate) fn control_request_targeted_with_peer_role(
+        &self,
+        target: SeatTarget,
+        request: ControlRequest,
+        peer: ControlPeer,
+        ops_role: Option<&str>,
+    ) -> ControlResponse {
         let mut retired = Vec::new();
         let response = handle_control_request_with_render(
             request,
@@ -433,6 +478,8 @@ impl DaemonHandle {
             peer,
             &mut retired,
             self.render_plane.as_ref(),
+            &self.system_seat,
+            ops_role,
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -506,7 +553,16 @@ pub fn start_with_vt_proof(
         Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    start_with_engine_inner(config, engine, false, true, vt_proof, None, None)
+    start_with_engine_inner(
+        config,
+        engine,
+        false,
+        EngineStartOptions {
+            with_control: true,
+            vt_proof,
+            ..EngineStartOptions::default()
+        },
+    )
 }
 
 /// Start the daemon with a protected domain-host launch configuration so the
@@ -528,10 +584,11 @@ pub fn start_with_domain_host_launch(
         config,
         engine,
         false,
-        true,
-        None,
-        Some(domain_host_launch),
-        None,
+        EngineStartOptions {
+            with_control: true,
+            domain_host_launch: Some(domain_host_launch),
+            ..EngineStartOptions::default()
+        },
     )
 }
 
@@ -565,6 +622,36 @@ pub fn start_with_backend_mode(
     start_with_engine(config, engine, managed_display)
 }
 
+/// Single-Seat start with a release-declared operations-role proof. Tests and
+/// single-seat deployments use this entry to authorize C-111 readback.
+pub fn start_with_control_roles(
+    config: DaemonConfig,
+    backend: Box<dyn seatloom_core::PresentationBackend>,
+    managed_display: bool,
+    roles: Arc<dyn ControlRoleProof>,
+) -> io::Result<DaemonHandle> {
+    let clock = Arc::new(SystemClock);
+    let engine_config = EngineConfig::new(config.seat.clone());
+    let engine = Engine::new(
+        engine_config,
+        clock,
+        Arc::new(ProcVerifier),
+        CredentialSigner::random(1),
+        backend,
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    start_with_engine_inner(
+        config,
+        engine,
+        managed_display,
+        EngineStartOptions {
+            with_control: true,
+            roles: Some(roles),
+            ..EngineStartOptions::default()
+        },
+    )
+}
+
 /// Start endpoints around an already-built per-Seat engine. The multi-seat
 /// supervisor builds each engine with its own backend and uses this entry so a
 /// Seat cannot be replaced by another Seat's engine.
@@ -573,7 +660,15 @@ pub fn start_with_engine(
     engine: Engine,
     managed_display: bool,
 ) -> io::Result<DaemonHandle> {
-    start_with_engine_inner(config, engine, managed_display, true, None, None, None)
+    start_with_engine_inner(
+        config,
+        engine,
+        managed_display,
+        EngineStartOptions {
+            with_control: true,
+            ..EngineStartOptions::default()
+        },
+    )
 }
 
 /// Producer-only start used by the multi-Seat supervisor: control requests are
@@ -587,28 +682,70 @@ pub fn start_with_engine_producer_only(
     domain_host_launch: Option<DomainHostLaunch>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
 ) -> io::Result<DaemonHandle> {
+    start_with_engine_producer_only_named(
+        config,
+        engine,
+        managed_display,
+        vt_proof,
+        domain_host_launch,
+        render_plane,
+        None,
+    )
+}
+
+/// Producer-only start that carries the Seat's system-seat name for the
+/// operations snapshot. The multi-Seat supervisor authenticates the role on
+/// its public socket before dispatching.
+pub fn start_with_engine_producer_only_named(
+    config: DaemonConfig,
+    engine: Engine,
+    managed_display: bool,
+    vt_proof: Option<Arc<VtProof>>,
+    domain_host_launch: Option<DomainHostLaunch>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    system_seat: Option<String>,
+) -> io::Result<DaemonHandle> {
     start_with_engine_inner(
         config,
         engine,
         managed_display,
-        false,
-        vt_proof,
-        domain_host_launch,
-        render_plane,
+        EngineStartOptions {
+            vt_proof,
+            domain_host_launch,
+            render_plane,
+            system_seat,
+            ..EngineStartOptions::default()
+        },
     )
+}
+
+#[derive(Default)]
+struct EngineStartOptions {
+    with_control: bool,
+    vt_proof: Option<Arc<VtProof>>,
+    domain_host_launch: Option<DomainHostLaunch>,
+    render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    system_seat: Option<String>,
+    roles: Option<Arc<dyn ControlRoleProof>>,
 }
 
 fn start_with_engine_inner(
     config: DaemonConfig,
     engine: Engine,
     managed_display: bool,
-    with_control: bool,
-    vt_proof: Option<Arc<VtProof>>,
-    domain_host_launch: Option<DomainHostLaunch>,
-    render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    options: EngineStartOptions,
 ) -> io::Result<DaemonHandle> {
+    let EngineStartOptions {
+        with_control,
+        vt_proof,
+        domain_host_launch,
+        render_plane,
+        system_seat,
+        roles,
+    } = options;
     let engine = Arc::new(Mutex::new(engine));
     let seat_id = engine.lock().expect("engine lock").seat_id();
+    let system_seat = system_seat.unwrap_or_else(|| format!("seat-{seat_id}"));
     let revocation = RevocationAuthority::for_seat(seat_id);
     let host_control = companion_socket(&config.control_socket, "host");
     let session_control = companion_socket(&config.control_socket, "session");
@@ -616,6 +753,7 @@ fn start_with_engine_inner(
         config.trusted_supervisor,
         domain_host_launch,
         host_control.clone(),
+        session_control.clone(),
         Some(engine.clone()),
     );
     let writers: Writers = Arc::new(Mutex::new(HashMap::new()));
@@ -625,7 +763,9 @@ fn start_with_engine_inner(
 
     let producer_listener = bind_seqpacket(&config.producer_socket)?;
     let control_listener = if with_control {
-        Some(bind_stream(&config.control_socket, 0o600)?)
+        // Declared operations roles are verified by service-manager proof and
+        // peer credentials; a non-privileged role UID must be able to connect.
+        Some(bind_stream(&config.control_socket, 0o666)?)
     } else {
         None
     };
@@ -663,6 +803,8 @@ fn start_with_engine_inner(
         host_connections: host_connections.clone(),
         next_host_connection: Arc::new(AtomicU64::new(1)),
         render_plane: render_plane.clone(),
+        system_seat: system_seat.clone(),
+        roles: roles.unwrap_or_else(|| Arc::new(DenyAllRoles)),
     };
     let control_shutdown = shutdown.clone();
     let mut threads = vec![producer_thread];
@@ -722,6 +864,7 @@ fn start_with_engine_inner(
         managed: managed_display,
         vt_proof,
         render_plane,
+        system_seat,
     })
 }
 
@@ -1124,6 +1267,8 @@ struct ControlShared {
     host_connections: HostConnections,
     next_host_connection: Arc<AtomicU64>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    system_seat: String,
+    roles: Arc<dyn ControlRoleProof>,
 }
 
 fn accept_control(
@@ -1132,13 +1277,37 @@ fn accept_control(
     shared: ControlShared,
     shutdown: Arc<AtomicBool>,
 ) {
+    let bounded = channel == ControlChannel::Supervisor;
+    let active = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let slot = if bounded {
+                    let Some(slot) = control::ControlConnectionSlot::acquire(active.clone()) else {
+                        drop(stream);
+                        continue;
+                    };
+                    if stream
+                        .set_read_timeout(Some(control::SUPERVISOR_FRAME_TIMEOUT))
+                        .is_err()
+                        || stream
+                            .set_write_timeout(Some(control::SUPERVISOR_FRAME_TIMEOUT))
+                            .is_err()
+                    {
+                        drop(slot);
+                        continue;
+                    }
+                    Some(slot)
+                } else {
+                    None
+                };
                 let shared = shared.clone();
                 let _ = thread::Builder::new()
                     .name("seatloomd-control-connection".to_string())
-                    .spawn(move || control_connection(stream, channel, shared));
+                    .spawn(move || {
+                        let _slot = slot;
+                        control_connection(stream, channel, shared, bounded);
+                    });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -1196,6 +1365,7 @@ fn control_connection(
     mut stream: std::os::unix::net::UnixStream,
     channel: ControlChannel,
     shared: ControlShared,
+    bounded: bool,
 ) {
     let peer = getsockopt(&stream, sockopt::PeerCredentials)
         .ok()
@@ -1203,9 +1373,6 @@ fn control_connection(
             let uid = credentials.uid();
             let pid = credentials.pid() as u32;
             if pid == 0 {
-                return None;
-            }
-            if channel == ControlChannel::Supervisor && uid != shared.authority_uid {
                 return None;
             }
             Some(ControlPeer {
@@ -1239,7 +1406,14 @@ fn control_connection(
         id,
     });
     loop {
-        let (request, seat) = match control::read_request_with_seat(&mut stream) {
+        let next_request = if bounded {
+            let mut reader =
+                control::DeadlineReader::new(&mut stream, control::SUPERVISOR_FRAME_TIMEOUT);
+            control::read_request_with_seat(&mut reader)
+        } else {
+            control::read_request_with_seat(&mut stream)
+        };
+        let (request, seat) = match next_request {
             Ok(Some((request, seat))) => (request, seat),
             Ok(None) => {
                 if channel == ControlChannel::Host {
@@ -1270,21 +1444,58 @@ fn control_connection(
             _ => None,
         };
         let mut retired: Vec<(u64, HostGeneration)> = Vec::new();
-        let response = if channel == ControlChannel::Supervisor {
-            handle_control_request_with_render(
+        let response = if channel == ControlChannel::Supervisor
+            && matches!(
                 request,
-                &shared.engine,
-                &shared.writers,
-                &shared.trusted,
-                &shared.commands,
-                seat,
-                shared.managed.load(Ordering::SeqCst),
-                shared.vt_proof.as_ref(),
-                &shared.domain_hosts,
-                peer,
-                &mut retired,
-                shared.render_plane.as_ref(),
-            )
+                ControlRequest::SupportInfo | ControlRequest::GetCapabilitySnapshot
+            ) {
+            match shared.roles.verify(&peer) {
+                RoleCheck::Allowed(role) if is_operations_role(Some(role.as_str())) => {
+                    handle_control_request_with_render(
+                        request,
+                        &shared.engine,
+                        &shared.writers,
+                        &shared.trusted,
+                        &shared.commands,
+                        seat,
+                        shared.managed.load(Ordering::SeqCst),
+                        shared.vt_proof.as_ref(),
+                        &shared.domain_hosts,
+                        peer,
+                        &mut retired,
+                        shared.render_plane.as_ref(),
+                        &shared.system_seat,
+                        Some(role.as_str()),
+                    )
+                }
+                RoleCheck::Unavailable(stage) => unavailable_authority_response(&request, &stage),
+                _ => ControlResponse::Err {
+                    error: "unauthorized".to_string(),
+                },
+            }
+        } else if channel == ControlChannel::Supervisor {
+            if peer.uid != shared.authority_uid {
+                ControlResponse::Err {
+                    error: "unauthorized".to_string(),
+                }
+            } else {
+                handle_control_request_with_render(
+                    request,
+                    &shared.engine,
+                    &shared.writers,
+                    &shared.trusted,
+                    &shared.commands,
+                    seat,
+                    shared.managed.load(Ordering::SeqCst),
+                    shared.vt_proof.as_ref(),
+                    &shared.domain_hosts,
+                    peer,
+                    &mut retired,
+                    shared.render_plane.as_ref(),
+                    &shared.system_seat,
+                    None,
+                )
+            }
         } else {
             match domain::handle_domain_request(
                 request,
@@ -1385,7 +1596,23 @@ fn handle_control_request(
         peer,
         retired,
         None,
+        "seat-test",
+        None,
     )
+}
+
+pub(crate) fn unavailable_authority_response(
+    request: &ControlRequest,
+    stage: &str,
+) -> ControlResponse {
+    let json = seatloom_core::support::authority_unavailable_json(stage);
+    match request {
+        ControlRequest::SupportInfo => ControlResponse::Support { json },
+        ControlRequest::GetCapabilitySnapshot => ControlResponse::CapabilitySnapshot { json },
+        _ => ControlResponse::Err {
+            error: "unauthorized".to_string(),
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1402,6 +1629,8 @@ fn handle_control_request_with_render(
     peer: ControlPeer,
     retired: &mut Vec<(u64, HostGeneration)>,
     render_plane: Option<&Arc<Mutex<RenderPlane>>>,
+    system_seat: &str,
+    ops_role: Option<&str>,
 ) -> ControlResponse {
     // Domain-host operations carry their own peer proof and are admitted only
     // through the domain-host service, never through the display-manager
@@ -1767,9 +1996,31 @@ fn handle_control_request_with_render(
             }
         }
         ControlRequest::SupportInfo => {
+            if !is_operations_role(ops_role) {
+                return ControlResponse::Err {
+                    error: "unauthorized".to_string(),
+                };
+            }
             let engine = engine.lock().expect("engine lock");
+            let plane = render_plane.map(|plane| plane.lock().expect("render plane lock"));
             ControlResponse::Support {
-                json: crate::support_info::runtime_report(&engine),
+                json: crate::support_info::runtime_report(&engine, plane.as_deref(), system_seat),
+            }
+        }
+        ControlRequest::GetCapabilitySnapshot => {
+            if !is_operations_role(ops_role) {
+                return ControlResponse::Err {
+                    error: "unauthorized".to_string(),
+                };
+            }
+            let engine = engine.lock().expect("engine lock");
+            let plane = render_plane.map(|plane| plane.lock().expect("render plane lock"));
+            ControlResponse::CapabilitySnapshot {
+                json: crate::support_info::capability_snapshot_json(
+                    &engine,
+                    plane.as_deref(),
+                    system_seat,
+                ),
             }
         }
         ControlRequest::RevokeDomain { domain, reason } => {

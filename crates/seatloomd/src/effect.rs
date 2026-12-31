@@ -827,6 +827,13 @@ impl SeatEffectCommitter {
             return;
         };
         crate::domain::drive_managed_launch_readback(hosts, &self.engine);
+        crate::domain::drive_managed_render_sync(
+            hosts,
+            &self.engine,
+            self.render_plane.as_ref(),
+            self.operating_output,
+            &self.outputs,
+        );
     }
 
     pub fn active_started_at(&self) -> Option<Instant> {

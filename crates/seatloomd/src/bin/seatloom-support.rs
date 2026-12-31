@@ -11,11 +11,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use seatloom_core::support::{
+    require_fixed_nullable_keys, RuntimeSupportReport, SupportErrorEnvelope,
+};
 use seatloom_core::{SupportTier, SUPPORT_SCHEMA_VERSION};
 use seatloomd::control::{
     read_response, write_request, write_request_with_seat, ControlRequest, ControlResponse,
 };
 use seatloomd::support_info;
+
+const DEFAULT_CONTROL_SOCKET: &str = "/run/seatloom/runtime/control.sock";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,8 +28,8 @@ use seatloomd::support_info;
     about = "Report the Seatloom support matrix and capability-tier decisions"
 )]
 struct Args {
-    /// Control socket of a running seatloomd. Without it the static matrix of
-    /// this build is printed.
+    /// Control socket of a running seatloomd. `--json` reads this socket (or
+    /// the default runtime socket) instead of the static matrix.
     #[arg(long)]
     control_socket: Option<PathBuf>,
 
@@ -84,12 +89,15 @@ fn main() -> ExitCode {
         (Some(path), Some(tier)) => remote_tier(path, tier, args.json),
         (Some(path), None) => remote_report(path, args.json),
         (None, Some(tier)) => local_tier(tier, args.json),
+        (None, None) if args.json => remote_report(Path::new(DEFAULT_CONTROL_SOCKET), true),
         (None, None) => {
             let value = serde_json::json!({
                 "schema": SUPPORT_SCHEMA_VERSION,
                 "package": seatloomd::package::identity_json(),
-                "announced": seatloom_core::support::announced_wires(false),
-                "tiers": support_info::tier_rows(false),
+                "announced": seatloom_core::support::announced_wires(
+                    seatloom_core::support::TierAvailability::default(),
+                ),
+                "tiers": support_info::tier_rows(seatloom_core::support::TierAvailability::default()),
             });
             if args.json {
                 println!("{value}");
@@ -103,7 +111,10 @@ fn main() -> ExitCode {
 }
 
 fn print_announced(value: &serde_json::Value) {
-    let package = &value["package"];
+    let package = value
+        .get("package")
+        .cloned()
+        .unwrap_or_else(seatloomd::package::identity_json);
     println!(
         "package: {} {} commit={} target={}",
         package["name"].as_str().unwrap_or("unknown"),
@@ -130,7 +141,7 @@ fn print_announced_block(value: &serde_json::Value) {
 
 fn print_tiers() {
     println!("tiers:");
-    for tier in support_info::tier_rows(false) {
+    for tier in support_info::tier_rows(seatloom_core::support::TierAvailability::default()) {
         print_tier(&tier);
     }
 }
@@ -155,7 +166,10 @@ fn print_tier(tier: &SupportTier) {
 }
 
 fn local_tier(tier: &str, json: bool) -> ExitCode {
-    let decision = seatloom_core::TierDecision::from_request(tier, false);
+    let decision = seatloom_core::TierDecision::from_request(
+        tier,
+        seatloom_core::support::TierAvailability::default(),
+    );
     if json {
         println!(
             "{}",
@@ -262,40 +276,77 @@ fn remote_tier(path: &Path, tier: &str, json: bool) -> ExitCode {
 }
 
 fn remote_report(path: &Path, json: bool) -> ExitCode {
+    let control_unavailable = || {
+        if json {
+            println!(
+                "{}",
+                seatloom_core::support::authority_unavailable_json("control-channel")
+            );
+            ExitCode::from(3)
+        } else {
+            ExitCode::from(2)
+        }
+    };
     let mut stream = match UnixStream::connect(path) {
         Ok(stream) => stream,
         Err(err) => {
             eprintln!("seatloom-support: {path:?}: {err}");
-            return ExitCode::from(2);
+            return control_unavailable();
         }
     };
     if let Err(err) = write_request(&mut stream, &ControlRequest::SupportInfo) {
         eprintln!("seatloom-support: {err}");
-        return ExitCode::from(2);
+        return control_unavailable();
     }
     let response = match read_response(&mut stream) {
         Ok(Some(response)) => response,
         Ok(None) => {
             eprintln!("seatloom-support: daemon closed the control channel");
-            return ExitCode::from(2);
+            return control_unavailable();
         }
         Err(err) => {
             eprintln!("seatloom-support: {err}");
-            return ExitCode::from(2);
+            return control_unavailable();
         }
     };
     let ControlResponse::Support { json: body } = response else {
         eprintln!("seatloom-support: unexpected response");
         return ExitCode::from(2);
     };
+    if let Ok(envelope) = serde_json::from_str::<SupportErrorEnvelope>(&body) {
+        if envelope.schema_version == SUPPORT_SCHEMA_VERSION
+            && envelope.error.code == "authority_unavailable"
+            && envelope.error.detail.is_none()
+        {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&envelope).expect("authority error serializes")
+                );
+            } else {
+                eprintln!(
+                    "seatloom-support: {} at {}",
+                    envelope.error.code, envelope.error.stage
+                );
+            }
+            return ExitCode::from(3);
+        }
+    }
+    let value = match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("seatloom-support: unreadable support report: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = validate_runtime_report(&value) {
+        eprintln!("seatloom-support: {err}");
+        return ExitCode::from(2);
+    }
     if json {
         println!("{body}");
         return ExitCode::SUCCESS;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
-        println!("{body}");
-        return ExitCode::SUCCESS;
-    };
     print_announced(&value);
     println!(
         "seat: {} device_generation={} input_sealed={}",
@@ -342,6 +393,16 @@ fn remote_report(path: &Path, json: bool) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn validate_runtime_report(value: &serde_json::Value) -> Result<(), String> {
+    require_fixed_nullable_keys(value)
+        .map_err(|err| format!("support report is malformed: {err}"))?;
+    let report: RuntimeSupportReport = serde_json::from_value(value.clone())
+        .map_err(|err| format!("support report is malformed: {err}"))?;
+    report
+        .validate()
+        .map_err(|err| format!("support report is invalid: {err}"))
 }
 
 fn remote_seat(

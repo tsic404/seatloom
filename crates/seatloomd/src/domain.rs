@@ -22,6 +22,11 @@ use seatloom_domain_host::{
 
 use crate::control::{ControlRequest, ControlResponse};
 use crate::domain_supervision::{DomainHostLaunch, DomainHostSupervision};
+use crate::host_render::{
+    BackendSelectionModeWire, CapabilitySnapshotWire, FrameDescriptorWire, InstanceStateWire,
+    SelectionOutcomeWire, SettingsResponseWire, SubmitOutcomeWire, SystemSnapshotWire,
+    VisibleSizeWire,
+};
 
 /// Generation of the system supervisor role admitted by this daemon build.
 pub const SUPERVISOR_GENERATION: u64 = 1;
@@ -107,6 +112,42 @@ pub struct DomainHosts {
     service: Arc<Mutex<DomainHostService>>,
     supervision: Arc<DomainHostSupervision>,
     lanes: HostLanes,
+    settings_entry: Option<PathBuf>,
+    session_control_socket: PathBuf,
+    settings_entries: Arc<Mutex<SettingsEntries>>,
+    render_snapshots: Arc<Mutex<HashMap<(u64, HostGeneration), RenderSnapshotState>>>,
+    render_next_revision: Arc<Mutex<u64>>,
+}
+
+#[derive(Default)]
+struct SettingsEntries {
+    next_instance: u64,
+    entries: HashMap<(u64, u64), SettingsEntryRecord>,
+}
+
+#[derive(Clone, Copy)]
+struct SettingsEntryRecord {
+    session_instance: u64,
+    uid: u32,
+    pid: u32,
+    start_time: u64,
+}
+
+#[derive(Clone)]
+struct RenderSnapshotState {
+    published_shape: Option<CapabilitySnapshotWire>,
+    published_generation: u64,
+}
+
+#[derive(serde::Serialize)]
+struct SettingsEntryView {
+    session_instance: u64,
+    login_instance: u64,
+    login_generation: u32,
+    domain: u64,
+    host_generation: HostGeneration,
+    pid: u32,
+    reused: bool,
 }
 
 pub type SharedDomainHosts = DomainHosts;
@@ -129,6 +170,15 @@ impl DomainHosts {
     }
 
     pub fn notify_retired(&self, domain: u64) {
+        self.settings_entries
+            .lock()
+            .expect("settings entries lock")
+            .entries
+            .retain(|(entry_domain, _), _| *entry_domain != domain);
+        self.render_snapshots
+            .lock()
+            .expect("render snapshots lock")
+            .retain(|(entry_domain, _), _| *entry_domain != domain);
         self.supervision.retire(domain);
     }
 
@@ -161,7 +211,7 @@ impl seatloom_domain_host::ProcessProbe for ProcProbe {
 }
 
 pub fn new_service(supervisor: Option<SupervisorBinding>) -> SharedDomainHosts {
-    new_service_with_supervision(supervisor, None, PathBuf::new(), None)
+    new_service_with_supervision(supervisor, None, PathBuf::new(), PathBuf::new(), None)
 }
 
 /// Build the ledger and, when this daemon is itself the configured system
@@ -171,6 +221,7 @@ pub fn new_service_with_supervision(
     supervisor: Option<SupervisorBinding>,
     launch: Option<DomainHostLaunch>,
     host_control_socket: PathBuf,
+    session_control_socket: PathBuf,
     engine: Option<Arc<Mutex<Engine>>>,
 ) -> SharedDomainHosts {
     let service = Arc::new(Mutex::new(DomainHostService::new(
@@ -190,6 +241,13 @@ pub fn new_service_with_supervision(
             .expect("domain host lock")
             .bind_supervisor(self_peer(), SUPERVISOR_GENERATION);
     }
+    let settings_entry = if supervisor_is_self {
+        launch
+            .as_ref()
+            .and_then(|launch| launch.settings_entry.clone())
+    } else {
+        None
+    };
     let supervision = if supervisor_is_self {
         DomainHostSupervision::start(
             launch,
@@ -204,6 +262,16 @@ pub fn new_service_with_supervision(
         service,
         supervision,
         lanes: Arc::new(Mutex::new(HashMap::new())),
+        settings_entry,
+        session_control_socket,
+        settings_entries: Arc::new(Mutex::new(SettingsEntries {
+            // Settings role instances use the high-bit namespace so they can
+            // never collide with login/session instance ids.
+            next_instance: 0x8000_0000_0000_0000,
+            entries: HashMap::new(),
+        })),
+        render_snapshots: Arc::new(Mutex::new(HashMap::new())),
+        render_next_revision: Arc::new(Mutex::new(0)),
     }
 }
 
@@ -401,6 +469,124 @@ pub fn drive_managed_launch_readback(hosts: &SharedDomainHosts, engine: &Arc<Mut
     }
 }
 
+/// Publish the effective render snapshot for every logged Domain whose Host
+/// is current. Host verifies revision ordering, generation and bindings, so
+/// this runs from the display poll rather than from a fixture: unchanged
+/// snapshots are skipped and every retry advances the revision.
+pub fn drive_managed_render_sync(
+    hosts: &SharedDomainHosts,
+    engine: &Arc<Mutex<Engine>>,
+    render_plane: Option<&Arc<Mutex<crate::render_plane::RenderPlane>>>,
+    operating_output: Option<u64>,
+    outputs: &[crate::display_manager::DisplayOutput],
+) {
+    let Some(plane) = render_plane else {
+        return;
+    };
+    let Some(output) = outputs
+        .iter()
+        .find(|output| Some(output.output_id) == operating_output)
+        .or_else(|| outputs.first())
+    else {
+        return;
+    };
+    let (layout_generation, output_generation) = {
+        let engine_guard = match engine.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        let Some(output_generation) = engine_guard.output_generation(output.output_id) else {
+            return;
+        };
+        (engine_guard.layout_generation(), output_generation)
+    };
+    let peer = self_peer();
+    let mut guard = match hosts.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if !guard.is_bound_supervisor(peer) {
+        return;
+    }
+    let plane_guard = match plane.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    for domain in plane_guard.logged_domains() {
+        let Some(host_generation) = guard.current_host(domain).map(|record| record.generation)
+        else {
+            continue;
+        };
+        let shape = CapabilitySnapshotWire {
+            snapshot: SystemSnapshotWire {
+                schema_version: 1,
+                capability_generation: 0,
+                capability_revision: 0,
+                topology_generation: plane_guard.topology_generation(),
+                candidates: plane_guard.render_host_candidates(domain, output.output_id),
+            },
+            mode: BackendSelectionModeWire::Auto,
+            output_id: output.output_id,
+            output_generation: u64::from(output_generation),
+            layout_generation: u64::from(layout_generation),
+            visible_size: VisibleSizeWire {
+                width: output.width,
+                height: output.height,
+            },
+        };
+        let key = (domain, host_generation);
+        let mut snapshots = hosts
+            .render_snapshots
+            .lock()
+            .expect("render snapshots lock");
+        let state = snapshots.entry(key).or_insert(RenderSnapshotState {
+            published_shape: None,
+            published_generation: 0,
+        });
+        if state.published_shape.as_ref() == Some(&shape) {
+            continue;
+        }
+        // A Host replacement starts a new verifier with no revision history,
+        // but the design forbids reusing a revision within one device
+        // generation, so the counter stays daemon-wide.
+        let revision = {
+            let mut next = hosts
+                .render_next_revision
+                .lock()
+                .expect("render revision lock");
+            *next += 1;
+            *next
+        };
+        let generation = if state.published_shape.is_none() {
+            plane_guard.capability_revision()
+        } else {
+            state
+                .published_generation
+                .max(plane_guard.capability_revision())
+        };
+        let mut snapshot = shape.clone();
+        snapshot.snapshot.capability_generation = generation;
+        snapshot.snapshot.capability_revision = revision;
+        drop(snapshots);
+        if guard
+            .publish_capability_snapshot(peer, domain, snapshot.into_host())
+            .is_ok()
+        {
+            let mut snapshots = hosts
+                .render_snapshots
+                .lock()
+                .expect("render snapshots lock");
+            snapshots.retain(|(entry_domain, entry_generation), _| {
+                *entry_domain != domain || *entry_generation == host_generation
+            });
+            if let Some(state) = snapshots.get_mut(&key) {
+                state.published_shape = Some(shape);
+                state.published_generation = generation;
+            }
+        }
+    }
+}
+
 pub fn host_error_response(error: HostError) -> ControlResponse {
     let code = match error {
         HostError::DomainUnavailable => "not_available",
@@ -432,6 +618,14 @@ pub fn is_domain_request(request: &ControlRequest) -> bool {
             | ControlRequest::GetHostBinding { .. }
             | ControlRequest::GetHostAppAccess { .. }
             | ControlRequest::ReportWindowFact { .. }
+            | ControlRequest::ReportHostWindowState { .. }
+            | ControlRequest::PublishCapabilitySnapshot { .. }
+            | ControlRequest::SubmitHostFrame { .. }
+            | ControlRequest::CompleteHostFrame { .. }
+            | ControlRequest::HostDeviceLost { .. }
+            | ControlRequest::HostBeginDeviceRecovery { .. }
+            | ControlRequest::SettingsRequest { .. }
+            | ControlRequest::OpenSettingsEntry { .. }
             | ControlRequest::DomainRendererLost { .. }
             | ControlRequest::DomainHostLost { .. }
             | ControlRequest::RetireDomain { .. }
@@ -562,6 +756,137 @@ pub fn handle_domain_request(
                 Err(error) => launch_error(error),
             })
         }
+        ControlRequest::ReportHostWindowState { report } => {
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(
+                match guard.host_report_window_state(peer, report.into_host()) {
+                    Ok(()) => ControlResponse::Ok { credential: None },
+                    Err(error) => crate::host_render::host_render_error(error),
+                },
+            )
+        }
+        ControlRequest::PublishCapabilitySnapshot { domain, snapshot } => {
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(
+                match guard.publish_capability_snapshot(peer, domain, snapshot.into_host()) {
+                    Ok(outcome) => ControlResponse::Host {
+                        json: json(&SelectionOutcomeWire::from(outcome)),
+                    },
+                    Err(error) => crate::host_render::host_render_error(error),
+                },
+            )
+        }
+        ControlRequest::SubmitHostFrame {
+            domain,
+            host_generation,
+            descriptor,
+            expected_fd_generation,
+        } => {
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(
+                match guard.host_submit_frame(
+                    peer,
+                    domain,
+                    host_generation,
+                    descriptor.into_host(),
+                    expected_fd_generation,
+                ) {
+                    Ok(outcome) => ControlResponse::Host {
+                        json: json(&SubmitOutcomeWire::from(outcome)),
+                    },
+                    Err(error) => crate::host_render::host_render_error(error),
+                },
+            )
+        }
+        ControlRequest::CompleteHostFrame {
+            domain,
+            host_generation,
+        } => {
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(
+                match guard.host_complete_frame(peer, domain, host_generation) {
+                    Ok(frame) => ControlResponse::Host {
+                        json: json(&frame.map(FrameDescriptorWire::from_host)),
+                    },
+                    Err(error) => crate::host_render::host_render_error(error),
+                },
+            )
+        }
+        ControlRequest::HostDeviceLost {
+            domain,
+            host_generation,
+            loss,
+        } => {
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(
+                match guard.host_device_lost(peer, domain, host_generation, loss.into_host()) {
+                    Ok(state) => ControlResponse::Host {
+                        json: json(&InstanceStateWire::from(state)),
+                    },
+                    Err(error) => crate::host_render::host_render_error(error),
+                },
+            )
+        }
+        ControlRequest::HostBeginDeviceRecovery {
+            domain,
+            host_generation,
+        } => {
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(
+                match guard.host_begin_device_recovery(peer, domain, host_generation) {
+                    Ok(()) => ControlResponse::Ok { credential: None },
+                    Err(error) => crate::host_render::host_render_error(error),
+                },
+            )
+        }
+        ControlRequest::SettingsRequest { request } => {
+            let request = match request.into_host() {
+                Ok(request) => request,
+                Err(_) => return Ok(error_code("invalid")),
+            };
+            // effect.v1 stays frozen while no execution backend is proven, so
+            // package management is refused here instead of reaching the Host
+            // whose Settings handler has no tier gate. Base read-back and
+            // policy operations remain available.
+            let package_operation = matches!(
+                &request,
+                seatloom_domain_host::host_runtime::SettingsRequest::ValidatePackage { .. }
+                    | seatloom_domain_host::host_runtime::SettingsRequest::RegisterPackage { .. }
+                    | seatloom_domain_host::host_runtime::SettingsRequest::ListPackages
+                    | seatloom_domain_host::host_runtime::SettingsRequest::SetPackageEnabled { .. }
+                    | seatloom_domain_host::host_runtime::SettingsRequest::WithdrawPackage { .. }
+            );
+            if package_operation {
+                let announced = engine
+                    .lock()
+                    .expect("engine lock")
+                    .announced_capabilities()
+                    .contains(&"effect.v1");
+                if !announced {
+                    return Ok(error_code("not_announced"));
+                }
+            }
+            let mut guard = hosts.lock().expect("domain host lock");
+            Ok(match guard.handle_settings_request(peer, request) {
+                Ok(response) => ControlResponse::Host {
+                    json: json(&SettingsResponseWire::from(response)),
+                },
+                Err(error) => crate::host_render::host_render_error(error),
+            })
+        }
+        ControlRequest::OpenSettingsEntry {
+            session_instance,
+            login_instance,
+            login_generation,
+            domain,
+        } => Ok(open_settings_entry(
+            hosts,
+            peer,
+            session_instance,
+            login_instance,
+            login_generation,
+            domain,
+        )),
         ControlRequest::DomainRendererLost {
             domain,
             host_generation,
@@ -851,6 +1176,151 @@ pub fn handle_domain_request(
             )
         }
         other => Err(Box::new(other)),
+    }
+}
+
+fn open_settings_entry(
+    hosts: &DomainHosts,
+    peer: ControlPeer,
+    session_instance: u64,
+    login_instance: u64,
+    login_generation: u32,
+    domain: u64,
+) -> ControlResponse {
+    let Some(entry) = hosts.settings_entry.as_ref() else {
+        return error_code("not_available");
+    };
+    if hosts.session_control_socket.as_os_str().is_empty() {
+        return error_code("not_available");
+    }
+    let (endpoints, scope) = {
+        let mut guard = hosts.lock().expect("domain host lock");
+        let endpoints = match guard.get_endpoints(
+            peer,
+            session_instance,
+            login_instance,
+            login_generation,
+            domain,
+        ) {
+            Ok(endpoints) => endpoints,
+            Err(error) => return launch_error(error),
+        };
+        let Some(scope) = guard.supervisor().scope(domain) else {
+            return error_code("not_available");
+        };
+        (endpoints, scope)
+    };
+    let Some(supervisor_instance) = crate::proc::process_group(peer.pid) else {
+        return error_code("invalid");
+    };
+    if supervisor_instance == 0 {
+        return error_code("invalid");
+    }
+    let program = entry.to_string_lossy().into_owned();
+    let mut entries = hosts
+        .settings_entries
+        .lock()
+        .expect("settings entries lock");
+    let key = (domain, login_instance);
+    if let Some(record) = entries.entries.get(&key).copied() {
+        if crate::proc::verify_process_instance(record.pid, record.start_time, record.uid) {
+            return ControlResponse::Host {
+                json: json(&SettingsEntryView {
+                    session_instance: record.session_instance,
+                    login_instance,
+                    login_generation,
+                    domain,
+                    host_generation: endpoints.host_generation,
+                    pid: record.pid,
+                    reused: true,
+                }),
+            };
+        }
+        entries.entries.remove(&key);
+    }
+    let settings_instance = entries.next_instance;
+    let Some(next_instance) = settings_instance.checked_add(1) else {
+        return error_code("exhausted");
+    };
+    entries.next_instance = next_instance;
+    let environment = vec![
+        ("SEATLOOM_DOMAIN".to_string(), domain.to_string()),
+        (
+            "SEATLOOM_LOGIN_INSTANCE".to_string(),
+            login_instance.to_string(),
+        ),
+        (
+            "SEATLOOM_LOGIN_GENERATION".to_string(),
+            login_generation.to_string(),
+        ),
+        (
+            "SEATLOOM_SESSION_INSTANCE".to_string(),
+            settings_instance.to_string(),
+        ),
+        (
+            "SEATLOOM_SESSION_CONTROL_SOCKET".to_string(),
+            hosts.session_control_socket.to_string_lossy().into_owned(),
+        ),
+    ];
+    let spawned = match crate::domain_supervision::spawn_supervised_settings(
+        &program,
+        &environment,
+        scope.uid,
+        supervisor_instance,
+    ) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            return ControlResponse::Err {
+                error: format!("settings launch failed: {error}"),
+            }
+        }
+    };
+    let identity = spawned.identity;
+    let bound = {
+        let mut guard = hosts.lock().expect("domain host lock");
+        guard.bind_session_role(
+            self_peer(),
+            SessionBinding {
+                session_instance: settings_instance,
+                login_instance,
+                login_generation,
+                domain,
+                uid: scope.uid,
+                role: SessionRole::Settings,
+                supervisor_instance,
+                pid: identity.pid,
+                start_time: identity.start_time,
+            },
+        )
+    };
+    match bound {
+        Ok(()) => {
+            crate::domain_supervision::reap_supervised_app(spawned.child);
+            entries.entries.insert(
+                key,
+                SettingsEntryRecord {
+                    session_instance: settings_instance,
+                    uid: scope.uid,
+                    pid: identity.pid,
+                    start_time: identity.start_time,
+                },
+            );
+            ControlResponse::Host {
+                json: json(&SettingsEntryView {
+                    session_instance: settings_instance,
+                    login_instance,
+                    login_generation,
+                    domain,
+                    host_generation: endpoints.host_generation,
+                    pid: identity.pid,
+                    reused: false,
+                }),
+            }
+        }
+        Err(error) => {
+            crate::domain_supervision::terminate_supervised_app(spawned.child);
+            launch_error(error)
+        }
     }
 }
 

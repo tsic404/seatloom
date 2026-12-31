@@ -163,7 +163,10 @@ fn parse_outputs(specs: &[String]) -> Vec<OutputConfig> {
 fn apply_tier_requests(requests: &[String]) -> Result<Vec<String>, String> {
     let mut accepted = Vec::new();
     for wire in requests {
-        let decision = seatloom_core::TierDecision::from_request(wire, false);
+        let decision = seatloom_core::TierDecision::from_request(
+            wire,
+            seatloom_core::support::TierAvailability::default(),
+        );
         if decision.announced {
             accepted.push(decision.wire.clone());
             continue;
@@ -1849,6 +1852,15 @@ mod tests {
             apply_tier_requests(&["buffer.v1".to_string()]).expect("announced"),
             vec!["buffer.v1".to_string()]
         );
+        let err =
+            apply_tier_requests(&["render.v1".to_string()]).expect_err("render not effective");
+        assert!(err.contains("render.v1 refused"), "{err}");
+        assert!(err.contains("reason=not_effective"), "{err}");
+        assert!(err.contains("managed render path"), "{err}");
+        let err = apply_tier_requests(&["effect.v1".to_string()]).expect_err("effect closed");
+        assert!(err.contains("effect.v1 refused"), "{err}");
+        assert!(err.contains("reason=not_announced"), "{err}");
+        assert!(err.contains("unlift"), "{err}");
         let err = apply_tier_requests(&["scene.v1".to_string()]).expect_err("candidate");
         assert!(err.contains("scene.v1 refused"), "{err}");
         assert!(err.contains("unlift"), "{err}");

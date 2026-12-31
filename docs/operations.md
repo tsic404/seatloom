@@ -81,8 +81,11 @@ are symlinks into `current`. The previous version stays on disk.
   installed archive.
 - **Readiness**: after installing, the script starts the *installed* daemon
   with `--backend headless --session none --input none`, waits for its ready
-  file, queries the installed `seatloom-support` over the control socket and
-  fails unless `buffer.v1` is announced. `--no-check` skips that probe.
+  file, then reads the installed static support report through
+  `seatloomd --support-info --backend headless --output primary=640x480` and
+  fails unless the top-level `announced` list contains `buffer.v1` and, on a
+  headless deployment without a managed render path, does not announce
+  `render.v1`. `--no-check` skips that probe.
   Headless proves process, socket, protocol and identity readiness only; it is
   not physical output evidence.
 
@@ -108,9 +111,11 @@ seatloomd \
 `--backend drm` never falls back to headless; `auto` falls back with a warning
 when no device stack is available. The ready file contains `ready` plus the
 input state. The log line `capability tiers announced: …` is the effective
-announcement: it lists `buffer.v1` alone unless input routing is effective, in
-which case `input.v1` follows. The control-plane `SupportInfo` reports the same
-effective set, and `input.v1` is never announced by the static table alone.
+announcement: it always lists `buffer.v1`, adds `input.v1` when input routing is
+effective, and adds `render.v1` only when a managed render path (a proven Worker
+bound to a validated device profile row) is effective. The control-plane
+`SupportInfo` reports the same effective set, and neither `input.v1` nor
+`render.v1` is announced by the static table alone.
 
 ## Display manager and Greeter
 
@@ -144,6 +149,8 @@ cannot substitute another file. Required keys:
 | `domain_host_executable` | absolute path of the managed `seatloom-domain-host` executable the daemon launches |
 | `render_worker_executable` | optional absolute path of the managed `seatloom-renderer` Worker executable the daemon launches for render probes; absent keeps render admission fail-closed |
 | `render_worker_profiles` | optional absolute path of the deployment-supplied capability profile file; its rows are not shipped with the package |
+| `control_roles` | optional release-declared operations roles accepted by `GetCapabilitySnapshot` and `seatloom-support --json`; each row names `role` (`system-control` or `operations-diagnostic`), a plain `unit` name and its numeric `uid` |
+| `settings_entry` | optional absolute path of the fixed `luwe-settings` entry the daemon launches as the login's supervised Settings process; absent keeps the Settings role and entry closed |
 | `domain_host_display_min`, `domain_host_display_max` | inclusive X11 display-number range allocated to managed domain hosts (`1..=65535`, maximum not below minimum) |
 | `domain_host_attach_timeout_ms`, `domain_host_stop_timeout_ms` | bounds for the host attach proof and for supervised stop/exit proof |
 | `seat_unit_template` | static per-seat template instance pattern `<prefix>@%i.service` (`%s` alias); `SystemSeat` is escaped with `systemd-escape` and must round-trip |
@@ -239,10 +246,13 @@ logind Session is a failure.
 
 The packaged tmpfiles entry creates `/run/seatloom` (root, `0755`),
 `/run/seatloom/managed-sessions` (dedicated service UID, `0700`) and
-`/run/seatloom/runtime` (dedicated service UID, `0700`, for the producer,
+`/run/seatloom/runtime` (dedicated service UID, `0711`, for the producer,
 control, ready and protected channel endpoints) on the
 `/run` tmpfs; `seatloomd.service` has no `RuntimeDirectory=seatloom`, so the
-directory survives a service stop/start and does not survive a reboot. Each
+directory survives a service stop/start and does not survive a reboot. The
+runtime directory is traverse-only for other users so a release-declared
+operations role running under a different UID can reach the control socket;
+only the service UID can create or replace endpoints. Each
 Seat has one final record named by its full template instance, owned by the
 service UID with mode `0600`. `seatloomd` is the only writer; the bootstrap
 and anchor never inherit the record file or directory handles, and the
@@ -473,6 +483,19 @@ seatloom-renderer software --output /tmp/frame.rgba --width 320 --height 240
 The command composes one frame, writes the raw linear pixels and prints the
 proof summary (formats, sync types, checksum, sampled pixel).
 
+### Managed Settings entry
+
+Set `settings_entry` in the protected deployment config to the fixed
+`luwe-settings` executable. On an `OpenSettingsEntry` request the daemon starts
+that fixed entry in the login's supervised process group, binds
+`SessionRole::Settings` to the real process identity and reuses the live
+instance for the rest of that login. Absent `settings_entry` keeps the Settings
+role and entry closed; the daemon never derives the role from an executable
+name, UID or client-supplied field. The `luwe-session` trigger that sends
+`OpenSettingsEntry` and a supervised `luwe-settings` consumer built against this
+control plane are not part of this repository; until they land, the entry is
+exercised only through the supervised helper in tests.
+
 Both `seatloomd.service` and the per-seat template run as the dedicated
 non-root `seatloom` account. `seatloomd` has only `CAP_SETUID` and
 `CAP_SETGID` (to enter the authenticated user session); it does not join
@@ -484,8 +507,12 @@ because the packaged tmpfiles entry owns `/run/seatloom` and
 The runtime endpoints live in `/run/seatloom/runtime`, the only directory
 writable by the non-root service UID; the record directory and its parent
 stay outside it.
-The control socket is root-owned through `--authority-uid
-0`, so privileged recovery and test actions can use:
+The control socket requires the declared operations role proof in addition to
+kernel peer credentials, so a declared `system-control` or
+`operations-diagnostic` process may run under a different UID and connect
+through the traverse-only runtime directory (`0666` socket mode). All other
+connections and stale role generations are rejected by the daemon. Privileged
+recovery and test actions can use:
 
 ### Multi-Seat operation
 
@@ -547,8 +574,8 @@ The visible outcomes are:
 - session exit → logout returns to the Greeter on the same Seat, keeping the
   device Session open.
 
-The control socket is root-owned through `--authority-uid 0`, so privileged
-recovery and test actions can use:
+The control socket uses the same declared-role proof for snapshot reads and
+`--authority-uid` for privileged recovery and test actions:
 
 ```sh
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --status
@@ -570,10 +597,23 @@ display-manager state machine, which is the sole effect writer.
 --status` reads the per-Seat state and evidence (`state`, `input_sealed`,
 `quarantined_outputs`, `trace_events`); omitting `--seat` on `seat_status`
 returns one record per Seat with `seat_id`, `seat_generation` and `state`.
-`seatloom-support --control-socket <path> --json` returns the support report
-with the Seat `state`, `device_generation`, output generations and refusal
-counters. VT yield and resume requests return `unavailable` in this build;
-there is no VT allocation in the managed deployment config.
+`seatloom-support --json` connects to
+`/run/seatloom/runtime/control.sock` (or the path passed with
+`--control-socket`) and returns the current `SupportReport` with the Seat
+`state`, `device_generation`, output generations, refusal counters and the
+complete C-111 `capability_snapshot` in the same JSON object. The caller must
+be the current process of a role unit declared in the protected deployment
+config as `system-control` or `operations-diagnostic`; the daemon binds the
+unit's active invocation, MainPID and start time to the kernel peer
+credentials. Unreadable or unavailable role authority returns the unified
+`{"schema_version":1,"error":{"code":"authority_unavailable","stage":...,"detail":null}}`
+object (also printed by `seatloom-support --json`) with a non-zero exit.
+The public control listener bounds concurrent client connections and closes a
+connection that does not complete a request frame within 2 seconds, so idle
+or partial peers cannot hold the listener.
+Without `--json`, bare `seatloom-support` still prints the build's static
+matrix. VT yield and resume requests return `unavailable` in this build; there
+is no VT allocation in the managed deployment config.
 
 Lock and unlock use a separate Seat-bound challenge from login; unlocking never
 reuses the login attempt.
@@ -973,8 +1013,11 @@ and the ready file follow the real routing state.
   `FramePresented` is only recorded with `HardwareFlip` evidence.
 - `SupportInfo` (control socket) returns the announced tiers, every closed tier
   with its unlift condition, per-output modes and refresh announcement, the
-  seat state and the refusal counters. This is the authoritative "announced vs
-  effective" view.
+  seat state and the refusal counters, plus `capability_snapshot` with the
+  current Seats, backend candidates, proof/profile data and error rows. This
+  is the authoritative "announced vs effective" view and is readable only by
+  the declared operations roles. A zero-Seat daemon returns the non-physical
+  sentinel `seat.state="empty"` and an empty `seats` array with zero counts.
 - Quarantine is explicit: an output with unproven scanout stop or unproven
   trusted coverage appears in `quarantined_outputs`; its tickets stay open.
 - Redaction: no pixels, shader source, fd paths, credentials, window titles or

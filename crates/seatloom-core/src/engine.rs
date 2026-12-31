@@ -49,6 +49,8 @@ use crate::write_gate::QuarantineReason;
 pub const SERVER_CAPABILITY: &str = "buffer.v1";
 /// Capability that opts a producer connection into normalized input events.
 pub const INPUT_CAPABILITY: &str = "input.v1";
+/// Capability that opts a producer connection into the managed render path.
+pub const RENDER_CAPABILITY: &str = "render.v1";
 pub const MAX_CREDENTIAL_LEN: usize = 4096;
 const MAX_HOST_WINDOW_FACTS: usize = 8;
 
@@ -220,6 +222,9 @@ struct Connection {
     /// The connection asked for input.v1 at HELLO. Only those connections are
     /// notified when the effective input capability changes.
     wants_input: bool,
+    /// The connection asked for render.v1 at HELLO. Only those connections
+    /// are notified when a managed render path becomes effective.
+    wants_render: bool,
     /// Required capabilities from HELLO. ACTIVATE re-checks them, because the
     /// effective set can change between WELCOME and activation.
     required: Vec<String>,
@@ -509,6 +514,7 @@ pub struct Engine {
     device_input_deliveries: Vec<DeviceInputDelivery>,
     trusted_challenge_inputs: Vec<DeviceInputDelivery>,
     input_enabled: bool,
+    render_available: bool,
     next_connection_id: u64,
     next_producer_id: u64,
     next_buffer_id: u64,
@@ -703,6 +709,7 @@ impl Engine {
             device_input_deliveries: Vec::new(),
             trusted_challenge_inputs: Vec::new(),
             input_enabled: false,
+            render_available: false,
             next_connection_id: 1,
             next_producer_id: 1,
             next_buffer_id: 1,
@@ -793,7 +800,11 @@ impl Engine {
     /// requires working input routing, so a deployment that opened no input
     /// device reports `buffer.v1` alone.
     pub fn announced_capabilities(&self) -> Vec<&'static str> {
-        crate::support::announced_wires(self.input_enabled)
+        crate::support::announced_wires(self.tier_availability())
+    }
+
+    fn tier_availability(&self) -> crate::support::TierAvailability {
+        crate::support::TierAvailability::new(self.input_enabled, self.render_available)
     }
 
     /// Refused tier requests since start, ordered by tier name.
@@ -812,7 +823,7 @@ impl Engine {
     /// counted, so the attempt is observable without changing the announced
     /// set.
     pub fn request_tier(&mut self, wire: &str) -> crate::support::TierDecision {
-        let decision = crate::support::TierDecision::from_request(wire, self.input_enabled);
+        let decision = crate::support::TierDecision::from_request(wire, self.tier_availability());
         if !decision.announced {
             let key = crate::capability::spec(wire)
                 .map(|spec| spec.wire)
@@ -859,7 +870,7 @@ impl Engine {
             schema: crate::support::SUPPORT_SCHEMA_VERSION,
             backend: self.backend.lock().expect("backend lock").label(),
             announced: self.announced_capabilities(),
-            tiers: crate::support::all_tiers(self.input_enabled),
+            tiers: crate::support::all_tiers(self.tier_availability()),
             refused: self.capability_refusals(),
             seat: crate::support::SupportSeat {
                 seat_id: self.seat.seat_id,
@@ -1613,15 +1624,38 @@ impl Engine {
             return Vec::new();
         }
         self.input_enabled = enabled;
+        self.notify_effective_capability(INPUT_CAPABILITY, enabled, |conn| conn.wants_input)
+    }
+
+    /// Publish whether a verified managed render path is effective. The live
+    /// announcement, tier detail and `EnableTier` decision all derive from
+    /// this flag, so a deployment without a render plane never claims
+    /// `render.v1` and a late render proof gives active producers a definite
+    /// capability change instead of silently keeping the old set.
+    pub fn set_render_available(&mut self, available: bool) -> Vec<DeliveredEvents> {
+        if self.render_available == available {
+            return Vec::new();
+        }
+        self.render_available = available;
+        self.notify_effective_capability(RENDER_CAPABILITY, available, |conn| conn.wants_render)
+    }
+
+    fn notify_effective_capability(
+        &mut self,
+        capability: &'static str,
+        enabled: bool,
+        selects: fn(&Connection) -> bool,
+    ) -> Vec<DeliveredEvents> {
         // The negotiated capability set is connection-scoped, so only the
-        // connections that asked for input change. The output-scoped
+        // connections that asked for the capability change. The output-scoped
         // `capability_generation` deliberately stays put: it guards formats,
         // sync types, modes, budget and effects, none of which move with
-        // input routing. Advancing it here invalidated Buffer-only producers'
-        // snapshots without any way for them to learn about it.
+        // input or render availability. Advancing it here invalidated
+        // Buffer-only producers' snapshots without any way for them to learn
+        // about it.
         let mut plan: Vec<CapabilityChangePlan> = Vec::new();
         for (connection, conn) in self.connections.iter_mut() {
-            if !conn.wants_input {
+            if !selects(conn) {
                 continue;
             }
             let Some(negotiated) = conn.negotiated.as_mut() else {
@@ -1629,9 +1663,9 @@ impl Engine {
             };
             negotiated
                 .capabilities
-                .retain(|capability| capability != INPUT_CAPABILITY);
+                .retain(|existing| existing != capability);
             if enabled {
-                negotiated.capabilities.push(INPUT_CAPABILITY.to_string());
+                negotiated.capabilities.push(capability.to_string());
             }
             conn.negotiated_generation += 1;
             if conn.phase != Phase::Active {
@@ -1706,6 +1740,10 @@ impl Engine {
 
     pub fn input_enabled(&self) -> bool {
         self.input_enabled
+    }
+
+    pub fn render_available(&self) -> bool {
+        self.render_available
     }
 
     /// Connection that owns an active producer, for delivering normalized
@@ -2520,6 +2558,7 @@ impl Engine {
                 negotiated: None,
                 producer_id: None,
                 wants_input: false,
+                wants_render: false,
                 required: Vec::new(),
                 negotiated_generation: 1,
                 welcome_generation: 1,
@@ -3154,19 +3193,25 @@ impl Engine {
                     let Some(spec) = crate::capability::spec(required) else {
                         continue;
                     };
-                    if spec.tier == crate::capability::Tier::Input && !self.input_enabled {
+                    if !self.tier_availability().is_effective(spec.tier) {
                         self.record_capability_refusal(spec.wire);
+                        let detail = match spec.tier {
+                            crate::capability::Tier::Input => {
+                                "input.v1 is frozen but not effective on this deployment: \
+                                 input routing is disabled; buffer.v1 remains available"
+                            }
+                            _ => {
+                                "render.v1 is frozen but not effective on this deployment: \
+                                 no verified managed render path; buffer.v1 remains available"
+                            }
+                        };
                         return HandleOutcome {
                             out: vec![self.wire(
                                 connection,
                                 0,
                                 Message::Unsupported(Unsupported {
                                     reason: Reason::Unsupported,
-                                    detail: Some(
-                                        "input.v1 is frozen but not effective on this deployment: \
-                                         input routing is disabled; buffer.v1 remains available"
-                                            .to_string(),
-                                    ),
+                                    detail: Some(detail.to_string()),
                                 }),
                             )],
                             close: true,
@@ -3232,9 +3277,15 @@ impl Engine {
             .iter()
             .chain(hello.optional.iter())
             .any(|capability| capability == INPUT_CAPABILITY);
+        let wants_render = hello
+            .required
+            .iter()
+            .chain(hello.optional.iter())
+            .any(|capability| capability == RENDER_CAPABILITY);
         if let Some(conn) = self.connections.get_mut(&connection) {
             conn.phase = Phase::Negotiated;
             conn.wants_input = wants_input;
+            conn.wants_render = wants_render;
             conn.required = hello.required.clone();
             conn.welcome_generation = conn.negotiated_generation;
             conn.negotiated = Some(Negotiated {

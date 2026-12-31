@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -7,15 +9,19 @@ use std::time::Duration;
 
 use nix::unistd::getuid;
 use seatloom_core::{
-    HeadlessBackend, IssueRequest, LoginGrant, OutputConfig, SeatConfig, SystemClock, FOURCC_XR24,
+    HeadlessBackend, IssueRequest, LoginGrant, OutputConfig, SeatConfig, SystemClock, FOURCC_AR24,
+    FOURCC_XR24,
 };
+use seatloom_domain_host::ControlPeer;
 use seatloom_protocol::{BufferDescriptor, PlaneDesc, Rect, SubmitBuffer};
 use seatloom_sdk::{Client, ConnectOptions, EventKind};
+use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 use seatloomd::display_manager::{DisplayManagerConfig, DisplayOutput};
 use seatloomd::frame_scheduling::{ReaderKind, TicketEvent};
 use seatloomd::gpu_workers::{GpuId, RenderNode};
 use seatloomd::managed_session::DeviceNode;
-use seatloomd::multi_seat::{SeatDisplayDeps, SeatRuntime, SeatSpec};
+use seatloomd::multi_seat::{SeatDisplayDeps, SeatRuntime, SeatSpec, SeatSupervisor};
+use seatloomd::ops_access::{ControlRoleProof, RoleCheck, SYSTEM_CONTROL_ROLE};
 use seatloomd::proc::{process_start_time, process_uid};
 use seatloomd::render_plane::{
     ProbeEvidence, ProbeRequest, RenderDeviceProvider, SoftwareProbeRequest, SoftwareTaskRequest,
@@ -47,6 +53,45 @@ fn managed_software_runtime(
     let mut output = OutputConfig::standard("primary", WIDTH, HEIGHT);
     output.full_system_composition = true;
     managed_runtime_with_output(dir, false, output, provider)
+}
+
+fn managed_software_runtime_for_seat(
+    dir: &std::path::Path,
+    seat_id: u64,
+    name: &str,
+    provider: Arc<dyn RenderDeviceProvider>,
+) -> SeatRuntime {
+    let mut output = OutputConfig::standard("primary", WIDTH, HEIGHT);
+    output.full_system_composition = true;
+    let uid = getuid().as_raw();
+    SeatRuntime::start_managed(
+        SeatSpec {
+            seat_id,
+            name: name.to_string(),
+        },
+        SeatConfig {
+            seat_id,
+            outputs: vec![output],
+        },
+        vec![DisplayOutput {
+            output_id: 1,
+            width: WIDTH,
+            height: HEIGHT,
+        }],
+        Box::new(HeadlessBackend::new(Arc::new(SystemClock))),
+        dir.join(format!("producer-{seat_id}.sock")),
+        dir.join(format!("control-{seat_id}.sock")),
+        uid,
+        true,
+        None,
+        false,
+        Some(Arc::new(VtProof::new(true))),
+        Some(format!("card{seat_id}")),
+        None,
+        None,
+        provider,
+    )
+    .expect("managed seat runtime")
 }
 
 fn managed_runtime_with_output(
@@ -303,26 +348,40 @@ fn software_fixture(root: &std::path::Path) -> SoftwareFixture {
 }
 
 fn write_software_profiles(fixture: &SoftwareFixture) {
-    write_software_profiles_for(fixture, &fixture.device.control_domain());
+    write_software_profiles_formats(fixture, &fixture.device.control_domain(), &[FOURCC_XR24]);
 }
 
 fn write_software_profiles_for(fixture: &SoftwareFixture, device_identity: &str) {
+    write_software_profiles_formats(fixture, device_identity, &[FOURCC_XR24]);
+}
+
+fn write_software_profiles_formats(
+    fixture: &SoftwareFixture,
+    device_identity: &str,
+    formats: &[u32],
+) {
+    let profiles: Vec<_> = formats
+        .iter()
+        .map(|fourcc| {
+            serde_json::json!({
+                "device_identity": device_identity,
+                "api": "software",
+                "fourcc": fourcc,
+                "modifier": 0,
+                "sync": 1,
+                "profile_version": 1,
+                "evidence_digest": "controlled-software-proof",
+                "validated_at_ns": 1,
+                "submit_reserve_ns": 1_000_000,
+                "verified_cost_bound_ns": 1_000_000,
+                "target_ns": 10_000_000,
+                "max_queue_depth": 4,
+            })
+        })
+        .collect();
     let body = serde_json::json!({
         "schema_version": 1,
-        "profiles": [{
-            "device_identity": device_identity,
-            "api": "software",
-            "fourcc": FOURCC_XR24,
-            "modifier": 0,
-            "sync": 1,
-            "profile_version": 1,
-            "evidence_digest": "controlled-software-proof",
-            "validated_at_ns": 1,
-            "submit_reserve_ns": 1_000_000,
-            "verified_cost_bound_ns": 1_000_000,
-            "target_ns": 10_000_000,
-            "max_queue_depth": 4,
-        }]
+        "profiles": profiles,
     });
     std::fs::write(&fixture.profile_file, body.to_string()).expect("software profile file");
     std::fs::set_permissions(
@@ -333,10 +392,14 @@ fn write_software_profiles_for(fixture: &SoftwareFixture, device_identity: &str)
 }
 
 fn descriptor() -> BufferDescriptor {
+    descriptor_for(FOURCC_XR24)
+}
+
+fn descriptor_for(fourcc: u32) -> BufferDescriptor {
     BufferDescriptor {
         width: WIDTH,
         height: HEIGHT,
-        fourcc: FOURCC_XR24,
+        fourcc,
         modifier: 0,
         planes: vec![PlaneDesc {
             fd_slot: 0,
@@ -382,6 +445,14 @@ fn connect_producer(runtime: &SeatRuntime) -> Client {
 }
 
 fn submit_frame(client: &Client, frame_id: u64) -> u64 {
+    submit_frame_with_descriptor(client, frame_id, descriptor())
+}
+
+fn submit_frame_with_descriptor(
+    client: &Client,
+    frame_id: u64,
+    descriptor: BufferDescriptor,
+) -> u64 {
     let outputs = client.outputs().expect("outputs");
     let output = outputs
         .outputs
@@ -395,7 +466,7 @@ fn submit_frame(client: &Client, frame_id: u64) -> u64 {
     file.set_len(u64::from(WIDTH * 4) * u64::from(HEIGHT))
         .expect("size");
     let buffer = client
-        .register_buffer(&descriptor(), &[file.as_fd()])
+        .register_buffer(&descriptor, &[file.as_fd()])
         .expect("buffer registered");
     let (fence_read, fence_write) = nix::unistd::pipe().expect("fence pipe");
     nix::unistd::write(fence_write.as_fd(), b"x").expect("signal fence");
@@ -651,12 +722,140 @@ fn software_worker_probe_enables_cpu_tier_and_settles_cpu_ticket() {
     let fixture = software_fixture(dir.path());
     write_software_profiles(&fixture);
     let (runtime, plane) = software_runtime_ready(dir.path(), &fixture);
+    {
+        let handle = runtime.engine();
+        let engine = handle.lock().expect("engine");
+        assert!(
+            engine.render_available(),
+            "a verified software render path must make render.v1 effective"
+        );
+        assert!(
+            engine.announced_capabilities().contains(&"render.v1"),
+            "the live announcement must include render.v1"
+        );
+    }
     let client = connect_producer(&runtime);
     let worker_generation = plane
         .lock()
         .expect("render plane")
         .software_worker_generation(1)
         .expect("software generation");
+    {
+        let handle = runtime.engine();
+        let engine = handle.lock().expect("engine");
+        let plane = plane.lock().expect("render plane");
+        let snapshot = seatloomd::support_info::snapshot(&engine, Some(&plane), "seat-1");
+        assert!(snapshot.validate().is_ok(), "{:?}", snapshot.validate());
+        assert_eq!(snapshot.seat_count, 1);
+        assert_eq!(snapshot.seats[0].system_seat, "seat-1");
+        assert_eq!(snapshot.seats[0].state, engine.system().state().label());
+        assert!(seatloom_core::support::SEAT_STATES.contains(&snapshot.seats[0].state.as_str()));
+        assert_eq!(snapshot.seats[0].managed_session_count, 1);
+        assert_eq!(
+            snapshot.seats[0].current_generation.as_deref(),
+            Some("seat-1-gen-1")
+        );
+        assert_eq!(snapshot.backends.len(), 1);
+        let backend = &snapshot.backends[0];
+        assert_eq!(backend.kind, "software");
+        assert_eq!(backend.domain_ownership, "per_domain");
+        assert_eq!(backend.domain_count, 1);
+        assert_eq!(backend.generation, worker_generation);
+        assert_eq!(backend.gpu_generation, None);
+        assert_eq!(backend.topology_generation, None);
+        assert_eq!(backend.worker_generation, Some(worker_generation));
+        assert_eq!(backend.api, "software");
+        assert_eq!(backend.proof.status, "verified");
+        assert_eq!(backend.proof.failure_stage, None);
+        assert_eq!(backend.sync_types, vec![1]);
+        assert!(!backend.formats.is_empty());
+        assert_eq!(backend.resource_limits.max_width, 4096);
+        assert_eq!(backend.render_worker_profiles.count, 1);
+        assert_eq!(
+            backend.render_worker_profiles.source.as_deref(),
+            Some("package-profile")
+        );
+        assert_eq!(backend.render_worker_profiles.selected, None);
+        assert_eq!(backend.driver_version, None);
+        assert_eq!(backend.outputs.len(), 1);
+        assert_eq!(backend.outputs[0].system_seat, "seat-1");
+        assert_eq!(backend.outputs[0].output_id, 1);
+        assert!(backend.outputs[0].reachable);
+        assert!(snapshot.errors.is_empty());
+
+        let json = serde_json::to_value(&snapshot).expect("snapshot json");
+        let backend_json = &json["backends"][0];
+        assert_eq!(
+            keys(backend_json),
+            [
+                "backend_id",
+                "kind",
+                "domain_ownership",
+                "domain_count",
+                "generation",
+                "gpu_generation",
+                "topology_generation",
+                "worker_generation",
+                "api",
+                "driver_version",
+                "formats",
+                "sync_types",
+                "color_conversion",
+                "outputs",
+                "resource_limits",
+                "proof",
+                "render_worker_profiles"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        );
+        assert_eq!(
+            keys(&backend_json["proof"]),
+            [
+                "fence_proven",
+                "acquire_proven",
+                "release_proven",
+                "effects",
+                "status",
+                "failure_stage"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        );
+        assert_eq!(
+            keys(&backend_json["render_worker_profiles"]),
+            ["count", "selected", "source"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert_eq!(
+            keys(&backend_json["resource_limits"]),
+            ["max_width", "max_height"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert_eq!(
+            keys(&backend_json["formats"][0]),
+            ["fourcc", "modifier"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert_eq!(
+            keys(&backend_json["outputs"][0]),
+            ["system_seat", "output_id", "generation", "reachable"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        let serialized = json.to_string();
+        assert!(!serialized.contains("/dev/"));
+        assert!(!serialized.contains("Domain"));
+    }
 
     expect_presented(&client, 1);
     let consumed = runtime
@@ -743,6 +942,204 @@ fn software_worker_probe_enables_cpu_tier_and_settles_cpu_ticket() {
         assert_eq!(cpu.worker_generation, worker_generation + 1);
         assert_eq!(cpu.settle_event, Some(TicketEvent::CpuDone));
     }
+}
+
+#[test]
+fn software_profile_selection_is_reported_from_the_actual_admitted_profile() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fixture = software_fixture(dir.path());
+    write_software_profiles_formats(
+        &fixture,
+        &fixture.device.control_domain(),
+        &[FOURCC_XR24, FOURCC_AR24],
+    );
+    let (runtime, plane) = software_runtime_ready(dir.path(), &fixture);
+    let client = connect_producer(&runtime);
+
+    let selected = || {
+        let engine = runtime.engine();
+        let engine = engine.lock().expect("engine");
+        let plane = plane.lock().expect("render plane");
+        let snapshot = seatloomd::support_info::snapshot(&engine, Some(&plane), "seat-1");
+        assert!(snapshot.validate().is_ok(), "{:?}", snapshot.validate());
+        assert_eq!(snapshot.backends[0].render_worker_profiles.count, 2);
+        assert_eq!(
+            snapshot.backends[0]
+                .render_worker_profiles
+                .source
+                .as_deref(),
+            Some("package-profile")
+        );
+        snapshot.backends[0].render_worker_profiles.selected.clone()
+    };
+
+    assert_eq!(selected(), None);
+    let first_request = submit_frame(&client, 1);
+    let mut placed = false;
+    while !placed {
+        match next_request_event(&client, first_request) {
+            EventKind::Presented { frame_id: 1, .. } => placed = true,
+            EventKind::Error { reason, detail, .. } => {
+                panic!("unexpected submission error: {reason:?} {detail:?}")
+            }
+            _ => continue,
+        }
+    }
+    let xr24_selected = selected().expect("first admitted profile is selected");
+    assert_eq!(
+        xr24_selected,
+        format!("software-profile-{:08x}-0-1", FOURCC_XR24)
+    );
+
+    let second_request = submit_frame_with_descriptor(&client, 2, descriptor_for(FOURCC_AR24));
+    let mut placed = false;
+    while !placed {
+        match next_request_event(&client, second_request) {
+            EventKind::Presented { frame_id: 2, .. } => placed = true,
+            EventKind::Error { reason, detail, .. } => {
+                panic!("unexpected submission error: {reason:?} {detail:?}")
+            }
+            _ => continue,
+        }
+    }
+    let ar24_selected = selected().expect("second admitted profile is selected");
+    assert_eq!(
+        ar24_selected,
+        format!("software-profile-{:08x}-0-1", FOURCC_AR24)
+    );
+    assert_ne!(xr24_selected, ar24_selected);
+}
+
+struct AllowSystemControlRole;
+
+impl ControlRoleProof for AllowSystemControlRole {
+    fn verify(&self, _peer: &ControlPeer) -> RoleCheck {
+        RoleCheck::Allowed(SYSTEM_CONTROL_ROLE.to_string())
+    }
+}
+
+fn supervisor_control(stream: &mut UnixStream, request: ControlRequest) -> ControlResponse {
+    write_request(stream, &request).expect("write supervisor request");
+    read_response(stream)
+        .expect("read supervisor response")
+        .expect("supervisor response")
+}
+
+#[test]
+fn supervisor_capability_snapshot_aggregates_all_seats_and_matches_support_report() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let root1 = base.path().join("seat1");
+    let root2 = base.path().join("seat2");
+    std::fs::create_dir_all(&root1).expect("seat1 dir");
+    std::fs::create_dir_all(&root2).expect("seat2 dir");
+    let fixture1 = software_fixture(&root1);
+    let fixture2 = software_fixture(&root2);
+    write_software_profiles_formats(&fixture1, &fixture1.device.control_domain(), &[FOURCC_XR24]);
+    write_software_profiles_formats(
+        &fixture2,
+        &fixture2.device.control_domain(),
+        &[FOURCC_XR24, FOURCC_AR24],
+    );
+
+    let runtime1 =
+        managed_software_runtime_for_seat(&root1, 1, "seat-1", fixture1.provider.clone());
+    let runtime2 =
+        managed_software_runtime_for_seat(&root2, 2, "seat-2", fixture2.provider.clone());
+    for (runtime, fixture, domains) in [
+        (&runtime1, &fixture1, &[1u64][..]),
+        (&runtime2, &fixture2, &[1u64, 2][..]),
+    ] {
+        let seat_id = runtime.seat_id();
+        let plane = runtime.render_plane().expect("managed render plane");
+        plane.lock().expect("render plane").set_now_ns(1_000);
+        let _ = runtime.configure_managed_render_device(&fixture.device, &[1]);
+        let engine = runtime.engine();
+        let mut engine = engine.lock().expect("engine");
+        for (index, domain) in domains.iter().copied().enumerate() {
+            plane
+                .lock()
+                .expect("render plane")
+                .login_domain(domain, seat_id);
+            engine
+                .grant_login(LoginGrant {
+                    login_instance: index as u64 + 1,
+                    login_generation: 1,
+                    domain,
+                    seat: seat_id,
+                    uid: getuid().as_raw(),
+                    authorized_outputs: None,
+                })
+                .expect("grant session");
+        }
+    }
+
+    let public = base.path().join("public-control.sock");
+    let mut supervisor = SeatSupervisor::new(public.clone(), getuid().as_raw());
+    supervisor.set_control_roles(Arc::new(AllowSystemControlRole));
+    supervisor.add(runtime1);
+    supervisor.add(runtime2);
+    supervisor.start_public_control().expect("public control");
+
+    let mut stream = UnixStream::connect(&public).expect("public control connect");
+    let report = match supervisor_control(&mut stream, ControlRequest::SupportInfo) {
+        ControlResponse::Support { json } => {
+            serde_json::from_str::<serde_json::Value>(&json).expect("support report json")
+        }
+        other => panic!("expected supervisor support report, got {other:?}"),
+    };
+    let embedded = &report["capability_snapshot"];
+    assert_eq!(embedded["seat_count"], 2);
+    assert_eq!(embedded["managed_sessions"], 3);
+    let seats = embedded["seats"].as_array().expect("seats").clone();
+    assert_eq!(seats.len(), 2);
+    assert_eq!(seats[0]["system_seat"], "seat-1");
+    assert_eq!(seats[0]["managed_session_count"], 1);
+    assert_eq!(seats[0]["current_generation"], "seat-1-gen-1");
+    assert_eq!(seats[1]["system_seat"], "seat-2");
+    assert_eq!(seats[1]["managed_session_count"], 2);
+    assert_eq!(seats[1]["current_generation"], "seat-2-gen-1");
+    let backends = embedded["backends"].as_array().expect("backends").clone();
+    assert_eq!(backends.len(), 3);
+    let backend_ids: BTreeSet<_> = backends
+        .iter()
+        .map(|backend| backend["backend_id"].as_str().expect("backend id"))
+        .collect();
+    assert_eq!(backend_ids.len(), 3);
+    assert_eq!(backends[0]["outputs"][0]["system_seat"], "seat-1");
+    assert_eq!(backends[1]["outputs"][0]["system_seat"], "seat-2");
+    assert_eq!(backends[2]["outputs"][0]["system_seat"], "seat-2");
+    assert_eq!(backends[0]["render_worker_profiles"]["count"], 1);
+    assert_eq!(backends[1]["render_worker_profiles"]["count"], 2);
+    assert_eq!(backends[2]["render_worker_profiles"]["count"], 2);
+    assert_eq!(embedded["errors"], serde_json::json!([]));
+
+    let snapshot = match supervisor_control(&mut stream, ControlRequest::GetCapabilitySnapshot) {
+        ControlResponse::CapabilitySnapshot { json } => {
+            serde_json::from_str::<serde_json::Value>(&json).expect("snapshot json")
+        }
+        other => panic!("expected supervisor snapshot, got {other:?}"),
+    };
+    assert_eq!(snapshot["seat_count"], embedded["seat_count"]);
+    assert_eq!(snapshot["managed_sessions"], embedded["managed_sessions"]);
+    assert_eq!(snapshot["seats"], embedded["seats"]);
+    assert_eq!(snapshot["backends"], embedded["backends"]);
+    assert_eq!(snapshot["errors"], embedded["errors"]);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_seatloom-support"))
+        .arg("--control-socket")
+        .arg(&public)
+        .arg("--json")
+        .output()
+        .expect("run seatloom-support --json");
+    assert!(output.status.success(), "{:?}", output);
+    let cli: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("supervisor cli json");
+    assert_eq!(cli["capability_snapshot"]["seat_count"], 2);
+    assert_eq!(cli["capability_snapshot"]["managed_sessions"], 3);
+    assert_eq!(cli["capability_snapshot"]["seats"], embedded["seats"]);
+    assert_eq!(cli["capability_snapshot"]["backends"], embedded["backends"]);
+
+    supervisor.stop();
 }
 
 #[test]
@@ -918,7 +1315,53 @@ fn hardware_probe_with_empty_formats_keeps_worker_closed() {
         let plane = plane.lock().expect("render plane");
         assert!(plane.ready_worker_generations().is_empty());
         assert_eq!(plane.profile_count(), 0);
+        let handle = runtime.engine();
+        let engine = handle.lock().expect("engine");
+        let snapshot = seatloomd::support_info::snapshot(&engine, Some(&plane), "seat-1");
+        assert!(snapshot.validate().is_ok(), "{:?}", snapshot.validate());
+        assert_eq!(snapshot.backends.len(), 1);
+        let backend = &snapshot.backends[0];
+        assert_eq!(backend.kind, "gpu");
+        assert_ne!(backend.proof.status, "verified");
+        assert_eq!(backend.proof.failure_stage.as_deref(), Some("worker"));
+        assert_eq!(backend.render_worker_profiles.selected, None);
+        assert_eq!(snapshot.errors.len(), 1);
+        assert_eq!(
+            snapshot.errors[0].stage.as_str(),
+            backend.proof.failure_stage.as_deref().unwrap()
+        );
+        assert_eq!(
+            snapshot.errors[0].backend_id.as_deref(),
+            Some(backend.backend_id.as_str())
+        );
+        assert_eq!(
+            snapshot.errors[0].code,
+            if backend.proof.status == "unsupported" {
+                "backend_unsupported"
+            } else {
+                "backend_unverified"
+            }
+        );
+        assert_eq!(snapshot.errors[0].detail, None);
+
+        let errors = serde_json::to_value(&snapshot).expect("snapshot json");
+        assert_eq!(
+            keys(&errors["errors"][0]),
+            ["code", "stage", "backend_id", "detail"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
     }
+}
+
+fn keys(value: &serde_json::Value) -> BTreeSet<String> {
+    value
+        .as_object()
+        .expect("object value")
+        .keys()
+        .cloned()
+        .collect()
 }
 
 #[test]

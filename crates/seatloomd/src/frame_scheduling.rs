@@ -811,6 +811,10 @@ impl DeviceProfileTable {
         self.profiles.is_empty()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &DeviceProfile> {
+        self.profiles.values()
+    }
+
     /// Admit a task only from a validated profile row. Host/Worker claimed cost
     /// values are accepted for diagnostics but never used for the deadline.
     pub fn admit(

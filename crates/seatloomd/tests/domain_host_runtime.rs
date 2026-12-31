@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,23 +14,33 @@ use nix::sys::signal::{kill, Signal};
 use nix::unistd::{getgid, getuid, Pid};
 use seatloom_core::{
     AuthDecision, AuthPermit, AuthRequest, AuthStage, Authenticator, GreeterPhase, OutputConfig,
-    PendingAuthentication, SeatConfig, SeatState, UserIdentity, FOURCC_XR24,
+    PendingAuthentication, SeatConfig, SeatState, UserIdentity, FOURCC_AR24, FOURCC_XR24,
 };
+use seatloom_domain_host::render_projection::{ProjectionError, SelectionOutcome};
 use seatloom_domain_host::LaunchId;
 use seatloom_domain_host::{
     layout_generation_token, read_x11_query_extension_reply, read_x11_setup_reply,
     read_xauthority_cookie, restricted_xauthority_path, x11_query_extension_request,
     x11_setup_request, x11_socket_path, BridgeState, BridgeStatus, EndpointState, EndpointView,
-    HostGeneration, HostScope, HostStart, LaunchPhase, LaunchRequest, LaunchSlot, LaunchView,
-    PreparedLaunch, PresentationCommit, ProcessIdentity, Protocol, RendererLoss, SessionBinding,
-    SessionRole, SupervisorBinding, X11SetupReply,
+    HostGeneration, HostRenderError, HostScope, HostStart, LaunchPhase, LaunchRequest, LaunchSlot,
+    LaunchView, PreparedLaunch, PresentationCommit, ProcessIdentity, Protocol, RendererLoss,
+    SessionBinding, SessionRole, SupervisorBinding, X11SetupReply,
 };
 use seatloom_protocol::{pixel_bytes_digest, BufferDescriptor, PlaneDesc, Rect, SubmitBuffer};
 use seatloom_sdk::{Client, ConnectOptions, EventKind};
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 use seatloomd::display_manager::{DisplayManager, DisplayManagerConfig, DisplayOutput};
 use seatloomd::domain::SUPERVISOR_GENERATION;
+use seatloomd::frame_scheduling::{DeviceProfile, ProfileKey};
+use seatloomd::gpu_workers::{ApiProof, FormatSupport, ProbeResult, RenderApi, RenderNode};
+use seatloomd::host_render::{
+    BackendSelectionModeWire, CapabilitySnapshotWire, SystemSnapshotWire, VisibleSizeWire,
+};
+use seatloomd::managed_session::DeviceNode;
 use seatloomd::proc::{process_group, process_start_time};
+use seatloomd::render_plane::{
+    ManagedDeviceProfile, ProbeEvidence, RenderDeviceProvider, RenderPlane, SoftwareProbeRequest,
+};
 use seatloomd::{start, DaemonConfig, DaemonHandle};
 use tempfile::TempDir;
 
@@ -85,6 +95,7 @@ fn managed_fixture() -> Fixture {
         },
         seatloomd::domain_supervision::DomainHostLaunch {
             executable: PathBuf::from(env!("CARGO_BIN_EXE_seatloom-domain-host")),
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(5),
@@ -93,6 +104,64 @@ fn managed_fixture() -> Fixture {
     )
     .expect("daemon starts");
     Fixture { dir, handle }
+}
+
+struct ControlledSoftwareProvider;
+
+impl RenderDeviceProvider for ControlledSoftwareProvider {
+    fn render_nodes(&self, _device: &DeviceNode) -> Vec<RenderNode> {
+        Vec::new()
+    }
+
+    fn probe_software(&self, request: &SoftwareProbeRequest) -> Option<ProbeEvidence> {
+        let proof = ApiProof {
+            api: RenderApi::Software,
+            fence_proven: true,
+            acquire_proven: true,
+            release_proven: true,
+            formats: vec![
+                FormatSupport {
+                    fourcc: FOURCC_XR24,
+                    modifier: 0,
+                },
+                FormatSupport {
+                    fourcc: FOURCC_AR24,
+                    modifier: 0,
+                },
+            ],
+            sync_types: vec![1],
+            max_width: 4096,
+            max_height: 4096,
+            effects: Vec::new(),
+        };
+        let profile = ManagedDeviceProfile {
+            gpu_generation: 0,
+            worker_generation: request.worker_generation,
+            device_identity: request.device_identity.clone(),
+            profile: DeviceProfile {
+                key: ProfileKey {
+                    gpu: 0,
+                    api: "software".to_string(),
+                    format: format!("{:08x}:{}", FOURCC_AR24, 0),
+                    sync: "1".to_string(),
+                },
+                profile_version: 1,
+                evidence_digest: "controlled-software-proof".to_string(),
+                validated_at_ns: 1,
+                submit_reserve_ns: 1_000_000,
+                verified_cost_bound_ns: 1_000_000,
+                target_ns: 10_000_000,
+                max_queue_depth: 4,
+            },
+        };
+        Some(ProbeEvidence {
+            result: ProbeResult {
+                proofs: Vec::new(),
+                software: Some(proof),
+            },
+            profiles: vec![profile],
+        })
+    }
 }
 
 fn wait_ready_for(
@@ -2221,6 +2290,187 @@ fn managed_daemon_reports_presentation_and_input_for_a_real_host_window() {
 }
 
 #[test]
+fn managed_render_sync_publishes_snapshot_and_host_reports_window_state() {
+    let fixture = fixture();
+    let (domain, display_number) = unique_domain_and_display();
+    let mut host = start_running_host(&fixture, domain, display_number);
+    let view = wait_ready(&mut host);
+    let (mut app_peer, launch_id, _peer_identity) =
+        spawn_confirmed_app_peer(&mut host, &view, "hold");
+    let fact = wait_host_window_fact(&fixture, domain, launch_id, 2);
+    let host_generation =
+        HostGeneration::from_bytes(fact.host_generation).expect("host generation");
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        host.child.try_wait().expect("try wait").is_none(),
+        "the host binary exited after reporting window state"
+    );
+    let audit = fixture
+        .handle
+        .domain_hosts()
+        .lock()
+        .expect("domain hosts")
+        .audit_launch(seatloomd::domain::self_peer(), launch_id)
+        .expect("launch audit");
+    assert_eq!(audit.phase, LaunchPhase::Dispatched);
+
+    let mut plane = RenderPlane::with_provider(
+        &[OutputConfig::standard("primary", 320, 240)],
+        Arc::new(ControlledSoftwareProvider),
+    );
+    plane.login_domain(domain, 1);
+    let device = DeviceNode {
+        major: 226,
+        minor: 0,
+        rdev: 1,
+        gpu_parent: Some(fixture.dir.path().join("gpu")),
+        connectors: vec!["DP-1".to_string()],
+    };
+    let _ = plane.configure_managed_device(&device, &[1]);
+    assert!(
+        plane.render_path_available(),
+        "the controlled software probe must establish a managed render path"
+    );
+    let plane = Arc::new(Mutex::new(plane));
+
+    let hosts = fixture.handle.domain_hosts();
+    let before = hosts
+        .lock()
+        .expect("domain hosts")
+        .host_replay_device_projection(seatloomd::domain::self_peer(), domain, host_generation);
+    assert!(
+        matches!(before, Err(HostRenderError::DeviceNotActive)),
+        "no device may be active before the managed snapshot reaches Host: {before:?}"
+    );
+
+    let mut manager = DisplayManager::with_authority(
+        fixture.handle.engine(),
+        vec![DisplayOutput {
+            output_id: 1,
+            width: 320,
+            height: 240,
+        }],
+        DisplayManagerConfig {
+            host_label: "managed-render".to_string(),
+            seat_name: "seat0".to_string(),
+            pam_service: "seatloom".to_string(),
+            session_command: None,
+            session_args: Vec::new(),
+            input_available: false,
+            rescue_available: false,
+            osk_available: false,
+            preparation_timeout: Duration::from_secs(15),
+            auth_timeout: Duration::from_secs(15),
+            login_accept_timeout: Duration::from_secs(15),
+            config_generation: "deployment".to_string(),
+        },
+        None,
+        None,
+        fixture.handle.trusted_input_handle(),
+        Some(fixture.handle.display_commands()),
+        fixture.handle.revocation_authority(),
+    );
+    manager.set_domain_hosts(hosts.clone());
+    manager.set_render_plane(plane.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        manager.poll();
+        let replay = hosts
+            .lock()
+            .expect("domain hosts")
+            .host_replay_device_projection(seatloomd::domain::self_peer(), domain, host_generation);
+        if replay.is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the managed render snapshot never selected a device in Host: {replay:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let (candidates, topology_generation, current_generation) = {
+        let plane = plane.lock().expect("render plane");
+        (
+            plane.render_host_candidates(domain, 1),
+            plane.topology_generation(),
+            plane.capability_revision(),
+        )
+    };
+    assert!(
+        !candidates.is_empty(),
+        "the software path must publish a candidate"
+    );
+    let (output_generation, layout_generation) = {
+        let engine = fixture.handle.engine();
+        let engine = engine.lock().expect("engine");
+        (
+            u64::from(engine.output_generation(1).expect("output generation")),
+            u64::from(engine.layout_generation()),
+        )
+    };
+    let snapshot_wire = |candidates: Vec<seatloomd::host_render::SystemCandidateWire>,
+                         generation: u64,
+                         revision: u64| CapabilitySnapshotWire {
+        snapshot: SystemSnapshotWire {
+            schema_version: 1,
+            capability_generation: generation,
+            capability_revision: revision,
+            topology_generation,
+            candidates,
+        },
+        mode: BackendSelectionModeWire::Auto,
+        output_id: 1,
+        output_generation,
+        layout_generation,
+        visible_size: VisibleSizeWire {
+            width: 320,
+            height: 240,
+        },
+    };
+    assert!(current_generation > 0, "capability generation must advance");
+    let stale = snapshot_wire(candidates.clone(), current_generation - 1, 50_000);
+    let stale_result = hosts
+        .lock()
+        .expect("domain hosts")
+        .publish_capability_snapshot(seatloomd::domain::self_peer(), domain, stale.into_host());
+    assert!(
+        matches!(
+            stale_result,
+            Err(HostRenderError::Projection(
+                ProjectionError::StaleGeneration
+            ))
+        ),
+        "Host must reject a stale capability generation: {stale_result:?}"
+    );
+
+    let mut wrong_candidates = candidates;
+    for candidate in &mut wrong_candidates {
+        candidate.domain_bindings.clear();
+    }
+    let wrong = snapshot_wire(wrong_candidates, current_generation, 50_001);
+    let outcome = hosts
+        .lock()
+        .expect("domain hosts")
+        .publish_capability_snapshot(seatloomd::domain::self_peer(), domain, wrong.into_host())
+        .expect("wrong-path snapshot is accepted but selects nothing");
+    assert!(
+        matches!(outcome, SelectionOutcome::Disabled { .. }),
+        "a candidate bound to another domain must not be selectable: {outcome:?}"
+    );
+    let after_wrong = hosts
+        .lock()
+        .expect("domain hosts")
+        .host_replay_device_projection(seatloomd::domain::self_peer(), domain, host_generation);
+    assert!(
+        matches!(after_wrong, Err(HostRenderError::DeviceNotActive)),
+        "a wrong-path snapshot must leave no render device: {after_wrong:?}"
+    );
+    let _ = app_peer.kill();
+    let _ = app_peer.wait();
+}
+
+#[test]
 fn two_real_windows_each_present_and_interact_from_their_host_facts() {
     let fixture = fixture();
     let (first_domain, first_display) = unique_domain_and_display();
@@ -3637,6 +3887,7 @@ fn formal_fixture() -> Fixture {
         },
         seatloomd::domain_supervision::DomainHostLaunch {
             executable: PathBuf::from(env!("CARGO_BIN_EXE_seatloom-domain-host")),
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(5),

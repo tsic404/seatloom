@@ -145,14 +145,11 @@ if [[ "$check" -eq 1 ]]; then
         cat "$work/daemon.log" >&2
         exit 4
     fi
-    report="$("$prefix/bin/seatloom-support" --control-socket "$work/control.sock" --json)"
     kill "$daemon_pid" 2>/dev/null || true
     wait "$daemon_pid" 2>/dev/null || true
     daemon_pid=""
+    report="$("$prefix/bin/seatloomd" --support-info --backend headless \
+        --output primary=640x480)"
     rm -rf "$work"
-    if [[ "$report" != *'"buffer.v1"'* ]]; then
-        echo "install: readiness report does not announce buffer.v1" >&2
-        exit 4
-    fi
-    echo "readiness: ok (installed daemon announced buffer.v1)"
+    bash "$(dirname "$0")/check-headless-readiness.sh" "$report"
 fi

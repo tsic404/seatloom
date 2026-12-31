@@ -14,6 +14,30 @@ if [[ -n "$(git status --porcelain)" ]]; then
     exit 1
 fi
 
+echo "== headless readiness parser"
+readiness="$(printf '%s' '{"announced":["buffer.v1"],"tiers":[{"wire":"buffer.v1","announced":true},{"wire":"render.v1","announced":false}]}' | bash packaging/check-headless-readiness.sh)"
+if [[ "$readiness" != "readiness: ok (installed daemon announced buffer.v1)" ]]; then
+    echo "packaging-tests: readiness output was $readiness" >&2
+    exit 1
+fi
+set +e
+printf '%s' '{"announced":[],"tiers":[{"wire":"buffer.v1","announced":false},{"wire":"render.v1","announced":false}]}' | bash packaging/check-headless-readiness.sh >/dev/null 2>&1
+status=$?
+set -e
+if [[ "$status" -ne 4 ]]; then
+    echo "packaging-tests: missing top-level buffer.v1 exited $status, expected 4" >&2
+    exit 1
+fi
+set +e
+printf '%s' '{"announced":["buffer.v1","render.v1"],"tiers":[]}' | bash packaging/check-headless-readiness.sh >/dev/null 2>&1
+status=$?
+set -e
+if [[ "$status" -ne 4 ]]; then
+    echo "packaging-tests: headless render.v1 exited $status, expected 4" >&2
+    exit 1
+fi
+echo "readiness parser: ok"
+
 profile="${PROFILE:-release}"
 export PROFILE="$profile"
 work="$(mktemp -d)"
@@ -80,7 +104,7 @@ done
 tmpfiles="$(tar -xOzf "$archive_a" ./share/seatloom/tmpfiles.d/seatloom.conf)"
 grep -qx 'd /run/seatloom 0755 root root -' <<<"$tmpfiles"
 grep -qx 'd /run/seatloom/managed-sessions 0700 seatloom seatloom -' <<<"$tmpfiles"
-grep -qx 'd /run/seatloom/runtime 0700 seatloom seatloom -' <<<"$tmpfiles"
+grep -qx 'd /run/seatloom/runtime 0711 seatloom seatloom -' <<<"$tmpfiles"
 service="$(tar -xOzf "$archive_a" ./share/seatloom/seatloomd.service)"
 grep -qx 'User=seatloom' <<<"$service"
 grep -qx 'Group=seatloom' <<<"$service"
@@ -133,8 +157,8 @@ if [[ "$records_owner" != "$service_user" || "$records_group" != "$service_group
     echo "packaging-tests: $records_path must stay $service_user:$service_group 0700 (got $records_owner:$records_group $records_mode)" >&2
     exit 1
 fi
-if [[ "$runtime_owner" != "$service_user" || "$runtime_group" != "$service_group" || "$runtime_mode" != "0700" ]]; then
-    echo "packaging-tests: $runtime_path must stay $service_user:$service_group 0700 (got $runtime_owner:$runtime_group $runtime_mode)" >&2
+if [[ "$runtime_owner" != "$service_user" || "$runtime_group" != "$service_group" || "$runtime_mode" != "0711" ]]; then
+    echo "packaging-tests: $runtime_path must stay $service_user:$service_group 0711 (got $runtime_owner:$runtime_group $runtime_mode)" >&2
     exit 1
 fi
 if ! grep -qx "InaccessiblePaths=$records_path" <<<"$template"; then
@@ -179,6 +203,7 @@ import subprocess
 import sys
 
 root, empty_view = sys.argv[1], sys.argv[2]
+os.chmod(root, 0o755)
 args = dict(zip(
     [
         "parent_rel", "parent_mode", "parent_owner",
@@ -249,6 +274,8 @@ for rel, kind in zip(endpoint_paths.split(), endpoint_kinds.split()):
     if kind == "socket":
         sock = socket.socket(socket.AF_UNIX)
         sock.bind(path)
+        if os.path.basename(path) == "control.sock":
+            os.chmod(path, 0o666)
     else:
         with open(path, "wb") as handle:
             handle.write(b"ready\n")
@@ -325,6 +352,9 @@ try:
     raise SystemExit("an unrelated UID bound a runtime endpoint")
 except (PermissionError, FileNotFoundError):
     pass
+control_path = os.path.join(root, runtime_rel, "control.sock")
+if not os.access(control_path, os.W_OK):
+    raise SystemExit("a declared operations role UID cannot write the control socket")
 '''
 result = as_uid(other_uid, other)
 if result.returncode != 0:

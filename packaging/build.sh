@@ -75,7 +75,7 @@ install -m 0644 packaging/seatloomd.env.example "$stage/share/seatloom/seatloomd
 install -m 0644 packaging/deployment.json.example \
     "$stage/share/seatloom/deployment.json.example"
 
-"$stage/bin/seatloom-support" --json >"$stage/share/seatloom/support-matrix.json"
+"$stage/bin/seatloomd" --support-info >"$stage/share/seatloom/support-matrix.json"
 
 {
     echo "NAME=seatloom"

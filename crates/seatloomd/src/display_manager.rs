@@ -6188,12 +6188,14 @@ mod tests {
             Some(domain::self_binding()),
             Some(DomainHostLaunch {
                 executable: script,
+                settings_entry: None,
                 display_min: 41_000,
                 display_max: 41_010,
                 attach_timeout: Duration::from_millis(200),
                 stop_timeout: Duration::from_millis(200),
             }),
             dir.path().join("host.sock"),
+            PathBuf::new(),
             Some(engine.clone()),
         );
         let pid = process::id();

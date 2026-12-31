@@ -6,6 +6,7 @@
 //! channel/domain retirement, and settles the original host generation and
 //! its own sockets before exit.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -27,10 +28,11 @@ use seatloom_domain_host::{
     read_xauthority_cookie, x11_query_extension_request, x11_setup_request, x11_socket_path,
     BridgeAnnouncement, BridgeEffect, BridgeError, BridgePrerequisites, BridgeSettings,
     DomainHostRuntime, Endpoint, EndpointReport, HostAppAccess, HostBinding, HostBridge, HostClock,
-    HostWindowFact, Protocol, Rect, SystemHostClock, TargetSink, TransferId, WaylandEndpoint,
-    X11OriginAttributor, X11SetupReply, XserverInstance, X07,
+    HostGeneration, HostWindowFact, LaunchId, Protocol, Rect, SystemHostClock, TargetSink,
+    TransferId, WaylandEndpoint, X11OriginAttributor, X11SetupReply, XserverInstance, X07,
 };
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
+use seatloomd::host_render::{HostWindowStateReportWire, WindowStateWire};
 
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 
@@ -190,6 +192,7 @@ fn run() -> io::Result<()> {
     .map_err(|error| io::Error::other(format!("domain host model failed: {error}")))?;
     let mut loop_error: Option<io::Error> = None;
     let mut last_prerequisites = prerequisites;
+    let mut reported_windows: HashMap<LaunchId, ReportedWindowState> = HashMap::new();
 
     'serve: while !TERMINATE.load(Ordering::SeqCst) {
         if control_retired(&control) {
@@ -233,12 +236,15 @@ fn run() -> io::Result<()> {
             break;
         }
         for observation in wayland.take_window_facts() {
-            if let Err(error) = domain_runtime.apply_wayland_observation(&observation) {
-                loop_error = Some(io::Error::other(format!(
-                    "domain host Wayland model update failed: {error}"
-                )));
-                break;
-            }
+            let window_id = match domain_runtime.apply_wayland_observation(&observation) {
+                Ok(window_id) => window_id,
+                Err(error) => {
+                    loop_error = Some(io::Error::other(format!(
+                        "domain host Wayland model update failed: {error}"
+                    )));
+                    break;
+                }
+            };
             let fact = HostWindowFact {
                 domain: args.domain,
                 host_generation: binding.host_generation,
@@ -255,6 +261,27 @@ fn run() -> io::Result<()> {
                 content_digest: observation.content_digest,
             };
             if let Err(error) = report_window_fact(&mut control, fact) {
+                if control_channel_closed(&error) {
+                    break 'serve;
+                }
+                loop_error = Some(error);
+                break;
+            }
+            reported_windows
+                .entry(observation.launch_id)
+                .or_insert(ReportedWindowState {
+                    window: observation.window,
+                    view: observation.view,
+                    window_id,
+                    sent: None,
+                });
+            if let Err(error) = sync_window_states(
+                &mut control,
+                args.domain,
+                binding.host_generation,
+                &domain_runtime,
+                &mut reported_windows,
+            ) {
                 if control_channel_closed(&error) {
                     break 'serve;
                 }
@@ -303,12 +330,15 @@ fn run() -> io::Result<()> {
             break;
         }
         for observation in observations {
-            if let Err(error) = domain_runtime.apply_x11_observation(&observation) {
-                loop_error = Some(io::Error::other(format!(
-                    "domain host X11 model update failed: {error}"
-                )));
-                break;
-            }
+            let window_id = match domain_runtime.apply_x11_observation(&observation) {
+                Ok(window_id) => window_id,
+                Err(error) => {
+                    loop_error = Some(io::Error::other(format!(
+                        "domain host X11 model update failed: {error}"
+                    )));
+                    break;
+                }
+            };
             let fact = HostWindowFact {
                 domain: args.domain,
                 host_generation: binding.host_generation,
@@ -339,8 +369,42 @@ fn run() -> io::Result<()> {
                 loop_error = Some(error);
                 break;
             }
+            reported_windows
+                .entry(observation.launch_id)
+                .or_insert(ReportedWindowState {
+                    window: observation.window,
+                    view: observation.view,
+                    window_id,
+                    sent: None,
+                });
+            if let Err(error) = sync_window_states(
+                &mut control,
+                args.domain,
+                binding.host_generation,
+                &domain_runtime,
+                &mut reported_windows,
+            ) {
+                if control_channel_closed(&error) {
+                    break 'serve;
+                }
+                loop_error = Some(error);
+                break;
+            }
         }
         if loop_error.is_some() {
+            break;
+        }
+        if let Err(error) = sync_window_states(
+            &mut control,
+            args.domain,
+            binding.host_generation,
+            &domain_runtime,
+            &mut reported_windows,
+        ) {
+            if control_channel_closed(&error) {
+                break 'serve;
+            }
+            loop_error = Some(error);
             break;
         }
         prerequisites.wayland_commit_cancel_ready = wayland.probe_commit_seen();
@@ -756,6 +820,64 @@ fn report_window_fact(control: &mut UnixStream, fact: HostWindowFact) -> io::Res
             format!("window fact refused: {other:?}"),
         )),
     }
+}
+
+struct ReportedWindowState {
+    window: u64,
+    view: u64,
+    window_id: seatloom_domain_host::domain::WindowId,
+    sent: Option<WindowStateWire>,
+}
+
+/// The Host binds a launch to its first window fact; later facts for other
+/// windows are ignored there, so state is reported only for the first window
+/// this host process recorded for each launch, and only when it changes.
+fn sync_window_states(
+    control: &mut UnixStream,
+    domain: u64,
+    host_generation: HostGeneration,
+    runtime: &DomainHostRuntime,
+    windows: &mut HashMap<LaunchId, ReportedWindowState>,
+) -> io::Result<()> {
+    for (launch_id, reported) in windows.iter_mut() {
+        let Some(snapshot) = runtime.desktop().window(reported.window_id) else {
+            continue;
+        };
+        let state = WindowStateWire {
+            maximized: snapshot.presentation.maximized,
+            tiled: false,
+            fullscreen: snapshot.presentation.fullscreen,
+            focused: snapshot.keyboard_focus,
+        };
+        if reported.sent.as_ref() == Some(&state) {
+            continue;
+        }
+        let report = HostWindowStateReportWire {
+            domain,
+            host_generation,
+            launch_id: *launch_id,
+            window: reported.window,
+            view: reported.view,
+            state,
+        };
+        write_request(control, &ControlRequest::ReportHostWindowState { report })?;
+        match read_response(control)? {
+            Some(ControlResponse::Ok { .. }) => reported.sent = Some(state),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "host channel closed before answering a window state",
+                ))
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("window state refused: {other:?}"),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn notify_effect(effect: BridgeEffect) {
