@@ -10,6 +10,12 @@ description = "Seatloom compositor SDK client for the producer protocol"
 seatloom-protocol.workspace = true
 thiserror.workspace = true
 nix.workspace = true
+seatloom-plugin-host = { workspace = true, optional = true }
+
+[features]
+default = []
+# Candidate extension-author tooling stays out of base dependency graphs.
+extension-author = ["dep:seatloom-plugin-host"]
 
 [dev-dependencies]
 seatloom-core.workspace = true

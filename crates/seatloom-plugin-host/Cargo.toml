@@ -1,0 +1,14 @@
+[package]
+name = "seatloom-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom candidate session extension host: negotiation, permits, session views, plans and instance lifecycle"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

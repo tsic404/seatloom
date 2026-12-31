@@ -4,6 +4,7 @@ members = [
     "crates/seatloom-protocol",
     "crates/seatloom-core",
     "crates/seatloom-domain-host",
+    "crates/seatloom-plugin-host",
     "crates/seatloom-sdk",
     "crates/seatloomd",
     "crates/seatloom-example-producer",
@@ -21,6 +22,7 @@ seatloom-protocol = { path = "crates/seatloom-protocol" }
 seatloom-core = { path = "crates/seatloom-core" }
 seatloom-sdk = { path = "crates/seatloom-sdk" }
 seatloom-domain-host = { path = "crates/seatloom-domain-host" }
+seatloom-plugin-host = { path = "crates/seatloom-plugin-host" }
 seatloomd = { path = "crates/seatloomd" }
 xserver = { package = "xserver-abi", git = "https://github.com/tsic404/libxserver.git", rev = "edf2a0df6a93b694c8a3686b0648723ef356adda" }
 thiserror = "2"
