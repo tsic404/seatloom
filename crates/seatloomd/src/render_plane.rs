@@ -215,6 +215,29 @@ struct PendingFrame {
     path: PresentationPath,
 }
 
+/// Snapshot of the daemon-issued GPU authority used to validate cross-GPU
+/// switch and copy generations at the control entry. Each granted GPU carries
+/// its live `gpu_generation`; each live copy worker is a ready hardware
+/// Worker's `worker_generation` and carries the `gpu_generation` of the GPU
+/// it executes on. A snapshot is only authoritative while the render plane
+/// lock that produced it is still held; callers must not release the lock
+/// between validating a generation and admitting the task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GpuAuthority {
+    gpu_generations: BTreeMap<GpuId, u64>,
+    executors: BTreeMap<u64, u64>,
+}
+
+impl GpuAuthority {
+    pub(crate) fn gpu_generation(&self, gpu: GpuId) -> Option<u64> {
+        self.gpu_generations.get(&gpu).copied()
+    }
+
+    pub(crate) fn executor_generation(&self, executor: u64) -> Option<u64> {
+        self.executors.get(&executor).copied()
+    }
+}
+
 pub struct RenderPlane {
     provider: Arc<dyn RenderDeviceProvider>,
     pool: GpuPool,
@@ -1451,6 +1474,49 @@ impl RenderPlane {
 
     pub fn ready_worker_generations(&self) -> BTreeMap<GpuId, u64> {
         self.pool.hardware_worker_generations()
+    }
+
+    /// Snapshot of the live GPU authority: granted devices with their current
+    /// `gpu_generation` and the ready hardware Workers that may serve as a
+    /// dedicated copy worker. Callers must observe Worker exits first through
+    /// [`RenderPlane::live_gpu_authority`] before admitting a task, and keep
+    /// the render plane lock held until admission finishes.
+    pub(crate) fn gpu_authority(&self) -> GpuAuthority {
+        let gpu_generations = self
+            .devices
+            .iter()
+            .filter_map(|gpu| {
+                self.pool
+                    .gpu_generation(*gpu)
+                    .map(|generation| (*gpu, generation))
+            })
+            .collect();
+        let executors = self
+            .pool
+            .hardware_worker_generations()
+            .into_iter()
+            .filter_map(|(gpu, worker_generation)| {
+                self.pool
+                    .gpu_generation(gpu)
+                    .map(|generation| (worker_generation, generation))
+            })
+            .collect();
+        GpuAuthority {
+            gpu_generations,
+            executors,
+        }
+    }
+
+    /// Observe pending supervised Worker exits and return the current GPU
+    /// authority. The caller keeps the render plane lock across this call and
+    /// the admission that validates against it, so a Worker or GPU failure
+    /// reported before admission is refused instead of receiving a copy ticket.
+    pub(crate) fn live_gpu_authority(&mut self) -> GpuAuthority {
+        let devices = self.devices.iter().copied().collect::<Vec<_>>();
+        for gpu in devices {
+            self.poll_worker_exit(gpu);
+        }
+        self.gpu_authority()
     }
 
     pub fn software_worker_generation(&self, domain: DomainId) -> Option<u64> {

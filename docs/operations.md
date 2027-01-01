@@ -920,6 +920,38 @@ Traceability for maintenance:
 - C-R9 recovery evidence and lock order: `crates/seatloom-core/src/engine.rs` (`prepare_host_recovery`, `HostRecoveryError`), `crates/seatloom-core/src/ledger.rs` (`isolate_frame`, `quarantine_scanout`), `crates/seatloomd/src/proc.rs` (`pidfd_observe`, `observe_process_instance`) → `crates/seatloom-core/tests/presentation_recovery.rs`, `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/src/display_manager.rs` unit tests.
 - C-R9 persistent settlement and install-time proof: `crates/seatloom-core/src/engine.rs` (`HostRecoveryProof`, `domain_settlements`, `host_epochs`, `confirm_host_recovery_install`), `crates/seatloomd/src/domain_supervision.rs` (`spawn_replacement`, `prove_external_exit`, `process_exited`, `before_install` unit test), `crates/seatloomd/src/effect.rs` (`revoke_domain_locked`), `crates/seatloomd/src/domain.rs` (`close_settled_lane`) → `crates/seatloom-core/tests/presentation_recovery.rs`, `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/tests/domain_host_runtime.rs` (`renderer_replacement_then_host_loss_recovers_only_after_new_frame`).
 - C-GM1–C-GM7 runtime GPU switch state machine, Host feedback, copy ladder, diagnostics and metering: `crates/seatloomd/src/gpu_switch.rs` → `crates/seatloomd/tests/gpu_switch.rs`.
+- C-GM1–C-GM7 runtime GPU switch control entry: `crates/seatloomd/src/gpu_switch_control.rs`, `crates/seatloomd/src/control.rs` (`gpu_*` ops), `crates/seatloomd/src/server.rs` and `multi_seat.rs` dispatch → `crates/seatloomd/tests/gpu_switch_control.rs`.
+
+`gpu_switch_begin`, `gpu_switch_advance` and `gpu_switch_status` drive the
+switch rows and report their flags; `gpu_path_query` answers C-GM2 path costs;
+`gpu_copy_plan`, `gpu_copy_enqueue`, `gpu_copy_complete`,
+`gpu_copy_issue_ticket`, `gpu_copy_settle_ticket`, `gpu_copy_fail` and
+`gpu_copy_status` expose the C-GM5-A copy ladder; `gpu_meter_begin`,
+`gpu_meter_record_copy`, `gpu_meter_observe_movement`,
+`gpu_meter_request_update`, `gpu_meter_observe_frame` and `gpu_meter_query`
+cover C-GM7 metering. Success responses are
+`{"status":"gpu_switch","json":"..."}`; refusals are
+`{"status":"err","error":"..."}`. `gpu_switch_begin` and `gpu_copy_enqueue`
+validate source/target GPU ids and `gpu_generation`, and the ready hardware
+Worker `executor_generation`, against live GPU authority observed under the
+managed render plane lock, which is held across validation and admission so a
+Worker or GPU failure reported before admission cannot issue a ticket. A
+missing authority refuses with `unavailable`, unknown devices or executors
+with `unknown_gpu` or `unknown_executor`, stale generations with
+`stale_generation` or `stale_executor_generation`, and malformed relay
+endpoints with `invalid_relay_endpoint`. Each admitted copy reports the
+daemon-issued task `executor` separately from its `worker_generation`
+provenance, so one healthy Worker can run independent tasks while a task replay is refused by
+its copy-read ticket or write-ready edge. A relay second segment also requires
+its source-to-relay proof segment's source GPU generation and Worker
+generation to remain current; a late old proof cannot authorize a new relay
+read ticket. Late completion of an old-generation
+segment may settle only its original copy-read ticket; issuing a new target
+read, scan or capture ticket, or reporting `target_may_sample_or_scan`, is
+refused with `stale_generation` while the target GPU generation is not current.
+A `source_to_relay` segment has no target GPU and refuses target read, scan and
+capture tickets with `invalid_ticket_kind`; only a direct or relay-to-target
+segment may issue them.
 
 ## Capability gating
 
