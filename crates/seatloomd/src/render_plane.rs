@@ -215,6 +215,21 @@ struct PendingFrame {
     path: PresentationPath,
 }
 
+/// Result of the read-only admission checks. Computing it never allocates a
+/// queue ticket, a ledger buffer or a pending frame; those accounting effects
+/// belong to `admit_submission`, which runs only at the gate-ordered
+/// admission point.
+struct SubmissionPlan {
+    now: u64,
+    gpu: GpuId,
+    worker_generation: u64,
+    gpu_generation: u64,
+    binding_generation: u64,
+    software: bool,
+    path: PresentationPath,
+    full_frame: bool,
+}
+
 pub struct RenderPlane {
     provider: Arc<dyn RenderDeviceProvider>,
     pool: GpuPool,
@@ -784,6 +799,32 @@ impl RenderPlane {
         descriptor: &BufferDescriptor,
         submit: &SubmitBuffer,
     ) -> Result<(), PlaneRejection> {
+        let plan = self.validate_submission(domain, descriptor, submit)?;
+        self.pool.set_now(plan.now);
+        self.admit_submission(connection, request_id, domain, submit, plan)
+    }
+
+    /// Read-only admission diagnosis: runs every check `prepare_submission`
+    /// runs, but leaves queue tickets, ledger buffers, pending frames and
+    /// counters untouched. Used after the terminal gate is sealed so a
+    /// refused submission still reports the `render_plane:` reason without
+    /// accounting anything.
+    pub fn diagnose_submission(
+        &self,
+        domain: DomainId,
+        descriptor: &BufferDescriptor,
+        submit: &SubmitBuffer,
+    ) -> Result<(), PlaneRejection> {
+        self.validate_submission(domain, descriptor, submit)
+            .map(|_| ())
+    }
+
+    fn validate_submission(
+        &self,
+        domain: DomainId,
+        descriptor: &BufferDescriptor,
+        submit: &SubmitBuffer,
+    ) -> Result<SubmissionPlan, PlaneRejection> {
         let output = self
             .outputs
             .get(&submit.output_id)
@@ -801,7 +842,6 @@ impl RenderPlane {
             ));
         }
         let now = self.now_ns();
-        self.pool.set_now(now);
 
         let mut requirement = TargetRequirement {
             target: "ordinary".to_string(),
@@ -910,6 +950,41 @@ impl RenderPlane {
             self.choose_dispatch_path(domain, descriptor, submit, &output.config)?
         };
 
+        let full_frame = self.is_full_frame(descriptor, submit, &output.config);
+        Ok(SubmissionPlan {
+            now,
+            gpu,
+            worker_generation,
+            gpu_generation,
+            binding_generation,
+            software,
+            path,
+            full_frame,
+        })
+    }
+
+    /// The accounting half of admission: allocate the queue ticket, register
+    /// the ledger buffer and insert the pending frame. Callers must run this
+    /// only at an admission point that is ordered with the terminal effect
+    /// seal; a sealed gate must never reach this function.
+    fn admit_submission(
+        &mut self,
+        connection: u64,
+        request_id: u64,
+        domain: DomainId,
+        submit: &SubmitBuffer,
+        plan: SubmissionPlan,
+    ) -> Result<(), PlaneRejection> {
+        let SubmissionPlan {
+            gpu,
+            worker_generation,
+            gpu_generation,
+            binding_generation,
+            software,
+            path,
+            full_frame,
+            ..
+        } = plan;
         let seq = match self
             .queue
             .admit(domain, gpu, gpu_generation, worker_generation)
@@ -932,7 +1007,6 @@ impl RenderPlane {
                 format!("ledger: {err:?}"),
             ));
         }
-        let full_frame = self.is_full_frame(descriptor, submit, &output.config);
         self.pending.insert(
             (connection, submit.frame_id),
             PendingFrame {
@@ -1423,6 +1497,14 @@ impl RenderPlane {
 
     pub fn queued_count(&self, domain: DomainId) -> u32 {
         self.queue.unsettled_count(domain)
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn ledger_buffer_count(&self) -> usize {
+        self.ledger.buffer_count()
     }
 
     pub fn admitted_count(&self) -> u64 {

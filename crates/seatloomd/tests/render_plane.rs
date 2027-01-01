@@ -381,7 +381,7 @@ fn connect_producer(runtime: &SeatRuntime) -> Client {
         .expect("producer connects")
 }
 
-fn submit_frame(client: &Client, frame_id: u64) -> u64 {
+fn prepared_submission(client: &Client, frame_id: u64) -> (SubmitBuffer, std::os::fd::OwnedFd) {
     let outputs = client.outputs().expect("outputs");
     let output = outputs
         .outputs
@@ -400,35 +400,40 @@ fn submit_frame(client: &Client, frame_id: u64) -> u64 {
     let (fence_read, fence_write) = nix::unistd::pipe().expect("fence pipe");
     nix::unistd::write(fence_write.as_fd(), b"x").expect("signal fence");
     drop(fence_write);
+    (
+        SubmitBuffer {
+            frame_id,
+            output_id: output.output_id,
+            output_generation: output.output_generation,
+            capability_generation: capabilities.capability_generation,
+            buffer_id: buffer.id,
+            buffer_generation: buffer.generation,
+            content_revision: 1,
+            damage: vec![Rect {
+                x: 0,
+                y: 0,
+                width: WIDTH as i32,
+                height: HEIGHT as i32,
+            }],
+            desired_present_time_ns: None,
+            acquire_fence_slot: 0,
+            color_space: output.color_spaces.first().cloned(),
+            transfer_function: output.transfer_functions.first().cloned(),
+            transform: Some(output.transform),
+            host_generation: None,
+            launch_id: None,
+            window: None,
+            view: None,
+            host_hit_revision: None,
+        },
+        fence_read,
+    )
+}
+
+fn submit_frame(client: &Client, frame_id: u64) -> u64 {
+    let (submission, fence_read) = prepared_submission(client, frame_id);
     client
-        .submit(
-            SubmitBuffer {
-                frame_id,
-                output_id: output.output_id,
-                output_generation: output.output_generation,
-                capability_generation: capabilities.capability_generation,
-                buffer_id: buffer.id,
-                buffer_generation: buffer.generation,
-                content_revision: 1,
-                damage: vec![Rect {
-                    x: 0,
-                    y: 0,
-                    width: WIDTH as i32,
-                    height: HEIGHT as i32,
-                }],
-                desired_present_time_ns: None,
-                acquire_fence_slot: 0,
-                color_space: output.color_spaces.first().cloned(),
-                transfer_function: output.transfer_functions.first().cloned(),
-                transform: Some(output.transform),
-                host_generation: None,
-                launch_id: None,
-                window: None,
-                view: None,
-                host_hit_revision: None,
-            },
-            fence_read.as_fd(),
-        )
+        .submit(submission, fence_read.as_fd())
         .expect("frame submitted")
 }
 
@@ -628,6 +633,72 @@ fn managed_producer_path_requires_probe_evidence_and_settles_scanout_ticket() {
         assert_eq!(plane.read_tickets().len(), 2);
         assert_eq!(plane.admitted_count(), 2);
     }
+}
+
+#[test]
+fn sealed_effect_latch_refuses_valid_submission_without_render_plane_accounting() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fixture = device_fixture(dir.path());
+    write_profiles(&fixture);
+    std::fs::write(&fixture.mode_file, "current").expect("worker available");
+    let runtime = managed_runtime(dir.path(), true, fixture.provider.clone());
+    let plane = runtime.render_plane().expect("managed render plane");
+    {
+        let mut plane = plane.lock().expect("render plane");
+        plane.set_now_ns(1_000);
+        plane.login_domain(1, 1);
+    }
+    runtime
+        .configure_managed_render_device(&fixture.device, &[1])
+        .expect("managed device configured");
+    let client = connect_producer(&runtime);
+    let (mut invalid, invalid_fence) = prepared_submission(&client, 1);
+    invalid.output_id = 999;
+    let (valid, valid_fence) = prepared_submission(&client, 2);
+    let gate = runtime.gate().expect("start gate");
+    gate.seal_effect_latch();
+
+    // A sealed gate still answers an invalid submission with the read-only
+    // render-plane diagnosis and accounts nothing.
+    let invalid_request = client
+        .submit(invalid, invalid_fence.as_fd())
+        .expect("invalid frame submitted");
+    match next_request_event(&client, invalid_request) {
+        EventKind::Error { detail, .. } => assert!(
+            detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("render_plane:")),
+            "sealed gate must keep read-only render_plane diagnostics: {detail:?}"
+        ),
+        other => panic!("expected render-plane diagnostic: {other:?}"),
+    }
+    {
+        let plane = plane.lock().expect("render plane");
+        assert_eq!(plane.admitted_count(), 0);
+        assert_eq!(plane.presented_count(), 0);
+        assert_eq!(plane.pending_count(), 0);
+        assert_eq!(plane.ledger_buffer_count(), 0);
+        assert_eq!(plane.queued_count(1), 0);
+        assert!(plane.read_tickets().is_empty());
+    }
+
+    // An otherwise valid submission that loses to the terminal seal is
+    // refused before any queue ticket, ledger buffer, pending frame or
+    // presentation is created.
+    let valid_request = client
+        .submit(valid, valid_fence.as_fd())
+        .expect("valid frame submitted");
+    match next_request_event(&client, valid_request) {
+        EventKind::Error { detail, .. } => assert_eq!(detail.as_deref(), Some("effects sealed")),
+        other => panic!("expected effects sealed: {other:?}"),
+    }
+    let plane = plane.lock().expect("render plane");
+    assert_eq!(plane.admitted_count(), 0);
+    assert_eq!(plane.presented_count(), 0);
+    assert_eq!(plane.pending_count(), 0);
+    assert_eq!(plane.ledger_buffer_count(), 0);
+    assert_eq!(plane.queued_count(1), 0);
+    assert!(plane.read_tickets().is_empty());
 }
 
 fn software_runtime_ready(

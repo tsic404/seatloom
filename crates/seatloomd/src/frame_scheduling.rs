@@ -1541,6 +1541,10 @@ impl BufferLedger {
         BufferLedger::default()
     }
 
+    pub fn buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
     pub fn register_buffer(
         &mut self,
         id: u64,
