@@ -1057,32 +1057,7 @@ pub enum ScanoutSettlement {
 /// bound to the exact startup record/generation it confirms and is consumed
 /// only for the old-scanout obligation, never for control, device shares,
 /// copies, Sessions, units or processes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RescueConfirmation {
-    pub boot_id: String,
-    pub unit_instance: String,
-    pub invocation_id: Option<String>,
-    pub service_generation: u64,
-    pub seat_probe_generation: u64,
-    pub outcome: ScanoutSettlement,
-    /// Non-empty readback produced by the independent rescue path.
-    pub readback: String,
-}
-
-impl RescueConfirmation {
-    pub fn matches(&self, record: &TrustedStartupRecord) -> bool {
-        self.boot_id == record.boot_id
-            && self.unit_instance == record.unit_instance
-            && self.service_generation == record.service_generation
-            && self.seat_probe_generation == record.seat_probe_generation
-            && record.invocation_id == self.invocation_id
-            && !self.readback.trim().is_empty()
-            && matches!(
-                self.outcome,
-                ScanoutSettlement::Stopped | ScanoutSettlement::SafeReplacement
-            )
-    }
-}
+pub use crate::rescue::{RescueConfirmation, RescueOutcome};
 
 /// Independently read current-authority facts for a unit instance with no
 /// final startup record. The empty initial state is only usable when every
@@ -1097,6 +1072,9 @@ pub struct InitialStateEvidence {
     pub device_shares_settled: bool,
     pub copies_settled: bool,
     pub scanout: ScanoutSettlement,
+    /// Only a reconciled empty record directory is an empty initial state;
+    /// an empty record file or any residual record is not.
+    pub records_reconciled_empty: bool,
 }
 
 pub fn no_record_initial_state_proven(evidence: &InitialStateEvidence) -> bool {
@@ -1107,6 +1085,7 @@ pub fn no_record_initial_state_proven(evidence: &InitialStateEvidence) -> bool {
         && evidence.device_shares_settled
         && evidence.copies_settled
         && evidence.scanout == ScanoutSettlement::Stopped
+        && evidence.records_reconciled_empty
 }
 
 /// Independently supplied current-authority facts for one reconciliation
@@ -1128,6 +1107,7 @@ pub struct ReconcileEvidence {
     pub copies_settled: bool,
     pub scanout: ScanoutSettlement,
     pub rescue: Option<RescueConfirmation>,
+    pub rescue_evidence_key: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1426,12 +1406,15 @@ pub fn reconcile_startup_record(
         true
     };
     let scanout_clean = if record.take_control_pending {
+        let rescue_key = evidence.rescue_evidence_key.unwrap_or([0u8; 32]);
+        let rescue_matches =
+            |rescue: &RescueConfirmation| rescue.matches_old_scan_with_key(record, &rescue_key);
         match evidence.scanout {
             ScanoutSettlement::Stopped => true,
             ScanoutSettlement::SafeReplacement => evidence.rescue.as_ref().is_some_and(|rescue| {
-                rescue.matches(record) && rescue.outcome == ScanoutSettlement::SafeReplacement
+                rescue_matches(rescue) && rescue.outcome == RescueOutcome::SafeReplacement
             }),
-            ScanoutSettlement::Unproven => false,
+            ScanoutSettlement::Unproven => evidence.rescue.as_ref().is_some_and(rescue_matches),
         }
     } else {
         true
@@ -1614,6 +1597,7 @@ pub struct UnknownStartEvidence {
     pub copies_settled: bool,
     pub scanout: ScanoutSettlement,
     pub rescue: Option<RescueConfirmation>,
+    pub rescue_evidence_key: Option<[u8; 32]>,
 }
 
 /// Classify an unknown `StartUnit` receipt for a pre-start record. Only a
@@ -1690,12 +1674,15 @@ pub fn classify_unknown_start_unit(
     let scanout_clean = if stage_proves_no_control {
         true
     } else {
+        let rescue_key = evidence.rescue_evidence_key.unwrap_or([0u8; 32]);
+        let rescue_matches =
+            |rescue: &RescueConfirmation| rescue.matches_old_scan_with_key(pre_record, &rescue_key);
         match evidence.scanout {
             ScanoutSettlement::Stopped => true,
             ScanoutSettlement::SafeReplacement => evidence.rescue.as_ref().is_some_and(|rescue| {
-                rescue.matches(pre_record) && rescue.outcome == ScanoutSettlement::SafeReplacement
+                rescue_matches(rescue) && rescue.outcome == RescueOutcome::SafeReplacement
             }),
-            ScanoutSettlement::Unproven => false,
+            ScanoutSettlement::Unproven => evidence.rescue.as_ref().is_some_and(rescue_matches),
         }
     };
     if !control_clean || !scanout_clean {
@@ -2675,6 +2662,40 @@ impl SystemdDbusClient {
     }
 }
 
+/// Apply the manager's `ListUnits` job listing to an already property-read
+/// unit snapshot. A missing row is accepted only when the properties prove a
+/// loaded unit that is not active or queued, because systemd 262 omits such
+/// template instances from `ListUnits`. A row that disagrees with properties,
+/// a non-loaded unit, or an active/queued snapshot without a row remains a
+/// fail-closed disagreement.
+pub(crate) fn unit_snapshot_with_listed_state(
+    mut snapshot: UnitSnapshot,
+    listed: Vec<UnitSnapshot>,
+) -> Result<UnitSnapshot, String> {
+    let Some(unit_state) = listed.into_iter().find(|state| state.unit == snapshot.unit) else {
+        if snapshot.load_state == "loaded" && !snapshot.is_active_or_queued() {
+            return Ok(snapshot);
+        }
+        return Err(format!(
+            "systemd ListUnits has no row for {}",
+            snapshot.unit
+        ));
+    };
+    if unit_state.load_state != snapshot.load_state
+        || unit_state.active_state != snapshot.active_state
+        || unit_state.sub_state != snapshot.sub_state
+    {
+        return Err(format!(
+            "systemd ListUnits disagrees with properties for {}: {} / {} / {}",
+            snapshot.unit, unit_state.load_state, unit_state.active_state, unit_state.sub_state
+        ));
+    }
+    snapshot.job_id = unit_state.job_id;
+    snapshot.job_type = unit_state.job_type;
+    snapshot.job_path = unit_state.job_path;
+    Ok(snapshot)
+}
+
 impl SystemdManager for SystemdDbusClient {
     fn manager_owner(&self) -> Result<String, String> {
         self.resolve_manager_owner()
@@ -3075,25 +3096,12 @@ impl SystemdManager for SystemdDbusClient {
         }
         // ListUnits supplies job state only. A readback failure is an error,
         // and a state disagreement with the unit properties is refused rather
-        // than silently replacing identity or load state.
+        // than silently replacing identity or load state. systemd 262 omits
+        // a loaded but inactive template instance from ListUnits; when the
+        // properties already prove that state, row absence means no job rather
+        // than an unreadable authority.
         let units = self.list_units(Some(&owner))?;
-        let unit_state = units
-            .into_iter()
-            .find(|state| state.unit == unit)
-            .ok_or_else(|| format!("systemd ListUnits has no row for {unit}"))?;
-        if unit_state.load_state != snapshot.load_state
-            || unit_state.active_state != snapshot.active_state
-            || unit_state.sub_state != snapshot.sub_state
-        {
-            return Err(format!(
-                "systemd ListUnits disagrees with properties for {unit}: {} / {} / {}",
-                unit_state.load_state, unit_state.active_state, unit_state.sub_state
-            ));
-        }
-        snapshot.job_id = unit_state.job_id;
-        snapshot.job_type = unit_state.job_type;
-        snapshot.job_path = unit_state.job_path;
-        Ok(Some(snapshot))
+        unit_snapshot_with_listed_state(snapshot, units).map(Some)
     }
 
     fn list_units(&self, owner: Option<&str>) -> Result<Vec<UnitSnapshot>, String> {
@@ -5471,6 +5479,7 @@ mod tests {
             copies_settled: true,
             scanout: ScanoutSettlement::Stopped,
             rescue: None,
+            rescue_evidence_key: None,
         }
     }
 
@@ -5509,6 +5518,15 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+        "rescue_signer": "luwe-rescue",
+        "rescue_signer_uid": 0,
+        "rescue_entry_executable": "/usr/libexec/seatloom-rescue",
+        "rescue_service_unit": "luwe-rescue.service",
+        "rescue_channel_path": "/run/seatloom/runtime/rescue.sock",
+        "rescue_channel_mode": 0o600,
+        "rescue_replay_window_ms": 2000,
+        "rescue_evidence_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "rescue_observation_key": "8f6a2f0cd6b2b42dc3a4a5c6d7e8f901a2b3c4d5e6f708192a3b4c5d6e7f8091",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,
@@ -5537,6 +5555,7 @@ mod tests {
                 device_shares_settled: true,
                 copies_settled: true,
                 scanout: ScanoutSettlement::Stopped,
+                records_reconciled_empty: true,
             }),
         }
     }
@@ -6270,6 +6289,7 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             copies_settled: true,
             scanout: ScanoutSettlement::Stopped,
             rescue: None,
+            rescue_evidence_key: None,
         };
         let mut live = LiveUnitInstance {
             unit: UNIT_INSTANCE.to_string(),
@@ -6736,15 +6756,26 @@ InaccessiblePaths=/run/seatloom/managed-sessions
         rescue.scanout = ScanoutSettlement::SafeReplacement;
         let decision = reconcile_startup_record(&record, &rescue);
         assert_eq!(decision.outcome, ReconcileOutcome::Quarantine);
-        rescue.rescue = Some(RescueConfirmation {
+        let mut confirmation = RescueConfirmation {
             boot_id: record.boot_id.clone(),
             unit_instance: record.unit_instance.clone(),
             invocation_id: record.invocation_id.clone(),
             service_generation: record.service_generation,
             seat_probe_generation: record.seat_probe_generation,
-            outcome: ScanoutSettlement::SafeReplacement,
+            outcome: RescueOutcome::SafeReplacement,
             readback: "independent rescue confirmed safe replacement".to_string(),
-        });
+            schema_version: 1,
+            system_seat: record.system_seat.clone(),
+            affected_scan_refs: vec!["scan-1".to_string()],
+            affected_control_refs: vec!["control-1".to_string()],
+            evidence_digest: "sha256:rescue-test".to_string(),
+            issued_at_monotonic_ns: 1,
+            signer: "rescue-maintainer".to_string(),
+        };
+        confirmation
+            .bind_old_scan_evidence(&record)
+            .expect("bind rescue evidence");
+        rescue.rescue = Some(confirmation);
         let decision = reconcile_startup_record(&record, &rescue);
         assert_eq!(decision.outcome, ReconcileOutcome::Released);
         assert!(decision.delete_record);
@@ -6818,15 +6849,26 @@ InaccessiblePaths=/run/seatloom/managed-sessions
         // it is bound to this exact record and generation.
         let mut rescue = clean_evidence();
         rescue.scanout = ScanoutSettlement::SafeReplacement;
-        rescue.rescue = Some(RescueConfirmation {
+        let mut confirmation = RescueConfirmation {
             boot_id: record.boot_id.clone(),
             unit_instance: record.unit_instance.clone(),
             invocation_id: record.invocation_id.clone(),
             service_generation: record.service_generation,
             seat_probe_generation: record.seat_probe_generation,
-            outcome: ScanoutSettlement::SafeReplacement,
+            outcome: RescueOutcome::SafeReplacement,
             readback: "rescue path readback: safe surface presented".to_string(),
-        });
+            schema_version: 1,
+            system_seat: record.system_seat.clone(),
+            affected_scan_refs: vec!["scan-1".to_string()],
+            affected_control_refs: vec!["control-1".to_string()],
+            evidence_digest: "sha256:rescue-test".to_string(),
+            issued_at_monotonic_ns: 1,
+            signer: "rescue-maintainer".to_string(),
+        };
+        confirmation
+            .bind_old_scan_evidence(&record)
+            .expect("bind rescue evidence");
+        rescue.rescue = Some(confirmation);
         let (report, remaining) = run(&rescue);
         assert!(report.deleted_records.contains(&UNIT_INSTANCE.to_string()));
         assert!(report.quarantined_seats.is_empty());
@@ -6874,6 +6916,7 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             device_shares_settled: true,
             copies_settled: true,
             scanout: ScanoutSettlement::Stopped,
+            records_reconciled_empty: true,
         };
         assert!(no_record_initial_state_proven(&evidence));
         for mutate in [
@@ -6891,6 +6934,7 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             |e: &mut InitialStateEvidence| e.copies_settled = false,
             |e: &mut InitialStateEvidence| e.scanout = ScanoutSettlement::Unproven,
             |e: &mut InitialStateEvidence| e.scanout = ScanoutSettlement::SafeReplacement,
+            |e: &mut InitialStateEvidence| e.records_reconciled_empty = false,
         ] {
             let mut mutated = evidence.clone();
             mutate(&mut mutated);
@@ -7277,5 +7321,44 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             validate_anchor_unit_template_text(&root_user).is_err(),
             "template must reject the root service identity"
         );
+    }
+
+    #[test]
+    fn listed_state_accepts_loaded_inactive_omission_but_keeps_jobs_and_errors_fail_closed() {
+        let unit = "seatloom-session-anchor@seat0.service";
+        let idle = valid_idle_snapshot(unit);
+        let omitted = unit_snapshot_with_listed_state(idle.clone(), Vec::new())
+            .expect("loaded inactive omission is authoritative");
+        assert_eq!(omitted, idle);
+        assert!(!omitted.is_active_or_queued());
+        assert!(omitted.job_id.is_none());
+        assert!(omitted.job_type.is_none());
+
+        let mut listed_job = idle.clone();
+        listed_job.job_id = Some(7);
+        listed_job.job_type = Some("start".to_string());
+        listed_job.job_path = Some("/org/freedesktop/systemd1/job/7".to_string());
+        let queued = unit_snapshot_with_listed_state(idle.clone(), vec![listed_job])
+            .expect("a listed job remains visible");
+        assert!(queued.is_active_or_queued());
+        assert_eq!(queued.job_id, Some(7));
+
+        let mut active = idle.clone();
+        active.active_state = "activating".to_string();
+        active.sub_state = "start".to_string();
+        let error = unit_snapshot_with_listed_state(active, Vec::new())
+            .expect_err("an active unit omitted from ListUnits is a disagreement");
+        assert!(error.contains("has no row"), "{error}");
+
+        let mut unloaded = idle.clone();
+        unloaded.load_state = "not-found".to_string();
+        assert!(unit_snapshot_with_listed_state(unloaded, Vec::new()).is_err());
+
+        let mut active = idle.clone();
+        active.active_state = "active".to_string();
+        active.sub_state = "running".to_string();
+        let error = unit_snapshot_with_listed_state(active, vec![idle])
+            .expect_err("a listed state disagreement must be refused");
+        assert!(error.contains("disagrees with properties"), "{error}");
     }
 }

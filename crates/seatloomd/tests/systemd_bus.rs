@@ -2,6 +2,8 @@
 //! against a controlled org.freedesktop.systemd1 authority on an isolated
 //! test bus.
 
+#![recursion_limit = "256"]
+
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -16,9 +18,9 @@ use seatloomd::anchor::{
     reconcile_trusted_records_with_session_closer, start_anchor_unit, validate_effective_unit,
     InitialStateEvidence, InstalledTemplate, LiveProcess, LiveSession, LiveUnitInstance,
     OutputTarget, ReconcileEvidence, ReconcileOutcome, ReconciliationReport, RescueConfirmation,
-    ScanoutSettlement, SessionLookup, StartPrerequisites, StartUnitError, StartUnitUnknownOutcome,
-    StartupStage, SystemdDbusClient, SystemdManager, TrustedStartupRecord, TrustedStartupStore,
-    UnitSnapshot, UnknownStartEvidence,
+    RescueOutcome, ScanoutSettlement, SessionLookup, StartPrerequisites, StartUnitError,
+    StartUnitUnknownOutcome, StartupStage, SystemdDbusClient, SystemdManager, TrustedStartupRecord,
+    TrustedStartupStore, UnitSnapshot, UnknownStartEvidence,
 };
 use seatloomd::deployment::DeploymentConfig;
 use seatloomd::logind::LogindClient;
@@ -150,6 +152,7 @@ struct MockData {
     job_type: String,
     job_path: String,
     list_units_error: bool,
+    omit_unit_from_list_units: bool,
     start_replies: VecDeque<StartReply>,
     receive_check: Option<ReceiveCheck>,
     receive_check_error: Option<String>,
@@ -236,6 +239,7 @@ fn new_mock_data() -> Arc<Mutex<MockData>> {
         job_type: "start".to_string(),
         job_path: "/org/freedesktop/systemd1/job/7".to_string(),
         list_units_error: false,
+        omit_unit_from_list_units: false,
         start_replies: VecDeque::new(),
         receive_check: None,
         receive_check_error: None,
@@ -308,6 +312,15 @@ fn deployment_config(service_uid: u32) -> DeploymentConfig {
         "greeter_pam_stack_verified": true,
         "channel_path": "/run/seatloom/runtime/anchor.sock",
         "channel_mode": 0o600,
+        "rescue_signer": "luwe-rescue",
+        "rescue_signer_uid": 0,
+        "rescue_entry_executable": "/usr/libexec/seatloom-rescue",
+        "rescue_service_unit": "luwe-rescue.service",
+        "rescue_channel_path": "/run/seatloom/runtime/rescue.sock",
+        "rescue_channel_mode": 0o600,
+        "rescue_replay_window_ms": 2000,
+        "rescue_evidence_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "rescue_observation_key": "8f6a2f0cd6b2b42dc3a4a5c6d7e8f901a2b3c4d5e6f708192a3b4c5d6e7f8091",
         "systemd_version_min": 255,
         "logind_version_min": 255,
         "session_start_timeout_ms": 5000,
@@ -629,7 +642,7 @@ impl MockManager {
                 "ListUnits readback failed".to_string(),
             ));
         }
-        Ok(vec![
+        let mut units = vec![
             (
                 UNIT.to_string(),
                 "Seatloom managed session anchor".to_string(),
@@ -655,7 +668,11 @@ impl MockManager {
                 String::new(),
                 OwnedObjectPath::try_from("/").expect("root path"),
             ),
-        ])
+        ];
+        if data.omit_unit_from_list_units {
+            units.remove(0);
+        }
+        Ok(units)
     }
 }
 
@@ -1110,6 +1127,10 @@ fn configured_template_and_version_floor_gate_start_before_any_start_unit() {
         mock.sub_state = "dead".to_string();
         mock.job_id = 0;
         mock.job_type.clear();
+        // systemd 262.2 omits a loaded/inactive template instance from
+        // ListUnits; the StartUnit gate must still read its properties and
+        // allow new-generation registration.
+        mock.omit_unit_from_list_units = true;
     }
     let server = serve(&runtime, &bus.address, &data).expect("mock systemd");
     let client = SystemdDbusClient::connect_address(&bus.address, Duration::from_secs(2))
@@ -2137,6 +2158,7 @@ fn clean_evidence() -> ReconcileEvidence {
         copies_settled: true,
         scanout: ScanoutSettlement::Stopped,
         rescue: None,
+        rescue_evidence_key: None,
     }
 }
 
@@ -2149,6 +2171,7 @@ fn clean_initial_state() -> InitialStateEvidence {
         device_shares_settled: true,
         copies_settled: true,
         scanout: ScanoutSettlement::Stopped,
+        records_reconciled_empty: true,
     }
 }
 
@@ -2318,6 +2341,7 @@ fn unknown_start_unit_branches_follow_the_reconciliation_table() {
         copies_settled: true,
         scanout: ScanoutSettlement::Stopped,
         rescue: None,
+        rescue_evidence_key: None,
     };
     let mut live = LiveUnitInstance {
         unit: TRUSTED_UNIT_INSTANCE.to_string(),
@@ -2569,25 +2593,39 @@ fn no_record_initial_state_requires_clean_obligations_and_rescue_proof() {
         device_shares_settled: true,
         copies_settled: true,
         scanout: ScanoutSettlement::Stopped,
+        records_reconciled_empty: true,
     };
     assert!(no_record_initial_state_proven(&evidence));
     let mut unproven = evidence.clone();
     unproven.control_request_absent = None;
     assert!(!no_record_initial_state_proven(&unproven));
+    let mut residual_record = evidence.clone();
+    residual_record.records_reconciled_empty = false;
+    assert!(!no_record_initial_state_proven(&residual_record));
     let registered = registered_record(TRUSTED_UNIT_INSTANCE, "seat-a", test_uid());
-    let rescue = RescueConfirmation {
+    let mut rescue = RescueConfirmation {
         boot_id: registered.boot_id.clone(),
         unit_instance: registered.unit_instance.clone(),
         invocation_id: registered.invocation_id.clone(),
         service_generation: registered.service_generation,
         seat_probe_generation: registered.seat_probe_generation,
-        outcome: ScanoutSettlement::SafeReplacement,
+        outcome: RescueOutcome::SafeReplacement,
         readback: "safe frame verified".to_string(),
+        schema_version: 1,
+        system_seat: registered.system_seat.clone(),
+        affected_scan_refs: Vec::new(),
+        affected_control_refs: vec![],
+        evidence_digest: String::new(),
+        issued_at_monotonic_ns: 1,
+        signer: "rescue-maintainer".to_string(),
     };
-    assert!(rescue.matches(&registered));
+    rescue
+        .bind_old_scan_evidence(&registered)
+        .expect("bind evidence");
+    assert!(rescue.matches_old_scan(&registered));
     let mut mismatched = rescue;
     mismatched.service_generation += 1;
-    assert!(!mismatched.matches(&registered));
+    assert!(!mismatched.matches_old_scan(&registered));
 }
 
 #[test]
@@ -2726,6 +2764,67 @@ fn client_reads_manager_owner_unit_properties_and_jobs() {
         .position(|call| call == "ListUnits()")
         .expect("ListUnits");
     assert!(load < list, "{recorded:?}");
+    runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn systemd_262_inactive_unit_missing_from_list_units_remains_readable() {
+    let bus = TestBus::start();
+    let runtime = runtime();
+    let data = new_mock_data();
+    {
+        let mut mock = data.lock().expect("mock data");
+        mock.load_state = "loaded".to_string();
+        mock.active_state = "inactive".to_string();
+        mock.sub_state = "dead".to_string();
+        mock.job_id = 0;
+        mock.job_type.clear();
+        mock.omit_unit_from_list_units = true;
+    }
+    let server = serve(&runtime, &bus.address, &data).expect("mock systemd");
+    let client = SystemdDbusClient::connect_address(&bus.address, Duration::from_secs(2))
+        .expect("client connection");
+
+    let listed = client.list_units(None).expect("listed units");
+    assert!(
+        listed.iter().all(|unit| unit.unit != UNIT),
+        "the systemd 262 fixture must omit the inactive template instance"
+    );
+    let snapshot = client
+        .unit_snapshot(None, UNIT)
+        .expect("omitted inactive unit properties remain authoritative")
+        .expect("loaded unit");
+    assert_eq!(snapshot.load_state, "loaded");
+    assert_eq!(snapshot.active_state, "inactive");
+    assert_eq!(snapshot.sub_state, "dead");
+    assert!(snapshot.job_id.is_none());
+    assert!(snapshot.job_type.is_none());
+    assert!(snapshot.job_path.is_none());
+    assert!(!snapshot.is_active_or_queued());
+
+    // A ListUnits readback failure is still an authority failure, even with
+    // the same loaded/inactive properties.
+    data.lock().expect("mock data").list_units_error = true;
+    let failure = client
+        .unit_snapshot(None, UNIT)
+        .expect_err("ListUnits failure must stay fail-closed");
+    assert!(failure.contains("ListUnits"), "{failure}");
+
+    // Omitting an active/queued unit is a disagreement rather than an empty
+    // initial state.
+    {
+        let mut mock = data.lock().expect("mock data");
+        mock.list_units_error = false;
+        mock.active_state = "activating".to_string();
+        mock.sub_state = "start".to_string();
+        mock.job_id = 7;
+        mock.job_type = "start".to_string();
+        mock.job_path = JOB_PATH.to_string();
+    }
+    let failure = client
+        .unit_snapshot(None, UNIT)
+        .expect_err("an active unit missing from ListUnits must be refused");
+    assert!(failure.contains("has no row"), "{failure}");
     runtime.block_on(server.close()).expect("close server");
 }
 

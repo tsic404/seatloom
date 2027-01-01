@@ -27,10 +27,10 @@ use crate::anchor::{
     no_record_initial_state_proven, pidfd_is_alive, pidfd_open, pidfd_process, pidfd_signal,
     reconcile_startup_record, reconcile_trusted_records_with_session_closer,
     validate_effective_unit, validate_installed_template, AcceptedAnchor, AnchorChannel,
-    InitialStateEvidence, LiveProcess, LiveSession, LiveUnitInstance, ReconcileEvidence,
-    ReconcileOutcome, ScanoutSettlement, SessionCommitHook, SessionLookup, StartUnitError,
-    StartUnitUnknownOutcome, StartupRegistry, StartupStage, SystemdDbusClient, SystemdManager,
-    TrustedStartupRecord, TrustedStartupStore, UnknownStartEvidence,
+    InitialStateEvidence, LiveProcess, LiveSession, LiveUnitInstance, PeerCredentials,
+    ReconcileEvidence, ReconcileOutcome, ScanoutSettlement, SessionCommitHook, SessionLookup,
+    StartUnitError, StartUnitUnknownOutcome, StartupRegistry, StartupStage, SystemdDbusClient,
+    SystemdManager, TrustedStartupRecord, TrustedStartupStore, UnknownStartEvidence,
 };
 use crate::deployment::DeploymentConfig;
 use crate::deployment::DeploymentSeat;
@@ -40,6 +40,14 @@ use crate::display_manager::{
 use crate::logind::{LogindClient, LogindError, LogindSession};
 use crate::managed_session::{ManagedSeatSession, SeatDevicePlan};
 use crate::multi_seat::{SeatRuntime, SeatSpec, SeatSupervisor};
+use crate::ready::{
+    prepare_ready_file, remove_leftover_temporaries, CommittedReadyFile, PreparedReadyFile,
+    ReadyGreeter, ReadyInput, ReadyState,
+};
+use crate::rescue::{
+    expected_control_ref, expected_scan_ref, RescueAuthority, RescueChannel, RescueConfirmation,
+    RescueConsumeOutcome, RescueGate, RescueTarget,
+};
 
 pub struct AnchorGuard {
     child: Option<Child>,
@@ -293,6 +301,7 @@ impl AnchorGuard {
             copies_settled: false,
             scanout: ScanoutSettlement::Unproven,
             rescue: None,
+            rescue_evidence_key: None,
         };
         let _ = signal_verified_supervised_groups(
             &record,
@@ -373,9 +382,10 @@ struct OpenedSeat {
     deployment_index: usize,
     seat_id: u64,
     session: Arc<Mutex<ManagedSeatSession>>,
-    anchor: AnchorGuard,
+    anchor: Option<AnchorGuard>,
     duplicate_fd: Option<OwnedFd>,
     domain: String,
+    record: Arc<Mutex<TrustedStartupRecord>>,
 }
 
 fn live_process_from_record(pid: Option<u32>, start_time: Option<u64>) -> Option<LiveProcess> {
@@ -546,6 +556,511 @@ fn collect_unit_live_state(
             .as_ref()
             .is_none_or(|state| !state.is_active_or_queued());
     Ok((live, quiescent))
+}
+
+/// Monotonic clock in nanoseconds since boot. Used for the service
+/// generation and for seatloomd-recorded rescue authentication times, so both
+/// use the same clock as the rescue entry issued_at_monotonic_ns.
+fn monotonic_ns() -> u64 {
+    let mut time = nix::libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime only writes the provided timespec.
+    let result = unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut time) };
+    if result != 0 || time.tv_sec < 0 || time.tv_nsec < 0 {
+        return 0;
+    }
+    (time.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(time.tv_nsec as u64)
+}
+
+/// A fresh service generation for each managed daemon start. It is an opaque
+/// equal-match reference: restarting the daemon invalidates old rescue
+/// confirmations bound to the previous generation.
+fn current_service_generation() -> u64 {
+    monotonic_ns().max(1)
+}
+
+/// Kernel device/DRM endpoint observations for the empty-initial-state
+/// readback. T tests inject residual obligations; production reads the real
+/// /proc fd table and DRM endpoint and fails closed when unreadable.
+pub trait KernelDeviceReadback: Send + Sync {
+    fn device_shares_settled(&self, card: &Path, service_uid: u32) -> bool;
+    fn copies_settled(&self, card: &Path, service_uid: u32) -> bool;
+    fn scanout(&self, card: &Path) -> ScanoutSettlement;
+}
+
+struct ProductionKernelReadback;
+
+impl KernelDeviceReadback for ProductionKernelReadback {
+    fn device_shares_settled(&self, card: &Path, service_uid: u32) -> bool {
+        service_device_fds_settled(card, service_uid)
+    }
+
+    fn copies_settled(&self, card: &Path, service_uid: u32) -> bool {
+        service_device_fds_settled(card, service_uid)
+    }
+
+    fn scanout(&self, card: &Path) -> ScanoutSettlement {
+        probe_drm_scanout(card)
+    }
+}
+
+/// A DRM device fd opened by any process of the service account is an
+/// unsettled device share or copy at the pre-start barrier. Unreadable
+/// authority fails closed.
+fn service_device_fds_settled(card: &Path, service_uid: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(card_meta) = std::fs::metadata(card) else {
+        return false;
+    };
+    if !card_meta.file_type().is_char_device() {
+        return false;
+    }
+    let rdev = card_meta.rdev();
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for process in processes {
+        let Ok(process) = process else {
+            return false;
+        };
+        let name = process.file_name();
+        let Some(pid_text) = name.to_str() else {
+            continue;
+        };
+        if pid_text.parse::<u32>().is_err() {
+            continue;
+        }
+        let process_meta = match std::fs::metadata(process.path()) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        if process_meta.uid() != service_uid {
+            continue;
+        }
+        let fds = match std::fs::read_dir(process.path().join("fd")) {
+            Ok(fds) => fds,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        for fd in fds {
+            let Ok(fd) = fd else {
+                return false;
+            };
+            match std::fs::metadata(fd.path()) {
+                Ok(meta) if meta.file_type().is_char_device() && meta.rdev() == rdev => {
+                    return false;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Reference layout of the Linux UAPI `struct drm_mode_crtc`. The managed
+/// seatloom service runs without direct DRM device access, so production reads
+/// the kernel-authored connector state through sysfs; this layout is kept and
+/// tested so a future logind-granted ioctl path cannot reintroduce the old
+/// field-order mistake (crtc_id is not at offset 0).
+#[cfg(test)]
+#[repr(C)]
+#[allow(dead_code)]
+struct DrmModeCrtc {
+    set_connectors_ptr: u64,
+    count_connectors: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    gamma_size: u32,
+    mode_valid: u32,
+    mode: DrmModeModeInfo,
+}
+
+#[cfg(test)]
+#[repr(C)]
+#[allow(dead_code)]
+struct DrmModeModeInfo {
+    clock: u32,
+    hdisplay: u16,
+    hsync_start: u16,
+    hsync_end: u16,
+    htotal: u16,
+    hskew: u16,
+    vdisplay: u16,
+    vsync_start: u16,
+    vsync_end: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    flags: u32,
+    mode_type: u32,
+    name: [nix::libc::c_char; 32],
+}
+
+/// Read the current scanout obligation through the kernel-authored sysfs DRM
+/// endpoint. The non-root seatloom service cannot open `/dev/dri/*`, and before
+/// a seat is admitted there is no logind TakeDevice grant; sysfs is readable
+/// within the service's real permission boundary. Any enabled connector,
+/// missing/malformed connector state, or unreadable endpoint leaves scanout
+/// unproven and therefore keeps the seat closed.
+fn probe_scanout_from_sysfs(card_dir: &Path, card_name: &str) -> ScanoutSettlement {
+    let entries = match std::fs::read_dir(card_dir) {
+        Ok(entries) => entries,
+        Err(_) => return ScanoutSettlement::Unproven,
+    };
+    let prefix = format!("{card_name}-");
+    let mut connectors = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return ScanoutSettlement::Unproven;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return ScanoutSettlement::Unproven;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let Ok(enabled) = std::fs::read_to_string(entry.path().join("enabled")) else {
+            return ScanoutSettlement::Unproven;
+        };
+        connectors += 1;
+        if enabled.trim() != "disabled" {
+            return ScanoutSettlement::Unproven;
+        }
+    }
+    if connectors == 0 {
+        ScanoutSettlement::Unproven
+    } else {
+        ScanoutSettlement::Stopped
+    }
+}
+
+fn probe_drm_scanout(card: &Path) -> ScanoutSettlement {
+    probe_scanout_for_card_path(
+        card,
+        Path::new("/sys/dev/char"),
+        Path::new("/sys/class/drm"),
+    )
+}
+
+/// Resolve the kernel's DRM card name from the actual character-device
+/// identity (`major:minor` -> `/sys/dev/char`), never from the configured
+/// path's basename. A `/dev/dri/by-path` or renamed symlink can therefore
+/// never make the readback inspect a different card.
+fn kernel_card_name_for_identity(
+    device: &crate::managed_session::DeviceNode,
+    sys_dev_char_root: &Path,
+) -> Option<String> {
+    let link = sys_dev_char_root.join(format!("{}:{}", device.major, device.minor));
+    let real = std::fs::canonicalize(link).ok()?;
+    let name = real.file_name()?.to_str()?;
+    let digits = name.strip_prefix("card")?;
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn probe_scanout_for_card_path(
+    card: &Path,
+    sys_dev_char_root: &Path,
+    sys_class_drm_root: &Path,
+) -> ScanoutSettlement {
+    let Ok(device) = crate::managed_session::DeviceNode::from_card_path(card) else {
+        return ScanoutSettlement::Unproven;
+    };
+    let Some(card_name) = kernel_card_name_for_identity(&device, sys_dev_char_root) else {
+        return ScanoutSettlement::Unproven;
+    };
+    probe_scanout_from_sysfs(sys_class_drm_root, &card_name)
+}
+
+/// Any session on the target SystemSeat carrying a logind Controller is an
+/// unsettled control client. Read failure stays unknown.
+fn production_control_request_absent(
+    config: &DeploymentConfig,
+    logind_address: Option<&str>,
+    owner: &str,
+    system_seat: &str,
+) -> Option<bool> {
+    let timeout = Duration::from_millis(config.take_control_timeout_ms);
+    let client = connect_managed_logind(logind_address, timeout).ok()?;
+    let current_owner = client.current_owner().ok()??;
+    if current_owner != owner {
+        return None;
+    }
+    let sessions = client.list_sessions(&current_owner).ok()?;
+    let mut absent = true;
+    for summary in sessions {
+        if summary.seat != system_seat {
+            continue;
+        }
+        let props = client.session_props(&current_owner, &summary.path).ok()?;
+        if props.controller.is_some() {
+            absent = false;
+        }
+    }
+    Some(absent)
+}
+
+fn record_directory_reconciled_empty(
+    config: &DeploymentConfig,
+    store: &TrustedStartupStore,
+    target_unit: &str,
+    service_generation: u64,
+) -> bool {
+    let target_domain = config
+        .seats
+        .iter()
+        .find(|seat| {
+            config
+                .unit_for_system_seat(&seat.system_seat)
+                .ok()
+                .as_deref()
+                == Some(target_unit)
+        })
+        .and_then(|seat| crate::managed_session::DeviceNode::from_card_path(&seat.card).ok())
+        .map(|node| node.control_domain());
+    record_directory_reconciled_empty_with_domain(
+        config,
+        store,
+        target_unit,
+        service_generation,
+        target_domain.as_deref(),
+        &|card| {
+            crate::managed_session::DeviceNode::from_card_path(card)
+                .ok()
+                .map(|node| node.control_domain())
+        },
+    )
+}
+
+fn record_directory_reconciled_empty_with_domain(
+    config: &DeploymentConfig,
+    store: &TrustedStartupStore,
+    target_unit: &str,
+    _service_generation: u64,
+    target_domain: Option<&str>,
+    resolve_domain: &dyn Fn(&Path) -> Option<String>,
+) -> bool {
+    let Ok(listing) = store.list() else {
+        return false;
+    };
+    if !listing.temporaries.is_empty() {
+        return false;
+    }
+    for entry in &listing.finals {
+        let Some(unit_instance) = entry.unit_instance.as_deref() else {
+            return false;
+        };
+        if unit_instance == target_unit {
+            return false;
+        }
+        let Ok(record) = &entry.outcome else {
+            return false;
+        };
+        if record.unit_instance != unit_instance {
+            return false;
+        }
+        let Some(seat) = config
+            .seats
+            .iter()
+            .find(|seat| seat.system_seat == record.system_seat)
+        else {
+            return false;
+        };
+        if config
+            .unit_for_system_seat(&seat.system_seat)
+            .ok()
+            .as_deref()
+            != Some(unit_instance)
+        {
+            return false;
+        }
+        // A record owned by another configured Seat is attributed to that
+        // Seat's own isolation (reconciliation retains it, and that Seat is
+        // skipped by quarantined_seats). It must not spread isolation to an
+        // independently proven candidate, whether it is a fresh peer record
+        // or an older located residue. Same-domain, unknown-owner or
+        // unresolvable-domain records still keep the candidate closed.
+        let Some(target_domain) = target_domain else {
+            return false;
+        };
+        let Some(domain) = resolve_domain(&seat.card) else {
+            return false;
+        };
+        if domain == target_domain {
+            return false;
+        }
+    }
+    true
+}
+
+/// Independently read the current-authority facts for a unit instance with no
+/// final startup record (C-R6-E empty initial state). Every obligation comes
+/// from its authority: systemd manager, logind owner/session directory,
+/// kernel device/DRM endpoint and the reconciled record directory. Missing or
+/// unreadable authority keeps the obligation unproven.
+#[allow(clippy::too_many_arguments)]
+fn production_initial_state(
+    config: &DeploymentConfig,
+    systemd: &dyn SystemdManager,
+    logind_address: Option<&str>,
+    owner: &str,
+    deployment_seat: &DeploymentSeat,
+    unit_instance: &str,
+    service_generation: u64,
+    store: &TrustedStartupStore,
+    kernel: &dyn KernelDeviceReadback,
+) -> InitialStateEvidence {
+    let mut start_job_quiescent = false;
+    let mut live_units = Vec::new();
+    if systemd.systemd_version(None).is_ok() {
+        if let Ok((units, quiescent)) = collect_unit_live_state(systemd, unit_instance) {
+            live_units = units;
+            start_job_quiescent = quiescent;
+        }
+    }
+    let old_session = pre_start_residual_lookup(
+        config,
+        logind_address,
+        owner,
+        config.service_uid,
+        &deployment_seat.system_seat,
+    );
+    let control_request_absent = production_control_request_absent(
+        config,
+        logind_address,
+        owner,
+        &deployment_seat.system_seat,
+    );
+    InitialStateEvidence {
+        live_units,
+        start_job_quiescent,
+        old_session,
+        control_request_absent,
+        device_shares_settled: kernel
+            .device_shares_settled(&deployment_seat.card, config.service_uid),
+        copies_settled: kernel.copies_settled(&deployment_seat.card, config.service_uid),
+        scanout: kernel.scanout(&deployment_seat.card),
+        records_reconciled_empty: record_directory_reconciled_empty(
+            config,
+            store,
+            unit_instance,
+            service_generation,
+        ),
+    }
+}
+
+/// Production rescue authority bound to the current service generation: the
+/// release-declared rescue entry (peer UID, executable and live maintainer
+/// service instance), the current old-scan record, and one-shot consumption
+/// through the existing reconciliation classifier.
+struct ProductionRescueAuthority {
+    config: Arc<DeploymentConfig>,
+    systemd: Arc<dyn SystemdManager>,
+    store: Arc<TrustedStartupStore>,
+    logind_address: Option<String>,
+    service_generation: u64,
+}
+
+impl RescueAuthority for ProductionRescueAuthority {
+    fn authenticate_peer(&self, peer: &PeerCredentials) -> bool {
+        if peer.uid != self.config.rescue_signer_uid || peer.pid == 0 {
+            return false;
+        }
+        let Ok(Some(snapshot)) = self
+            .systemd
+            .unit_snapshot(None, &self.config.rescue_service_unit)
+        else {
+            return false;
+        };
+        if snapshot.load_state != "loaded"
+            || snapshot.active_state != "active"
+            || snapshot.main_pid != Some(peer.pid)
+        {
+            return false;
+        }
+        let Some(exec_start) = snapshot.exec_start.as_ref() else {
+            return false;
+        };
+        if exec_start.len() != 1
+            || exec_start[0].path != self.config.rescue_entry_executable.to_string_lossy()
+        {
+            return false;
+        }
+        if snapshot.main_pid_start_time.is_none()
+            || snapshot.main_pid_start_time != crate::proc::process_start_time(peer.pid)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn declared_signer(&self) -> &str {
+        &self.config.rescue_signer
+    }
+
+    fn target(&self, unit_instance: &str) -> Option<RescueTarget> {
+        let record = self.store.read(unit_instance).ok()??;
+        Some(RescueTarget {
+            boot_id: record.boot_id.clone(),
+            system_seat: record.system_seat.clone(),
+            unit_instance: record.unit_instance.clone(),
+            invocation_id: record.invocation_id.clone(),
+            service_generation: self.service_generation,
+            seat_probe_generation: record.seat_probe_generation,
+            expected_scan_ref: expected_scan_ref(&record),
+            expected_control_ref: expected_control_ref(&record),
+            evidence_key: self.config.rescue_evidence_key,
+        })
+    }
+
+    fn consume(
+        &self,
+        confirmation: &RescueConfirmation,
+        target: &RescueTarget,
+    ) -> RescueConsumeOutcome {
+        let Ok(Some(record)) = self.store.read(&target.unit_instance) else {
+            return RescueConsumeOutcome::Quarantined;
+        };
+        if record.boot_id != target.boot_id
+            || record.system_seat != target.system_seat
+            || record.unit_instance != target.unit_instance
+            || record.invocation_id != target.invocation_id
+            || record.seat_probe_generation != target.seat_probe_generation
+            || !confirmation.matches_old_scan_with_key(&record, &self.config.rescue_evidence_key)
+        {
+            return RescueConsumeOutcome::Quarantined;
+        }
+        let mut evidence = production_reconcile_evidence(
+            &record,
+            &self.config,
+            self.systemd.as_ref(),
+            self.logind_address.as_deref(),
+            &self.store,
+            LocalReconcileFacts::default(),
+        );
+        evidence.rescue = Some(confirmation.clone());
+        let decision = reconcile_startup_record(&record, &evidence);
+        if decision.delete_record
+            && matches!(self.store.delete(&record.unit_instance), Ok(true))
+            && matches!(self.store.read(&record.unit_instance), Ok(None))
+        {
+            RescueConsumeOutcome::Released
+        } else {
+            RescueConsumeOutcome::Quarantined
+        }
+    }
 }
 
 /// Verify at protected handoff time that the current systemd manager still
@@ -875,6 +1390,7 @@ fn production_reconcile_evidence(
         copies_settled,
         scanout,
         rescue: None,
+        rescue_evidence_key: Some(config.rescue_evidence_key),
     }
 }
 
@@ -896,6 +1412,18 @@ fn start_supervised_unit_anchor(
     residual: &ResidualLookup<'_>,
     initial_state: &dyn Fn() -> InitialStateEvidence,
 ) -> Result<(AnchorGuard, Arc<Mutex<TrustedStartupRecord>>), String> {
+    let reconcile_evidence = |record: &TrustedStartupRecord| {
+        production_reconcile_evidence(
+            record,
+            config,
+            systemd.as_ref(),
+            logind_address,
+            store
+                .expect("test wrapper requires a trusted startup store")
+                .as_ref(),
+            LocalReconcileFacts::default(),
+        )
+    };
     start_supervised_unit_anchor_inner(
         config,
         config_path,
@@ -911,6 +1439,7 @@ fn start_supervised_unit_anchor(
         bus_id,
         residual,
         initial_state,
+        &reconcile_evidence,
         None,
     )
 }
@@ -1206,23 +1735,16 @@ fn start_supervised_unit_anchor_inner(
     bus_id: &str,
     residual: &ResidualLookup<'_>,
     initial_state: &dyn Fn() -> InitialStateEvidence,
+    reconcile_evidence: &dyn Fn(&TrustedStartupRecord) -> ReconcileEvidence,
     permit: Option<&ReconcilePermit>,
 ) -> Result<(AnchorGuard, Arc<Mutex<TrustedStartupRecord>>), String> {
     let unit_instance = config
         .unit_for_system_seat(&deployment_seat.system_seat)
         .map_err(|err| err.to_string())?;
     let template_unit = config.template_unit_name().map_err(|err| err.to_string())?;
-    let mut reconciled_clean = false;
     if let Some(store) = store {
         if let Some(existing) = store.read(&unit_instance).map_err(|err| err.to_string())? {
-            let evidence = production_reconcile_evidence(
-                &existing,
-                config,
-                systemd.as_ref(),
-                logind_address,
-                store,
-                LocalReconcileFacts::default(),
-            );
+            let evidence = reconcile_evidence(&existing);
             let mut decision = reconcile_startup_record(&existing, &evidence);
             if let Some(session_id) = decision.may_close_session.clone() {
                 if production_close_original_session(
@@ -1234,14 +1756,7 @@ fn start_supervised_unit_anchor_inner(
                     logind_address,
                     Some(registry),
                 ) {
-                    let after_close = production_reconcile_evidence(
-                        &existing,
-                        config,
-                        systemd.as_ref(),
-                        logind_address,
-                        store,
-                        LocalReconcileFacts::default(),
-                    );
+                    let after_close = reconcile_evidence(&existing);
                     decision = reconcile_startup_record(&existing, &after_close);
                 } else {
                     decision.delete_record = false;
@@ -1262,7 +1777,6 @@ fn start_supervised_unit_anchor_inner(
                         "unit instance {unit_instance} record remained after reconciliation"
                     ));
                 }
-                reconciled_clean = true;
             } else {
                 return Err(format!(
                     "unit instance {unit_instance} still has an unsettled trusted record; keep it isolated"
@@ -1270,29 +1784,24 @@ fn start_supervised_unit_anchor_inner(
             }
         }
     }
-    if !reconciled_clean {
-        if let Some(permit) = permit {
-            if permit.unit_instance != unit_instance {
-                return Err(format!(
-                    "reconciliation permit is for {} instead of {unit_instance}",
-                    permit.unit_instance
-                ));
-            }
-            if store.is_some_and(|store| !matches!(store.read(&unit_instance), Ok(None))) {
-                return Err(format!(
-                    "reconciliation permit for {unit_instance} is no longer backed by an absent final record"
-                ));
-            }
-            reconciled_clean = true;
-        }
-    }
-    if !reconciled_clean {
-        let evidence = initial_state();
-        if !no_record_initial_state_proven(&evidence) {
+    if let Some(permit) = permit {
+        if permit.unit_instance != unit_instance {
             return Err(format!(
-                "unit instance {unit_instance} has no final record and the empty initial state is not independently proven; keep isolated"
+                "reconciliation permit is for {} instead of {unit_instance}",
+                permit.unit_instance
             ));
         }
+        if store.is_some_and(|store| !matches!(store.read(&unit_instance), Ok(None))) {
+            return Err(format!(
+                "reconciliation permit for {unit_instance} is no longer backed by an absent final record"
+            ));
+        }
+    }
+    let evidence = initial_state();
+    if !no_record_initial_state_proven(&evidence) {
+        return Err(format!(
+            "unit instance {unit_instance} has no final record and the empty initial state is not independently proven; keep isolated"
+        ));
     }
     let installed = match systemd.template_installation(None, &template_unit) {
         Ok(Some(installed)) => installed,
@@ -1551,6 +2060,7 @@ fn start_supervised_unit_anchor_inner(
             copies_settled: false,
             scanout: ScanoutSettlement::Unproven,
             rescue: None,
+            rescue_evidence_key: None,
         };
         match classify_unknown_start_unit(
             &pre_record,
@@ -1691,6 +2201,244 @@ fn start_supervised_unit_anchor_inner(
     Ok((guard, record))
 }
 
+/// Publishes the current generation's ready document at the per-Seat
+/// admission boundary.
+struct ReadyPublisher {
+    path: PathBuf,
+    service_generation: u64,
+    #[cfg(test)]
+    simulate_final_sync_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    simulate_restore_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    simulate_invalidation_failure: std::sync::atomic::AtomicBool,
+}
+
+impl ReadyPublisher {
+    fn prepare(&self, seats: &[String]) -> Result<PreparedReadyFile, String> {
+        let state = ReadyState::new(
+            self.service_generation,
+            ReadyInput::Disabled,
+            ReadyGreeter::Unavailable,
+            seats.to_vec(),
+            seats.len() as u64,
+        )
+        .map_err(|err| err.to_string())?;
+        prepare_ready_file(&self.path, &state).map_err(|err| err.to_string())
+    }
+
+    fn prepare_for_admission(&self, seats: &[String]) -> Result<PreparedReadyFile, String> {
+        let prepared = self.prepare(seats)?;
+        if let Err(err) = prepared.preflight_final_directory_sync() {
+            prepared.abort();
+            return Err(err.to_string());
+        }
+        Ok(prepared)
+    }
+
+    fn commit_prepared(&self, prepared: PreparedReadyFile) -> Result<CommittedReadyFile, String> {
+        #[cfg(test)]
+        if self
+            .simulate_final_sync_failure
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let result = if self
+                .simulate_restore_failure
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if self
+                    .simulate_invalidation_failure
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    prepared.commit_simulating_dir_sync_restore_and_invalidation_failure()
+                } else {
+                    prepared.commit_simulating_dir_sync_and_restore_failure()
+                }
+            } else {
+                prepared.commit_simulating_dir_sync_failure()
+            };
+            return result.map_err(|err| err.to_string());
+        }
+        prepared.commit_transaction().map_err(|err| err.to_string())
+    }
+
+    fn publish(&self, seats: &[String]) -> Result<(), String> {
+        self.prepare_for_admission(seats)
+            .and_then(|prepared| self.commit_prepared(prepared))
+            .and_then(|committed| committed.confirm().map_err(|err| err.to_string()))
+    }
+}
+
+#[derive(Debug)]
+struct SeatAdmissionError {
+    name: String,
+    message: String,
+    ready_publication: bool,
+}
+
+/// Commit the candidate-ready document BEFORE admission while a provisional
+/// marker keeps formal readback on the previous healthy document. A real
+/// final-write failure therefore happens before any record registration,
+/// StartUnit, or login exists for the candidate; a later activation failure
+/// or recovery failure restores or masks the candidate through that marker.
+fn admit_with_ready_publication<G, R>(
+    publisher: Option<&ReadyPublisher>,
+    active_seats: &mut Vec<String>,
+    candidate: &str,
+    admit: impl FnOnce() -> Result<G, (String, String)>,
+    seat_active: impl Fn(&G) -> bool,
+    activate: impl FnOnce(&mut G) -> Result<R, (String, String)>,
+    rollback: impl FnOnce(G),
+) -> Result<(R, bool), SeatAdmissionError> {
+    let committed = match publisher {
+        Some(publisher) => {
+            let mut seats = active_seats.clone();
+            seats.push(candidate.to_string());
+            let prepared = match publisher.prepare_for_admission(&seats) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    return Err(SeatAdmissionError {
+                        name: candidate.to_string(),
+                        message: format!("ready file refused before admission: {err}"),
+                        ready_publication: true,
+                    });
+                }
+            };
+            match publisher.commit_prepared(prepared) {
+                Ok(committed) => Some(committed),
+                Err(err) => {
+                    return Err(SeatAdmissionError {
+                        name: candidate.to_string(),
+                        message: format!("ready file refused before admission: {err}"),
+                        ready_publication: true,
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+    let mut guard = match admit() {
+        Ok(guard) => guard,
+        Err((name, err)) => {
+            if let Some(committed) = committed {
+                if let Err(rollback_err) = committed.rollback() {
+                    return Err(SeatAdmissionError {
+                        name,
+                        message: format!(
+                            "{err}; ready file rollback after admission failure: {rollback_err}"
+                        ),
+                        ready_publication: true,
+                    });
+                }
+                return Err(SeatAdmissionError {
+                    name,
+                    message: err,
+                    ready_publication: false,
+                });
+            }
+            return Err(SeatAdmissionError {
+                name,
+                message: err,
+                ready_publication: false,
+            });
+        }
+    };
+    let active = seat_active(&guard);
+    let mut committed = committed;
+    if let (Some(publisher), false) = (publisher, active) {
+        if let Some(file) = committed.take() {
+            if let Err(err) = file.rollback() {
+                rollback(guard);
+                return Err(SeatAdmissionError {
+                    name: candidate.to_string(),
+                    message: format!("ready file rollback for inactive Seat: {err}"),
+                    ready_publication: true,
+                });
+            }
+        }
+        if let Err(err) = publisher.publish(active_seats) {
+            rollback(guard);
+            return Err(SeatAdmissionError {
+                name: candidate.to_string(),
+                message: format!("ready file refused for inactive Seat: {err}"),
+                ready_publication: true,
+            });
+        }
+    }
+    let result = match activate(&mut guard) {
+        Ok(result) => result,
+        Err((name, err)) => {
+            if let Some(committed) = committed {
+                if let Err(rollback_err) = committed.rollback() {
+                    rollback(guard);
+                    return Err(SeatAdmissionError {
+                        name,
+                        message: format!(
+                            "{err}; ready file rollback after activation failure: {rollback_err}"
+                        ),
+                        ready_publication: true,
+                    });
+                }
+            }
+            rollback(guard);
+            return Err(SeatAdmissionError {
+                name,
+                message: err,
+                ready_publication: false,
+            });
+        }
+    };
+    let mut pending = false;
+    if let Some(committed) = committed {
+        if committed.confirm().is_err() {
+            pending = true;
+        }
+    }
+    if active {
+        active_seats.push(candidate.to_string());
+    }
+    Ok((result, pending))
+}
+
+fn retry_pending_ready_publication(
+    publisher: Option<&ReadyPublisher>,
+    active_seats: &[String],
+    pending: &mut bool,
+) {
+    if !*pending {
+        return;
+    }
+    let Some(publisher) = publisher else {
+        *pending = false;
+        return;
+    };
+    if publisher.publish(active_seats).is_ok() {
+        *pending = false;
+    }
+}
+
+/// A legal startup with no admitted Seat still publishes the current
+/// generation's empty ready document. It does not clear startup residue or
+/// prove login readiness; a real write failure keeps readiness pending.
+fn publish_empty_ready_if_no_active_seats(
+    publisher: Option<&ReadyPublisher>,
+    active_seats: &[String],
+    pending: &mut bool,
+) {
+    if !active_seats.is_empty() {
+        return;
+    }
+    let Some(publisher) = publisher else {
+        return;
+    };
+    if let Err(err) = publisher.publish(active_seats) {
+        eprintln!("seatloomd: ready file unavailable for the current empty seat set: {err}");
+        *pending = true;
+    } else {
+        *pending = false;
+    }
+}
+
 /// Run the formal managed deployment. Missing or invalid release values fail
 /// closed before any Seat is exposed; a single Seat failure never prevents an
 /// independently proven Seat from starting.
@@ -1738,6 +2486,17 @@ pub fn run_managed_daemon(
             channel_parent.display()
         ));
     }
+    let rescue_channel_parent = config
+        .rescue_channel_path
+        .parent()
+        .ok_or_else(|| "unconfigured: protected rescue channel path has no parent".to_string())?;
+    if !rescue_channel_parent.exists() {
+        return Err(format!(
+            "unconfigured: protected rescue channel directory {} is missing",
+            rescue_channel_parent.display()
+        ));
+    }
+    let service_generation = current_service_generation();
     let call_timeout = Duration::from_millis(config.take_control_timeout_ms);
     let store = Arc::new(
         TrustedStartupStore::open_production(config.service_uid)
@@ -1855,57 +2614,56 @@ pub fn run_managed_daemon(
         registry.clone(),
     )
     .map_err(|err| format!("protected anchor channel unavailable: {err}"))?;
+    let rescue_gate = Arc::new(Mutex::new(
+        RescueGate::new(config.rescue_replay_window_ms)
+            .map_err(|err| format!("unconfigured: {err}"))?,
+    ));
+    let rescue_authority: Arc<dyn RescueAuthority> = Arc::new(ProductionRescueAuthority {
+        config: Arc::new(config.clone()),
+        systemd: systemd.clone(),
+        store: store.clone(),
+        logind_address: logind_address.clone(),
+        service_generation,
+    });
+    let rescue_clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(monotonic_ns);
+    let mut rescue_channel = RescueChannel::bind(
+        &config.rescue_channel_path,
+        config.rescue_channel_mode,
+        rescue_gate,
+        rescue_authority,
+        rescue_clock,
+    )
+    .map_err(|err| format!("protected rescue channel unavailable: {err}"))?;
 
     let clock = Arc::new(SystemClock);
     let total_seats = config.seats.len();
-    let mut opened: Vec<OpenedSeat> = Vec::new();
-    // The configured seats are candidates only: the current logind authority
-    // must list the SystemSeat before an anchor is spawned for it.
-    for (index, deployment_seat) in config.seats.iter().enumerate() {
-        let seat_id = index as u64 + 1;
-        if quarantined_seats.contains(&deployment_seat.system_seat) {
-            eprintln!(
-                "seatloomd: seat {} is isolated by an unsettled trusted startup record",
-                deployment_seat.logical_seat
-            );
-            continue;
-        }
-        match open_managed_seat(
-            &config,
-            config_path,
-            &registry,
-            &store,
-            &systemd,
-            logind_address.as_deref(),
-            index,
-            deployment_seat,
-            seat_id,
-            Some(&permits),
-        ) {
-            Ok(seat) => opened.push(seat),
-            Err((name, err)) => {
-                eprintln!("seatloomd: seat {name}: {err}");
-            }
-        }
+    let mut supervisor = SeatSupervisor::new(control_socket.clone(), authority_uid);
+    if let Err(err) = supervisor.start_public_control() {
+        drop(channel);
+        rescue_channel.stop();
+        supervisor.stop();
+        return Err(format!("public control endpoint failed: {err}"));
     }
-
-    let mut shared_inputs = opened
-        .iter()
-        .map(|seat| (seat.seat_id, seat.domain.clone()))
-        .collect::<Vec<_>>();
-    // A quarantined Seat still belongs to its verified DRM control domain.
-    // A later candidate sharing that domain must not be treated as independent
-    // just because the quarantined Seat never reached an opened runtime.
+    let ready_publisher = ready_file.as_ref().map(|path| ReadyPublisher {
+        path: path.clone(),
+        service_generation,
+        #[cfg(test)]
+        simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+    });
+    if let Some(path) = ready_file.as_deref() {
+        let _ = remove_leftover_temporaries(path);
+    }
+    let mut shared_inputs = Vec::new();
     for (index, seat) in config.seats.iter().enumerate() {
-        if quarantined_seats.contains(&seat.system_seat) {
-            if let Ok(node) = crate::managed_session::DeviceNode::from_card_path(&seat.card) {
-                shared_inputs.push((index as u64 + 1, node.control_domain()));
-            }
+        if let Ok(node) = crate::managed_session::DeviceNode::from_card_path(&seat.card) {
+            shared_inputs.push((index as u64 + 1, node.control_domain()));
         }
     }
     let shared = shared_control_domains(&shared_inputs);
-
-    let mut supervisor = SeatSupervisor::new(control_socket.clone(), authority_uid);
     let context = ManagedRuntimeContext {
         config: &config,
         config_path,
@@ -1920,34 +2678,90 @@ pub fn run_managed_daemon(
         clock: &clock,
     };
     let mut running: Vec<RunningSeat> = Vec::new();
-    for seat in opened {
-        let quarantined = shared.contains(&seat.seat_id);
-        match start_managed_seat(&context, &mut supervisor, seat, quarantined) {
-            Ok(running_seat) => running.push(running_seat),
-            Err((name, err)) => eprintln!("seatloomd: seat {name}: {err}"),
+    let mut active_ready_seats: Vec<String> = Vec::new();
+    let mut ready_publication_pending = false;
+    // The configured seats are candidates only: the current logind authority
+    // must list the SystemSeat and the ready document must be preparable
+    // before an anchor is spawned or a unit is started for the Seat.
+    for (index, deployment_seat) in config.seats.iter().enumerate() {
+        let seat_id = index as u64 + 1;
+        if quarantined_seats.contains(&deployment_seat.system_seat) {
+            eprintln!(
+                "seatloomd: seat {} is isolated by an unsettled trusted startup record",
+                deployment_seat.logical_seat
+            );
+            continue;
         }
-    }
-
-    if let Err(err) = supervisor.start_public_control() {
-        drop(channel);
-        for seat in &mut running {
-            seat.close();
-        }
-        supervisor.stop();
-        return Err(format!("public control endpoint failed: {err}"));
-    }
-    if let Some(path) = ready_file {
-        // Endpoints and proven managed sessions are up, but this narrowed
-        // entry has no trusted input production path, so it must not report a
-        // Greeter as ready (C-R6/C-71 remain D/U gaps).
-        let _ = std::fs::write(
-            path,
-            format!(
-                "ready\ninput=disabled\ngreeter=unavailable\nseats={}\nmanaged-sessions=proven\n",
-                supervisor.seats().count()
-            ),
+        let quarantined = shared.contains(&seat_id);
+        let candidate = deployment_seat.logical_seat.clone();
+        let outcome = admit_with_ready_publication(
+            ready_publisher.as_ref(),
+            &mut active_ready_seats,
+            &candidate,
+            || {
+                open_managed_seat(
+                    &config,
+                    config_path,
+                    &registry,
+                    &store,
+                    &systemd,
+                    logind_address.as_deref(),
+                    index,
+                    deployment_seat,
+                    seat_id,
+                    service_generation,
+                    Some(&permits),
+                )
+            },
+            |seat| {
+                seat.session
+                    .lock()
+                    .expect("managed session")
+                    .is_device_active()
+            },
+            |opened| {
+                let runtime = start_managed_seat(&context, opened, quarantined)?;
+                let anchor = opened.anchor.take().ok_or_else(|| {
+                    (candidate.clone(), "opened seat lost its anchor".to_string())
+                })?;
+                let session = opened.session.clone();
+                supervisor.add(runtime);
+                Ok(RunningSeat {
+                    session,
+                    anchor: Some(anchor),
+                })
+            },
+            |opened| {
+                abort_opened_seat(
+                    &config,
+                    &store,
+                    systemd.as_ref(),
+                    logind_address.as_deref(),
+                    &registry,
+                    opened,
+                )
+            },
         );
+        match outcome {
+            Ok((running_seat, pending)) => {
+                if pending {
+                    ready_publication_pending = true;
+                }
+                running.push(running_seat);
+            }
+            Err(err) => {
+                if err.ready_publication {
+                    ready_publication_pending = true;
+                }
+                eprintln!("seatloomd: seat {}: {}", err.name, err.message);
+            }
+        }
     }
+    publish_empty_ready_if_no_active_seats(
+        ready_publisher.as_ref(),
+        &active_ready_seats,
+        &mut ready_publication_pending,
+    );
     println!(
         "seatloomd: managed deployment ready seats={}",
         supervisor.seats().count()
@@ -1960,9 +2774,15 @@ pub fn run_managed_daemon(
         }
     }
     while !STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        retry_pending_ready_publication(
+            ready_publisher.as_ref(),
+            &active_ready_seats,
+            &mut ready_publication_pending,
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(channel);
+    rescue_channel.stop();
     for seat in &mut running {
         seat.close();
     }
@@ -2092,6 +2912,67 @@ fn cleanup_failed_attempt(
     );
 }
 
+/// Roll back an opened but not yet activated Seat after a final ready commit
+/// failure. The Session is closed, the anchor is stopped and its paired PAM
+/// close is waited for, then the new startup record is reconciled and deleted
+/// under the current authority before the admission is refused.
+#[allow(clippy::too_many_arguments)]
+fn abort_opened_seat(
+    config: &DeploymentConfig,
+    store: &TrustedStartupStore,
+    systemd: &dyn SystemdManager,
+    logind_address: Option<&str>,
+    registry: &Arc<Mutex<StartupRegistry>>,
+    seat: OpenedSeat,
+) {
+    let OpenedSeat {
+        session,
+        anchor,
+        duplicate_fd,
+        record,
+        ..
+    } = seat;
+    let last = record.lock().expect("trusted record").clone();
+    session.lock().expect("managed session").close();
+    drop(duplicate_fd);
+    drop(session);
+    drop(anchor);
+    let local = LocalReconcileFacts {
+        device_shares_settled: Some(true),
+        copies_settled: Some(true),
+        scanout: Some(ScanoutSettlement::Stopped),
+    };
+    let deadline = Instant::now() + Duration::from_millis(config.session_start_timeout_ms.max(100));
+    loop {
+        let evidence =
+            production_reconcile_evidence(&last, config, systemd, logind_address, store, local);
+        if reconcile_startup_record(&last, &evidence).delete_record
+            && wait_for_paired_close(registry, &last, Duration::from_millis(20))
+        {
+            let _ = finalize_trusted_record(
+                config,
+                store,
+                systemd,
+                logind_address,
+                registry,
+                &last,
+                local,
+            );
+            if matches!(store.read(&last.unit_instance), Ok(None)) {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "seatloomd: aborted admission record {} could not be reconciled and remains isolated",
+                last.unit_instance
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Resolve the configured candidates against the current logind `ListSeats`,
 /// start the static per-seat unit instance, and prove one managed device
 /// session for one deployment Seat.
@@ -2106,6 +2987,7 @@ fn open_managed_seat(
     index: usize,
     deployment_seat: &DeploymentSeat,
     seat_id: u64,
+    service_generation: u64,
     permits: Option<&ReconcilePermits>,
 ) -> Result<OpenedSeat, (String, String)> {
     let name = deployment_seat.logical_seat.clone();
@@ -2147,7 +3029,7 @@ fn open_managed_seat(
         registry,
         deployment_seat,
         seat_id,
-        1,
+        service_generation,
         1,
         &owner,
         &bus_id,
@@ -2155,28 +3037,27 @@ fn open_managed_seat(
             pre_start_residual_lookup(config, address, owner, uid, seat)
         },
         &|| {
-            let (live_units, start_job_quiescent) =
-                collect_unit_live_state(systemd.as_ref(), &initial_unit)
-                    .unwrap_or((Vec::new(), false));
-            let old_session = pre_start_residual_lookup(
+            production_initial_state(
                 config,
+                systemd.as_ref(),
                 logind_address,
                 &owner,
-                config.service_uid,
-                &deployment_seat.system_seat,
-            );
-            // Production has no readback for an old control request,
-            // unsettled device shares, copies or scanout without a record;
-            // those obligations stay unproven and fail closed.
-            InitialStateEvidence {
-                live_units,
-                start_job_quiescent,
-                old_session,
-                control_request_absent: None,
-                device_shares_settled: false,
-                copies_settled: false,
-                scanout: ScanoutSettlement::Unproven,
-            }
+                deployment_seat,
+                &initial_unit,
+                service_generation,
+                store,
+                &ProductionKernelReadback,
+            )
+        },
+        &|record| {
+            production_reconcile_evidence(
+                record,
+                config,
+                systemd.as_ref(),
+                logind_address,
+                store.as_ref(),
+                LocalReconcileFacts::default(),
+            )
         },
         permit.as_ref(),
     )
@@ -2292,9 +3173,10 @@ fn open_managed_seat(
         deployment_index: index,
         seat_id,
         session,
-        anchor,
+        anchor: Some(anchor),
         duplicate_fd: Some(duplicate_fd),
         domain,
+        record: record.clone(),
     })
 }
 
@@ -2313,14 +3195,15 @@ fn shared_control_domains(domains: &[(u64, String)]) -> BTreeSet<u64> {
         .collect()
 }
 
-/// Build and register one managed Seat runtime from a proven `OpenedSeat`.
+/// Build one managed Seat runtime from a proven `OpenedSeat` without
+/// registering it in the supervisor yet. The caller adds it only after the
+/// ready commit succeeds, so a commit failure cannot open its login surface.
 #[allow(clippy::too_many_arguments)]
 fn start_managed_seat(
     ctx: &ManagedRuntimeContext,
-    supervisor: &mut SeatSupervisor,
-    seat: OpenedSeat,
+    seat: &mut OpenedSeat,
     quarantined: bool,
-) -> Result<RunningSeat, (String, String)> {
+) -> Result<SeatRuntime, (String, String)> {
     let deployment_seat = &ctx.config.seats[seat.deployment_index];
     if quarantined {
         eprintln!(
@@ -2333,7 +3216,7 @@ fn start_managed_seat(
     let backend: Box<dyn seatloom_core::PresentationBackend> = if quarantined {
         Box::new(HeadlessBackend::new(ctx.clock.clone()))
     } else {
-        let duplicate_fd = seat.duplicate_fd.expect("proven fd");
+        let duplicate_fd = seat.duplicate_fd.take().expect("proven fd");
         let device = match DrmKmsDevice::open_with_device(
             SeatDevice::owned(duplicate_fd),
             deployment_seat.card.clone(),
@@ -2453,11 +3336,7 @@ fn start_managed_seat(
             deployment_seat.system_seat.clone(),
         ));
     }
-    supervisor.add(runtime);
-    Ok(RunningSeat {
-        session: seat.session,
-        anchor: Some(seat.anchor),
-    })
+    Ok(runtime)
 }
 
 /// Verify the protected human-login entry as an executable file owned by root
@@ -2605,6 +3484,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     struct FakeSystemd {
@@ -2613,6 +3493,8 @@ mod tests {
         start_results: Mutex<VecDeque<Result<String, StartUnitError>>>,
         starts: Mutex<Vec<String>>,
         installed_template: Mutex<Option<Result<Option<crate::anchor::InstalledTemplate>, String>>>,
+        list_units_error: AtomicBool,
+        omit_listed_rows: AtomicBool,
     }
 
     impl FakeSystemd {
@@ -2623,6 +3505,8 @@ mod tests {
                 start_results: Mutex::new(VecDeque::new()),
                 starts: Mutex::new(Vec::new()),
                 installed_template: Mutex::new(None),
+                list_units_error: AtomicBool::new(false),
+                omit_listed_rows: AtomicBool::new(false),
             }
         }
 
@@ -2658,6 +3542,14 @@ mod tests {
 
         fn starts(&self) -> Vec<String> {
             self.starts.lock().expect("starts").clone()
+        }
+
+        fn set_list_units_error(&self, error: bool) {
+            self.list_units_error.store(error, Ordering::SeqCst);
+        }
+
+        fn set_omit_listed_rows(&self, omit: bool) {
+            self.omit_listed_rows.store(omit, Ordering::SeqCst);
         }
     }
 
@@ -2698,16 +3590,27 @@ mod tests {
             _owner: Option<&str>,
             unit: &str,
         ) -> Result<Option<UnitSnapshot>, String> {
-            Ok(self
+            let snapshot = self
                 .snapshots
                 .lock()
                 .expect("snapshots")
                 .get(unit)
                 .cloned()
-                .flatten())
+                .flatten();
+            let Some(snapshot) = snapshot else {
+                return Ok(None);
+            };
+            let listed = self.list_units(None)?;
+            crate::anchor::unit_snapshot_with_listed_state(snapshot, listed).map(Some)
         }
 
         fn list_units(&self, _owner: Option<&str>) -> Result<Vec<UnitSnapshot>, String> {
+            if self.list_units_error.load(Ordering::SeqCst) {
+                return Err("fake ListUnits readback failed".to_string());
+            }
+            if self.omit_listed_rows.load(Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
             Ok(self
                 .snapshots
                 .lock()
@@ -2754,6 +3657,7 @@ mod tests {
             device_shares_settled: true,
             copies_settled: true,
             scanout: ScanoutSettlement::Stopped,
+            records_reconciled_empty: true,
         }
     }
 
@@ -2946,6 +3850,7 @@ mod tests {
             copies_settled: true,
             scanout: ScanoutSettlement::Stopped,
             rescue: None,
+            rescue_evidence_key: None,
         }
     }
 
@@ -3134,6 +4039,15 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+        "rescue_signer": "luwe-rescue",
+        "rescue_signer_uid": 0,
+        "rescue_entry_executable": "/usr/libexec/seatloom-rescue",
+        "rescue_service_unit": "luwe-rescue.service",
+        "rescue_channel_path": "/run/seatloom/runtime/rescue.sock",
+        "rescue_channel_mode": 0o600,
+        "rescue_replay_window_ms": 2000,
+        "rescue_evidence_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "rescue_observation_key": "8f6a2f0cd6b2b42dc3a4a5c6d7e8f901a2b3c4d5e6f708192a3b4c5d6e7f8091",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,
@@ -3682,6 +4596,15 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+        "rescue_signer": "luwe-rescue",
+        "rescue_signer_uid": 0,
+        "rescue_entry_executable": "/usr/libexec/seatloom-rescue",
+        "rescue_service_unit": "luwe-rescue.service",
+        "rescue_channel_path": "/run/seatloom/runtime/rescue.sock",
+        "rescue_channel_mode": 0o600,
+        "rescue_replay_window_ms": 2000,
+        "rescue_evidence_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "rescue_observation_key": "8f6a2f0cd6b2b42dc3a4a5c6d7e8f901a2b3c4d5e6f708192a3b4c5d6e7f8091",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,
@@ -4019,6 +4942,20 @@ mod tests {
             "bus-1",
             &|_, _, _, _, _| SessionLookup::Missing,
             &|| unproven.clone(),
+            &|record| {
+                production_reconcile_evidence(
+                    record,
+                    &config,
+                    manager.as_ref(),
+                    None,
+                    &store,
+                    LocalReconcileFacts {
+                        device_shares_settled: None,
+                        copies_settled: None,
+                        scanout: None,
+                    },
+                )
+            },
             None,
         )
         .err()
@@ -4044,6 +4981,55 @@ mod tests {
             permits.consume(&target_unit).is_none(),
             "a reconciliation result must be consumed once"
         );
+        // The permit does not replace the post-reconciliation current-authority
+        // readback: an unknown obligation still refuses admission.
+        let residual_report = crate::anchor::ReconciliationReport {
+            deleted_records: vec![target_unit.clone()],
+            ..crate::anchor::ReconciliationReport::default()
+        };
+        let residual_permits = ReconcilePermits::from_report(&residual_report);
+        let residual_permit = residual_permits
+            .consume(&target_unit)
+            .expect("residual permit");
+        let residual_error = start_supervised_unit_anchor_inner(
+            &config,
+            Path::new("/etc/seatloom/deployment.json"),
+            &manager,
+            Some(&store),
+            Some("unix:path=/nonexistent/seatloom-start-test.sock"),
+            &registry,
+            &config.seats[0],
+            1,
+            1,
+            1,
+            ":1.42",
+            "bus-1",
+            &|_, _, _, _, _| SessionLookup::Missing,
+            &|| unproven.clone(),
+            &|record| {
+                production_reconcile_evidence(
+                    record,
+                    &config,
+                    manager.as_ref(),
+                    None,
+                    &store,
+                    LocalReconcileFacts {
+                        device_shares_settled: None,
+                        copies_settled: None,
+                        scanout: None,
+                    },
+                )
+            },
+            Some(&residual_permit),
+        )
+        .err()
+        .expect("a residual post-reconciliation readback must refuse admission");
+        assert!(
+            residual_error.contains("empty initial state is not independently proven"),
+            "{residual_error}"
+        );
+        assert!(systemd.starts().is_empty());
+        assert!(store.read(&target_unit).expect("read").is_none());
         systemd.push_start(Err(StartUnitError::Rejected("masked".to_string())));
         let _ = start_supervised_unit_anchor_inner(
             &config,
@@ -4059,7 +5045,21 @@ mod tests {
             ":1.42",
             "bus-1",
             &|_, _, _, _, _| SessionLookup::Missing,
-            &|| unproven.clone(),
+            &proven_initial_state,
+            &|record| {
+                production_reconcile_evidence(
+                    record,
+                    &config,
+                    manager.as_ref(),
+                    None,
+                    &store,
+                    LocalReconcileFacts {
+                        device_shares_settled: None,
+                        copies_settled: None,
+                        scanout: None,
+                    },
+                )
+            },
             Some(&permit),
         )
         .err()
@@ -4084,6 +5084,20 @@ mod tests {
             "bus-1",
             &|_, _, _, _, _| SessionLookup::Missing,
             &|| unproven.clone(),
+            &|record| {
+                production_reconcile_evidence(
+                    record,
+                    &config,
+                    manager.as_ref(),
+                    None,
+                    &store,
+                    LocalReconcileFacts {
+                        device_shares_settled: None,
+                        copies_settled: None,
+                        scanout: None,
+                    },
+                )
+            },
             None,
         )
         .err()
@@ -4092,6 +5106,122 @@ mod tests {
             reused.contains("empty initial state is not independently proven"),
             "{reused}"
         );
+    }
+
+    #[test]
+    fn reconciled_record_deletion_still_requires_clean_current_authority() {
+        let (dir, store) = test_store();
+        let _ = dir;
+        let mut config = test_config();
+        config.session_start_timeout_ms = 30;
+        let systemd = Arc::new(FakeSystemd::new());
+        let manager: Arc<dyn SystemdManager> = systemd.clone();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("target unit");
+        let template_unit = config.template_unit_name().expect("template unit");
+        systemd.set_snapshot(
+            &template_unit,
+            Some(snapshot(&template_unit, "inactive", None, None, None)),
+        );
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_millis(100),
+        )));
+        let released_record = || {
+            let mut record = supervised_record(&target_unit, 10, 10, 11, 11);
+            record.stage = StartupStage::Started;
+            record.pam_allowed = false;
+            record.session_id = None;
+            record.session_path = None;
+            record.session_user = None;
+            record.session_seat = None;
+            record.session_class = None;
+            record.session_leader = None;
+            record.session_scope = None;
+            record.session_timestamp_monotonic = None;
+            record
+        };
+        let reconcile = |record: &TrustedStartupRecord| {
+            let mut evidence = supervised_evidence(
+                record,
+                &snapshot(&target_unit, "inactive", None, None, None),
+                false,
+                false,
+            );
+            evidence.live_units = Vec::new();
+            evidence.start_job_quiescent = true;
+            evidence.old_session = SessionLookup::Missing;
+            evidence.reverse_lookup_session = None;
+            evidence
+        };
+
+        store
+            .commit_and_read_back(&released_record())
+            .expect("seed record");
+        let mut residual = proven_initial_state();
+        residual.control_request_absent = None;
+        let error = start_supervised_unit_anchor_inner(
+            &config,
+            Path::new("/etc/seatloom/deployment.json"),
+            &manager,
+            Some(&store),
+            Some("unix:path=/nonexistent/seatloom-start-test.sock"),
+            &registry,
+            &config.seats[0],
+            1,
+            1,
+            1,
+            ":1.42",
+            "bus-1",
+            &|_, _, _, _, _| SessionLookup::Missing,
+            &|| residual.clone(),
+            &reconcile,
+            None,
+        )
+        .err()
+        .expect("residual current authority after reconciliation must refuse admission");
+        assert!(
+            error.contains("empty initial state is not independently proven"),
+            "{error}"
+        );
+        assert!(systemd.starts().is_empty());
+        assert!(
+            store.read(&target_unit).expect("read").is_none(),
+            "the reconciled old record is deleted, but no new record is committed"
+        );
+
+        store
+            .commit_and_read_back(&released_record())
+            .expect("seed record");
+        systemd.push_start(Err(StartUnitError::Rejected("masked".to_string())));
+        let error = start_supervised_unit_anchor_inner(
+            &config,
+            Path::new("/etc/seatloom/deployment.json"),
+            &manager,
+            Some(&store),
+            Some("unix:path=/nonexistent/seatloom-start-test.sock"),
+            &registry,
+            &config.seats[0],
+            1,
+            1,
+            1,
+            ":1.42",
+            "bus-1",
+            &|_, _, _, _, _| SessionLookup::Missing,
+            &proven_initial_state,
+            &reconcile,
+            None,
+        )
+        .err()
+        .expect("rejected StartUnit still returns an error");
+        assert!(!error.contains("empty initial state is not independently proven"));
+        assert_eq!(systemd.starts(), vec![target_unit.clone()]);
+        assert!(store.read(&target_unit).expect("read").is_none());
     }
 
     #[test]
@@ -4596,5 +5726,1641 @@ mod tests {
         ));
         let _ = anchor.kill();
         let _ = anchor.wait();
+    }
+    struct StubKernelReadback {
+        shares: bool,
+        copies: bool,
+        scanout: ScanoutSettlement,
+    }
+
+    impl KernelDeviceReadback for StubKernelReadback {
+        fn device_shares_settled(&self, _card: &Path, _service_uid: u32) -> bool {
+            self.shares
+        }
+
+        fn copies_settled(&self, _card: &Path, _service_uid: u32) -> bool {
+            self.copies
+        }
+
+        fn scanout(&self, _card: &Path) -> ScanoutSettlement {
+            self.scanout
+        }
+    }
+
+    #[test]
+    fn empty_initial_state_residuals_block_a_new_generation_until_directory_is_reconciled() {
+        let (_dir, store) = test_store();
+        let config = test_config();
+        let systemd = Arc::new(FakeSystemd::new());
+        let manager: Arc<dyn SystemdManager> = systemd.clone();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("configured unit instance");
+        let template_unit = config.template_unit_name().expect("template unit");
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_millis(100),
+        )));
+        systemd.set_installed_template(Some(default_installed_template(&template_unit)));
+        systemd.set_snapshot(
+            &template_unit,
+            Some(snapshot(&template_unit, "inactive", None, None, None)),
+        );
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+
+        let attempt = |evidence: InitialStateEvidence| {
+            start_supervised_unit_anchor(
+                &config,
+                Path::new("/etc/seatloom/deployment.json"),
+                &manager,
+                Some(&store),
+                Some("unix:path=/nonexistent/seatloom-empty-state.sock"),
+                &registry,
+                &config.seats[0],
+                1,
+                1,
+                1,
+                ":1.42",
+                "bus-1",
+                &|_, _, _, _, _| SessionLookup::Missing,
+                &|| evidence.clone(),
+            )
+        };
+
+        let old_session = LiveSession {
+            id: "c9".to_string(),
+            path: "/org/freedesktop/login1/session/c9".to_string(),
+            uid: config.service_uid,
+            seat: config.seats[0].system_seat.clone(),
+            class: "greeter".to_string(),
+            leader: 77,
+            scope: "session-c9.scope".to_string(),
+            timestamp_monotonic: 5,
+            newly_created_by_anchor: false,
+        };
+        let mut cases: Vec<(&str, InitialStateEvidence)> = Vec::new();
+        let mut evidence = proven_initial_state();
+        evidence.start_job_quiescent = false;
+        cases.push(("a pending start job", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.live_units.push(LiveUnitInstance {
+            unit: target_unit.clone(),
+            invocation_id: Some("inv-old".to_string()),
+            main_pid: Some(77),
+            main_pid_start_time: Some(5),
+            active: true,
+            job_pending: false,
+        });
+        cases.push(("a live unit", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.old_session = SessionLookup::Present(old_session);
+        cases.push(("an old Session", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.old_session = SessionLookup::Unknown;
+        cases.push(("an unreadable Session directory", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.control_request_absent = Some(false);
+        cases.push(("an old control request", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.control_request_absent = None;
+        cases.push(("an unreadable control authority", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.device_shares_settled = false;
+        cases.push(("an unsettled device share", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.copies_settled = false;
+        cases.push(("an unsettled device copy", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.scanout = ScanoutSettlement::Unproven;
+        cases.push(("an old scanout that cannot be proven stopped", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.scanout = ScanoutSettlement::SafeReplacement;
+        cases.push(("an old scanout awaiting rescue", evidence));
+        let mut evidence = proven_initial_state();
+        evidence.records_reconciled_empty = false;
+        cases.push(("a record directory not reconciled empty", evidence));
+
+        for (name, evidence) in cases {
+            let error = match attempt(evidence) {
+                Err(error) => error,
+                Ok(_) => panic!("{name} must keep the unit instance isolated"),
+            };
+            assert!(
+                error.contains("empty initial state is not independently proven"),
+                "{name}: {error}"
+            );
+            assert!(
+                systemd.starts().is_empty(),
+                "{name} must not request StartUnit"
+            );
+            assert!(
+                store.read(&target_unit).expect("read").is_none(),
+                "{name} must not commit a trusted record"
+            );
+        }
+
+        // Only the reconciled empty directory initial state reaches the new
+        // generation registration and StartUnit request.
+        systemd.push_start(Err(StartUnitError::Rejected("probe".to_string())));
+        let error = match attempt(proven_initial_state()) {
+            Err(error) => error,
+            Ok(_) => panic!("rejected StartUnit must fail"),
+        };
+        assert!(
+            !error.contains("empty initial state is not independently proven"),
+            "{error}"
+        );
+        assert_eq!(systemd.starts(), vec![target_unit.clone()]);
+        assert!(store.read(&target_unit).expect("read").is_none());
+
+        // The reconciled directory is empty again only after the failed
+        // attempt cleaned its pre-start record.
+        assert!(record_directory_reconciled_empty(
+            &config,
+            &store,
+            &target_unit,
+            1
+        ));
+        let record_path = store.directory().join(format!("{target_unit}.record"));
+        std::fs::write(&record_path, b"").expect("write empty record file");
+        assert!(
+            !record_directory_reconciled_empty(&config, &store, &target_unit, 1),
+            "an empty record file is not an empty reconciled directory"
+        );
+        std::fs::remove_file(&record_path).expect("remove record file");
+        std::fs::write(store.directory().join(".tmp-leftover"), b"partial")
+            .expect("write temporary");
+        assert!(!record_directory_reconciled_empty(
+            &config,
+            &store,
+            &target_unit,
+            1
+        ));
+        std::fs::remove_file(store.directory().join(".tmp-leftover")).expect("remove temp");
+        assert!(record_directory_reconciled_empty(
+            &config,
+            &store,
+            &target_unit,
+            1
+        ));
+    }
+
+    #[test]
+    fn production_initial_state_reads_kernel_obligations_and_rejects_record_residue() {
+        let (_dir, store) = test_store();
+        let config = test_config();
+        let systemd = FakeSystemd::new();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("configured unit instance");
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+        let clean_kernel = StubKernelReadback {
+            shares: true,
+            copies: true,
+            scanout: ScanoutSettlement::Stopped,
+        };
+        let logind_address = "unix:path=/nonexistent/seatloom-readback.sock";
+        let evidence = production_initial_state(
+            &config,
+            &systemd,
+            Some(logind_address),
+            ":1.42",
+            &config.seats[0],
+            &target_unit,
+            1,
+            &store,
+            &clean_kernel,
+        );
+        assert!(evidence.live_units.is_empty());
+        assert!(evidence.start_job_quiescent);
+        assert!(evidence.device_shares_settled);
+        assert!(evidence.copies_settled);
+        assert_eq!(evidence.scanout, ScanoutSettlement::Stopped);
+        assert!(evidence.records_reconciled_empty);
+        // An unreadable logind or system-bus authority stays unproven rather
+        // than defaulting to absent.
+        assert_eq!(evidence.old_session, SessionLookup::Unknown);
+        assert_eq!(evidence.control_request_absent, None);
+        assert!(!no_record_initial_state_proven(&evidence));
+
+        let residual_kernel = StubKernelReadback {
+            shares: false,
+            copies: false,
+            scanout: ScanoutSettlement::Unproven,
+        };
+        let residual = production_initial_state(
+            &config,
+            &systemd,
+            Some(logind_address),
+            ":1.42",
+            &config.seats[0],
+            &target_unit,
+            1,
+            &store,
+            &residual_kernel,
+        );
+        assert!(!residual.device_shares_settled);
+        assert!(!residual.copies_settled);
+        assert_eq!(residual.scanout, ScanoutSettlement::Unproven);
+        assert!(!no_record_initial_state_proven(&residual));
+
+        // The current systemd manager reports a live unit instance.
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(
+                &target_unit,
+                "active",
+                Some("inv-9"),
+                Some(77),
+                Some(5),
+            )),
+        );
+        let busy = production_initial_state(
+            &config,
+            &systemd,
+            Some(logind_address),
+            ":1.42",
+            &config.seats[0],
+            &target_unit,
+            1,
+            &store,
+            &clean_kernel,
+        );
+        assert!(!busy.live_units.is_empty());
+        assert!(!busy.start_job_quiescent);
+
+        // A leftover file in the protected record directory keeps the
+        // reconciled-empty obligation unproven.
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+        let record_path = store.directory().join(format!("{target_unit}.record"));
+        std::fs::write(&record_path, b"").expect("write empty record file");
+        let with_record = production_initial_state(
+            &config,
+            &systemd,
+            Some(logind_address),
+            ":1.42",
+            &config.seats[0],
+            &target_unit,
+            1,
+            &store,
+            &clean_kernel,
+        );
+        assert!(!with_record.records_reconciled_empty);
+        std::fs::remove_file(&record_path).expect("remove record file");
+    }
+
+    #[test]
+    fn systemd_262_inactive_unlisted_unit_allows_new_generation_while_job_or_readback_error_isolates(
+    ) {
+        let (_dir, store) = test_store();
+        let config = test_config();
+        let systemd = Arc::new(FakeSystemd::new());
+        let manager: Arc<dyn SystemdManager> = systemd.clone();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("configured unit instance");
+        let template_unit = config.template_unit_name().expect("template unit");
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_millis(100),
+        )));
+        systemd.set_installed_template(Some(default_installed_template(&template_unit)));
+        systemd.set_snapshot(
+            &template_unit,
+            Some(snapshot(&template_unit, "inactive", None, None, None)),
+        );
+        let mut idle = snapshot(&target_unit, "inactive", None, None, None);
+        idle.sub_state = "dead".to_string();
+        systemd.set_snapshot(&target_unit, Some(idle));
+        systemd.set_omit_listed_rows(true);
+        let clean_kernel = StubKernelReadback {
+            shares: true,
+            copies: true,
+            scanout: ScanoutSettlement::Stopped,
+        };
+        let logind_address = "unix:path=/nonexistent/seatloom-systemd-262.sock";
+        // The unit test has no logind bus: production_initial_state still proves
+        // the systemd obligations from the stub manager, while the already-tested
+        // logind/kernel obligations are supplied as clean fixtures so the real
+        // admission path can evaluate the systemd readback.
+        let initial_state = || {
+            let mut evidence = production_initial_state(
+                &config,
+                systemd.as_ref(),
+                Some(logind_address),
+                ":1.42",
+                &config.seats[0],
+                &target_unit,
+                1,
+                &store,
+                &clean_kernel,
+            );
+            evidence.old_session = SessionLookup::Missing;
+            evidence.control_request_absent = Some(true);
+            evidence
+        };
+        let attempt = || {
+            start_supervised_unit_anchor(
+                &config,
+                Path::new("/etc/seatloom/deployment.json"),
+                &manager,
+                Some(&store),
+                Some(logind_address),
+                &registry,
+                &config.seats[0],
+                1,
+                1,
+                1,
+                ":1.42",
+                "bus-1",
+                &|_, _, _, _, _| SessionLookup::Missing,
+                &initial_state,
+            )
+        };
+
+        // systemd 262.2 reports loaded/inactive properties but no ListUnits
+        // row for a template instance that was only loaded. This must prove the
+        // empty initial state and reach new-generation registration/StartUnit.
+        let proof = initial_state();
+        assert!(proof.live_units.is_empty());
+        assert!(proof.start_job_quiescent);
+        assert!(no_record_initial_state_proven(&proof));
+        systemd.push_start(Err(StartUnitError::Rejected("probe".to_string())));
+        let positive_error = match attempt() {
+            Ok(_) => panic!("probe StartUnit rejection should surface"),
+            Err(error) => error,
+        };
+        assert!(
+            !positive_error.contains("empty initial state is not independently proven"),
+            "{positive_error}"
+        );
+        assert_eq!(systemd.starts(), vec![target_unit.clone()]);
+
+        // A pending start job is live evidence even when ListUnits reports a
+        // row with no active state yet; it must keep the Seat isolated.
+        systemd.set_omit_listed_rows(false);
+        let mut busy = snapshot(&target_unit, "inactive", None, None, None);
+        busy.sub_state = "dead".to_string();
+        busy.job_id = Some(7);
+        busy.job_type = Some("start".to_string());
+        busy.job_path = Some("/org/freedesktop/systemd1/job/7".to_string());
+        systemd.set_snapshot(&target_unit, Some(busy));
+        let busy_evidence = initial_state();
+        assert!(!busy_evidence.live_units.is_empty());
+        assert!(!busy_evidence.start_job_quiescent);
+        assert!(!no_record_initial_state_proven(&busy_evidence));
+        let starts_before = systemd.starts().len();
+        let busy_error = attempt().err().expect("a pending job must isolate");
+        assert!(
+            busy_error.contains("empty initial state is not independently proven"),
+            "{busy_error}"
+        );
+        assert_eq!(systemd.starts().len(), starts_before);
+
+        // A manager readback failure is never interpreted as an empty row.
+        systemd.set_list_units_error(true);
+        let error_evidence = initial_state();
+        assert!(error_evidence.live_units.is_empty());
+        assert!(!error_evidence.start_job_quiescent);
+        assert!(!no_record_initial_state_proven(&error_evidence));
+        let error = attempt().err().expect("an authority failure must isolate");
+        assert!(
+            error.contains("empty initial state is not independently proven"),
+            "{error}"
+        );
+        assert_eq!(systemd.starts().len(), starts_before);
+        systemd.set_list_units_error(false);
+    }
+
+    #[test]
+    fn drm_mode_crtc_reference_layout_matches_linux_uapi_offsets() {
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, crtc_id), 12);
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, fb_id), 16);
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, x), 20);
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, y), 24);
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, gamma_size), 28);
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, mode_valid), 32);
+        assert_eq!(std::mem::offset_of!(DrmModeCrtc, mode), 36);
+    }
+
+    #[test]
+    fn sysfs_scanout_readback_distinguishes_idle_active_and_unreadable() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let root_path = root.path();
+        let hdmi = root_path.join("card0-HDMI-A-1");
+        let dp = root_path.join("card0-DP-1");
+        let other_card = root_path.join("card1-HDMI-A-1");
+        for dir in [&hdmi, &dp, &other_card] {
+            std::fs::create_dir(dir).expect("connector dir");
+        }
+        std::fs::write(hdmi.join("enabled"), "disabled\n").expect("write enabled");
+        std::fs::write(dp.join("enabled"), "disabled\n").expect("write enabled");
+        std::fs::write(other_card.join("enabled"), "enabled\n").expect("write enabled");
+        assert_eq!(
+            probe_scanout_from_sysfs(root_path, "card0"),
+            ScanoutSettlement::Stopped,
+            "all connectors of this card disabled is idle"
+        );
+
+        std::fs::write(dp.join("enabled"), "enabled\n").expect("write active");
+        assert_eq!(
+            probe_scanout_from_sysfs(root_path, "card0"),
+            ScanoutSettlement::Unproven,
+            "an active connector keeps scanout unproven"
+        );
+        std::fs::write(dp.join("enabled"), "auto\n").expect("write malformed");
+        assert_eq!(
+            probe_scanout_from_sysfs(root_path, "card0"),
+            ScanoutSettlement::Unproven
+        );
+        std::fs::remove_file(dp.join("enabled")).expect("remove enabled");
+        assert_eq!(
+            probe_scanout_from_sysfs(root_path, "card0"),
+            ScanoutSettlement::Unproven,
+            "a missing connector state is unreadable authority"
+        );
+
+        std::fs::remove_dir_all(&dp).expect("remove connector");
+        std::fs::remove_dir_all(&hdmi).expect("remove connector");
+        assert_eq!(
+            probe_scanout_from_sysfs(root_path, "card0"),
+            ScanoutSettlement::Unproven,
+            "a card without connectors is not proven idle"
+        );
+        assert_eq!(
+            probe_scanout_from_sysfs(&root_path.join("missing"), "card0"),
+            ScanoutSettlement::Unproven
+        );
+    }
+
+    #[test]
+    fn scanout_readback_uses_actual_device_identity_for_aliases_and_mismatched_names() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let dev_char = root.path().join("dev-char");
+        let devices = root.path().join("devices");
+        let drm = root.path().join("drm");
+        let card_paths = root.path().join("cards");
+        for dir in [&dev_char, &devices, &drm, &card_paths] {
+            std::fs::create_dir_all(dir).expect("directory");
+        }
+        for card in ["card0", "card1"] {
+            std::fs::create_dir_all(devices.join(card)).expect("fake sysfs card");
+            let connector = drm.join(format!("{card}-HDMI-A-1"));
+            std::fs::create_dir_all(&connector).expect("connector");
+            std::fs::write(connector.join("enabled"), "disabled\n").expect("idle");
+        }
+        let alias_card0 = card_paths.join("card0");
+        let alias_card7 = card_paths.join("card7");
+        symlink("/dev/null", &alias_card0).expect("alias card0");
+        symlink("/dev/null", &alias_card7).expect("alias card7");
+        let identity = |card: &str| {
+            let link = dev_char.join("1:3");
+            let _ = std::fs::remove_file(&link);
+            symlink(devices.join(card), link).expect("identity symlink");
+        };
+
+        // A path named card0 whose real device identity is card1 must read
+        // card1: card0's idle state cannot mask card1's active scanout.
+        identity("card1");
+        std::fs::write(drm.join("card0-HDMI-A-1/enabled"), "disabled\n").expect("card0 idle");
+        std::fs::write(drm.join("card1-HDMI-A-1/enabled"), "enabled\n").expect("card1 busy");
+        assert_eq!(
+            probe_scanout_for_card_path(&alias_card0, &dev_char, &drm),
+            ScanoutSettlement::Unproven,
+            "mismatched configured name must follow the actual device identity"
+        );
+        std::fs::write(drm.join("card1-HDMI-A-1/enabled"), "disabled\n").expect("card1 idle");
+        assert_eq!(
+            probe_scanout_for_card_path(&alias_card0, &dev_char, &drm),
+            ScanoutSettlement::Stopped
+        );
+
+        // Two aliases of the same device collapse to the same identity even
+        // when the path basenames disagree; both read card0.
+        identity("card0");
+        std::fs::write(drm.join("card0-HDMI-A-1/enabled"), "disabled\n").expect("card0 idle");
+        std::fs::write(drm.join("card1-HDMI-A-1/enabled"), "enabled\n").expect("card1 busy");
+        assert_eq!(
+            probe_scanout_for_card_path(&alias_card0, &dev_char, &drm),
+            ScanoutSettlement::Stopped
+        );
+        assert_eq!(
+            probe_scanout_for_card_path(&alias_card7, &dev_char, &drm),
+            ScanoutSettlement::Stopped,
+            "an alias with another basename must resolve to the same actual card"
+        );
+
+        std::fs::remove_file(dev_char.join("1:3")).expect("remove identity");
+        assert_eq!(
+            probe_scanout_for_card_path(&alias_card0, &dev_char, &drm),
+            ScanoutSettlement::Unproven,
+            "an unknown device identity stays unproven even when named card0"
+        );
+    }
+
+    #[test]
+    fn record_directory_allows_located_other_seat_residue_only_when_domains_are_separate() {
+        let (_dir, store) = test_store();
+        let mut config = test_config();
+        config.seats.push(DeploymentSeat {
+            logical_seat: "right".to_string(),
+            system_seat: "seat-b".to_string(),
+            card: PathBuf::from("/dev/dri/card1"),
+        });
+        let target_unit = config.unit_for_system_seat("seat-a").expect("target unit");
+        let other_unit = config.unit_for_system_seat("seat-b").expect("other unit");
+        assert!(record_directory_reconciled_empty_with_domain(
+            &config,
+            &store,
+            &target_unit,
+            1,
+            Some("gpu-a"),
+            &|_| None,
+        ));
+        let mut record = supervised_record(&other_unit, 20, 20, 21, 21);
+        record.system_seat = "seat-b".to_string();
+        record.logical_seat_id = 2;
+        record.session_seat = Some("seat-b".to_string());
+        store
+            .commit_and_read_back(&record)
+            .expect("commit peer record");
+        let resolve = |card: &Path| match card.to_string_lossy().as_ref() {
+            "/dev/dri/card0" => Some("gpu-a".to_string()),
+            "/dev/dri/card1" => Some("gpu-b".to_string()),
+            _ => None,
+        };
+        assert!(
+            record_directory_reconciled_empty_with_domain(
+                &config,
+                &store,
+                &target_unit,
+                1,
+                Some("gpu-a"),
+                &resolve,
+            ),
+            "the first fresh seat's current-generation record must not pollute the second seat"
+        );
+        assert!(
+            !record_directory_reconciled_empty_with_domain(
+                &config,
+                &store,
+                &target_unit,
+                1,
+                Some("gpu-a"),
+                &|_| Some("gpu-a".to_string()),
+            ),
+            "a peer record sharing the DRM control domain must isolate the candidate"
+        );
+        assert!(!record_directory_reconciled_empty_with_domain(
+            &config,
+            &store,
+            &target_unit,
+            1,
+            Some("gpu-a"),
+            &|_| None,
+        ));
+        assert!(!record_directory_reconciled_empty(
+            &config,
+            &store,
+            &target_unit,
+            1
+        ));
+        // A located older-generation record for another configured Seat is
+        // that Seat's isolated residue; it must not spread isolation to an
+        // independently proven candidate with a distinct control domain.
+        std::fs::remove_file(store.directory().join(format!("{other_unit}.record")))
+            .expect("remove peer record");
+        let mut residual = record.clone();
+        residual.service_generation = 0;
+        store
+            .commit_and_read_back(&residual)
+            .expect("commit residue");
+        assert!(record_directory_reconciled_empty_with_domain(
+            &config,
+            &store,
+            &target_unit,
+            1,
+            Some("gpu-a"),
+            &resolve,
+        ));
+        assert!(
+            !record_directory_reconciled_empty_with_domain(
+                &config,
+                &store,
+                &target_unit,
+                1,
+                Some("gpu-a"),
+                &|_| Some("gpu-a".to_string()),
+            ),
+            "an older located residue still blocks a Seat sharing its control domain"
+        );
+        std::fs::remove_file(store.directory().join(format!("{other_unit}.record")))
+            .expect("remove residue");
+        let mut unlocated = record.clone();
+        unlocated.system_seat = "seat-unknown".to_string();
+        unlocated.session_seat = Some("seat-unknown".to_string());
+        store
+            .commit_and_read_back(&unlocated)
+            .expect("commit unlocated record");
+        assert!(
+            !record_directory_reconciled_empty_with_domain(
+                &config,
+                &store,
+                &target_unit,
+                1,
+                Some("gpu-a"),
+                &resolve,
+            ),
+            "a record not located to a configured Seat blocks the candidate"
+        );
+        std::fs::remove_file(store.directory().join(format!("{other_unit}.record")))
+            .expect("remove unlocated record");
+        let own = supervised_record(&target_unit, 30, 30, 31, 31);
+        store
+            .commit_and_read_back(&own)
+            .expect("commit own residue");
+        assert!(
+            !record_directory_reconciled_empty_with_domain(
+                &config,
+                &store,
+                &target_unit,
+                1,
+                Some("gpu-a"),
+                &resolve,
+            ),
+            "the candidate's own final record still blocks it"
+        );
+        store.delete(&target_unit).expect("remove own record");
+        std::fs::write(store.directory().join(".tmp-unlocated"), b"partial")
+            .expect("write temporary");
+        assert!(!record_directory_reconciled_empty_with_domain(
+            &config,
+            &store,
+            &target_unit,
+            1,
+            Some("gpu-a"),
+            &resolve,
+        ));
+    }
+
+    #[test]
+    fn admission_boundary_isolates_located_other_seat_residue_by_domain() {
+        let (_dir, store) = test_store();
+        let mut config = test_config();
+        config.session_start_timeout_ms = 30;
+        config.seats[0].card = PathBuf::from("/dev/null");
+        config.seats.push(DeploymentSeat {
+            logical_seat: "right".to_string(),
+            system_seat: "seat-b".to_string(),
+            card: PathBuf::from("/dev/zero"),
+        });
+        let target_unit = config
+            .unit_for_system_seat("seat-b")
+            .expect("target seat-b unit");
+        let other_unit = config
+            .unit_for_system_seat("seat-a")
+            .expect("other seat-a unit");
+        let template_unit = config.template_unit_name().expect("template unit");
+        let systemd = Arc::new(FakeSystemd::new());
+        systemd.set_snapshot(
+            &template_unit,
+            Some(snapshot(&template_unit, "inactive", None, None, None)),
+        );
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_millis(100),
+        )));
+
+        let attempt = |config: &DeploymentConfig,
+                       store: &Arc<TrustedStartupStore>,
+                       systemd: &Arc<FakeSystemd>,
+                       registry: &Arc<Mutex<StartupRegistry>>|
+         -> Result<(), String> {
+            let manager: Arc<dyn SystemdManager> = systemd.clone();
+            let target_unit = config
+                .unit_for_system_seat("seat-b")
+                .expect("target seat-b unit");
+            let initial_config = config.clone();
+            let initial_store = store.clone();
+            let initial = move || {
+                let mut evidence = proven_initial_state();
+                evidence.records_reconciled_empty = record_directory_reconciled_empty(
+                    &initial_config,
+                    &initial_store,
+                    &target_unit,
+                    1,
+                );
+                evidence
+            };
+            start_supervised_unit_anchor_inner(
+                config,
+                Path::new("/etc/seatloom/deployment.json"),
+                &manager,
+                Some(store),
+                Some("unix:path=/nonexistent/seatloom-start-test.sock"),
+                registry,
+                &config.seats[1],
+                2,
+                1,
+                1,
+                ":1.42",
+                "bus-1",
+                &|_, _, _, _, _| SessionLookup::Missing,
+                &initial,
+                &|record| {
+                    production_reconcile_evidence(
+                        record,
+                        config,
+                        manager.as_ref(),
+                        None,
+                        store,
+                        LocalReconcileFacts::default(),
+                    )
+                },
+                None,
+            )
+            .map(|_| ())
+        };
+
+        // A located old-generation residue for the independently configured
+        // seat-a must not block seat-b from committing its record/StartUnit.
+        let mut residue = supervised_record(&other_unit, 20, 20, 21, 21);
+        residue.service_generation = 0;
+        store
+            .commit_and_read_back(&residue)
+            .expect("seed located residue");
+        systemd.push_start(Err(StartUnitError::Rejected("masked".to_string())));
+        let positive = attempt(&config, &store, &systemd, &registry)
+            .expect_err("rejected StartUnit still fails after admission proof");
+        assert!(
+            !positive.contains("empty initial state"),
+            "located distinct residue must not block seat-b admission: {positive}"
+        );
+        assert_eq!(systemd.starts(), vec![target_unit.clone()]);
+
+        // Same DRM domain residue blocks B before any StartUnit.
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+        let mut same_domain_config = config.clone();
+        same_domain_config.seats[0].card = PathBuf::from("/dev/zero");
+        let baseline_starts = systemd.starts().len();
+        let blocked = attempt(&same_domain_config, &store, &systemd, &registry)
+            .expect_err("same-domain residue must block seat-b");
+        assert!(blocked.contains("empty initial state"), "{blocked}");
+        assert_eq!(systemd.starts().len(), baseline_starts);
+        assert!(store.read(&target_unit).expect("read target").is_none());
+
+        // Unknown attribution blocks B before any StartUnit.
+        let unlocated_path = store.directory().join(format!("{other_unit}.record"));
+        std::fs::remove_file(&unlocated_path).expect("remove located residue");
+        let mut unlocated = residue.clone();
+        unlocated.system_seat = "seat-unknown".to_string();
+        unlocated.session_seat = Some("seat-unknown".to_string());
+        store
+            .commit_and_read_back(&unlocated)
+            .expect("seed unlocated residue");
+        let blocked = attempt(&config, &store, &systemd, &registry)
+            .expect_err("unknown-owner residue must block seat-b");
+        assert!(blocked.contains("empty initial state"), "{blocked}");
+        assert_eq!(systemd.starts().len(), baseline_starts);
+        assert!(store.read(&target_unit).expect("read target").is_none());
+
+        // B's own residual final record is preserved as unsettled and never
+        // issues StartUnit.
+        std::fs::remove_file(&unlocated_path).expect("remove unlocated residue");
+        let mut own = supervised_record(&target_unit, 30, 30, 31, 31);
+        own.system_seat = "seat-b".to_string();
+        own.session_seat = Some("seat-b".to_string());
+        store.commit_and_read_back(&own).expect("seed own residue");
+        let blocked = attempt(&config, &store, &systemd, &registry)
+            .expect_err("own residue must block seat-b");
+        assert!(!blocked.is_empty());
+        assert_eq!(systemd.starts().len(), baseline_starts);
+        assert!(store.read(&target_unit).expect("read target").is_some());
+    }
+
+    #[test]
+    fn production_rescue_authority_binds_current_generation_and_old_scan_evidence() {
+        let (_dir, store) = test_store();
+        let config = Arc::new(test_config());
+        let systemd: Arc<dyn SystemdManager> = Arc::new(FakeSystemd::new());
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("target unit");
+        let mut old_record = supervised_record(&target_unit, 30, 30, 31, 31);
+        old_record.service_generation = 7;
+        store
+            .commit_and_read_back(&old_record)
+            .expect("retain old record");
+        let authority = ProductionRescueAuthority {
+            config: config.clone(),
+            systemd,
+            store: store.clone(),
+            logind_address: Some("unix:path=/nonexistent/seatloom-rescue-test.sock".to_string()),
+            service_generation: 8,
+        };
+        let target = authority.target(&target_unit).expect("current target");
+        assert_eq!(target.service_generation, 8);
+        assert_eq!(
+            target.seat_probe_generation,
+            old_record.seat_probe_generation
+        );
+        let make_confirmation = |generation: u64, bind_to: &TrustedStartupRecord| {
+            let mut confirmation = RescueConfirmation {
+                boot_id: old_record.boot_id.clone(),
+                unit_instance: old_record.unit_instance.clone(),
+                invocation_id: old_record.invocation_id.clone(),
+                service_generation: generation,
+                seat_probe_generation: old_record.seat_probe_generation,
+                outcome: crate::rescue::RescueOutcome::SafeReplacement,
+                readback: "safe replacement frame verified".to_string(),
+                schema_version: 1,
+                system_seat: old_record.system_seat.clone(),
+                affected_scan_refs: Vec::new(),
+                affected_control_refs: Vec::new(),
+                evidence_digest: String::new(),
+                issued_at_monotonic_ns: 1_000_000_000,
+                signer: authority.declared_signer().to_string(),
+            };
+            confirmation
+                .bind_old_scan_evidence_with_key(bind_to, &config.rescue_evidence_key)
+                .expect("bind rescue evidence");
+            confirmation
+        };
+        let evaluate = |gate: &mut RescueGate,
+                        authority: &ProductionRescueAuthority,
+                        confirmation: &RescueConfirmation| {
+            let target = authority.target(&target_unit);
+            let mut consume = |confirmation: &RescueConfirmation, target: &RescueTarget| {
+                authority.consume(confirmation, target)
+            };
+            gate.evaluate(
+                confirmation,
+                confirmation.issued_at_monotonic_ns + 1_000,
+                true,
+                authority.declared_signer(),
+                target.as_ref(),
+                &|| true,
+                &mut consume,
+            )
+        };
+
+        let mut gate = RescueGate::new(2000).expect("gate");
+        let old_generation = make_confirmation(7, &old_record);
+        let outcome = evaluate(&mut gate, &authority, &old_generation);
+        assert!(matches!(
+            outcome,
+            crate::rescue::RescueGateOutcome::Rejected(ref receipt)
+                if receipt.reason_code == crate::rescue::RescueReasonCode::GenerationMismatch
+        ));
+        assert!(!gate.is_seen(&old_generation));
+        assert!(store.read(&target_unit).expect("read").is_some());
+
+        // Evidence bound to another scan of the same target is not accepted
+        // as scanout proof, even under the current generation.
+        let mut other_scan = old_record.clone();
+        other_scan.seat_probe_generation += 1;
+        let unrelated = make_confirmation(8, &other_scan);
+        let outcome = evaluate(&mut gate, &authority, &unrelated);
+        assert!(
+            matches!(
+                outcome,
+                crate::rescue::RescueGateOutcome::Rejected(ref receipt)
+                    if receipt.reason_code == crate::rescue::RescueReasonCode::InvalidRequest
+            ),
+            "unrelated evidence must be rejected before consumption"
+        );
+        assert!(!gate.is_seen(&unrelated));
+        assert!(store.read(&target_unit).expect("read").is_some());
+
+        // Same target and correct canonical refs, but a readback issued by
+        // another evidence source (wrong issuance key) is not accepted.
+        let mut foreign_source = RescueConfirmation {
+            boot_id: old_record.boot_id.clone(),
+            unit_instance: old_record.unit_instance.clone(),
+            invocation_id: old_record.invocation_id.clone(),
+            service_generation: 8,
+            seat_probe_generation: old_record.seat_probe_generation,
+            outcome: crate::rescue::RescueOutcome::SafeReplacement,
+            readback: "readback from another scan source".to_string(),
+            schema_version: 1,
+            system_seat: old_record.system_seat.clone(),
+            affected_scan_refs: Vec::new(),
+            affected_control_refs: Vec::new(),
+            evidence_digest: String::new(),
+            issued_at_monotonic_ns: 1_000_000_000,
+            signer: authority.declared_signer().to_string(),
+        };
+        foreign_source
+            .bind_old_scan_evidence_with_key(&old_record, &[0xAA; 32])
+            .expect("foreign-key issuance");
+        let outcome = evaluate(&mut gate, &authority, &foreign_source);
+        assert!(
+            matches!(
+                outcome,
+                crate::rescue::RescueGateOutcome::Rejected(ref receipt)
+                    if receipt.reason_code == crate::rescue::RescueReasonCode::Unauthorized
+            ),
+            "unrelated readback source must be rejected as unissued"
+        );
+        assert!(!gate.is_seen(&foreign_source));
+        assert!(store.read(&target_unit).expect("read").is_some());
+
+        let mut gate = RescueGate::new(2000).expect("gate");
+        let current = make_confirmation(8, &old_record);
+        assert!(current.matches_old_scan_with_key(&old_record, &config.rescue_evidence_key));
+        let outcome = evaluate(&mut gate, &authority, &current);
+        assert!(matches!(
+            outcome,
+            crate::rescue::RescueGateOutcome::Consumed(_)
+        ));
+        assert!(gate.is_seen(&current));
+    }
+
+    #[test]
+    fn rescue_authority_authenticates_declared_root_unit_without_proc_exe_access() {
+        let (_dir, store) = test_store();
+        let config = Arc::new(test_config());
+        let systemd = Arc::new(FakeSystemd::new());
+        let pid = std::process::id();
+        let start_time = crate::proc::process_start_time(pid).expect("process start time");
+        let mut rescue_snapshot = snapshot(
+            &config.rescue_service_unit,
+            "active",
+            Some("rescue-invocation"),
+            Some(pid),
+            Some(start_time),
+        );
+        let rescue_entry = config
+            .rescue_entry_executable
+            .to_string_lossy()
+            .into_owned();
+        rescue_snapshot.exec_start = Some(vec![ExecStartEntry {
+            path: rescue_entry.clone(),
+            argv: vec![rescue_entry],
+        }]);
+        systemd.set_snapshot(&config.rescue_service_unit, Some(rescue_snapshot.clone()));
+        let authority = ProductionRescueAuthority {
+            config: config.clone(),
+            systemd: systemd.clone(),
+            store: store.clone(),
+            logind_address: None,
+            service_generation: 3,
+        };
+        let peer = PeerCredentials {
+            pid,
+            uid: config.rescue_signer_uid,
+            gid: 0,
+        };
+        assert!(
+            authority.authenticate_peer(&peer),
+            "the declared root UID and live rescue unit must authenticate without /proc exe access"
+        );
+
+        assert!(!authority.authenticate_peer(&PeerCredentials {
+            uid: peer.uid + 1,
+            ..peer
+        }));
+        assert!(!authority.authenticate_peer(&PeerCredentials {
+            pid: pid + 1,
+            ..peer
+        }));
+
+        let mut wrong_start = rescue_snapshot.clone();
+        wrong_start.main_pid_start_time = Some(start_time + 1);
+        systemd.set_snapshot(&config.rescue_service_unit, Some(wrong_start));
+        assert!(!authority.authenticate_peer(&peer));
+
+        let mut wrong_exec = rescue_snapshot.clone();
+        wrong_exec.exec_start = Some(vec![ExecStartEntry {
+            path: "/tmp/replaced-rescue".to_string(),
+            argv: vec!["/tmp/replaced-rescue".to_string()],
+        }]);
+        systemd.set_snapshot(&config.rescue_service_unit, Some(wrong_exec));
+        assert!(!authority.authenticate_peer(&peer));
+
+        let mut inactive = rescue_snapshot;
+        inactive.active_state = "inactive".to_string();
+        systemd.set_snapshot(&config.rescue_service_unit, Some(inactive));
+        assert!(!authority.authenticate_peer(&peer));
+    }
+
+    #[test]
+    fn ready_publication_failure_refuses_admission_and_preserves_healthy_seats() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("protect runtime dir");
+        let ready_path = dir.path().join("ready");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let publisher = ReadyPublisher {
+            path: ready_path.clone(),
+            service_generation: 5,
+            simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+        };
+        publisher
+            .publish(&["left".to_string()])
+            .expect("initial ready publication");
+        let initial = crate::ready::read_ready_file(&ready_path, uid, 5).expect("read ready");
+        assert_eq!(initial.seats, vec!["left".to_string()]);
+        assert_eq!(initial.managed_sessions, 1);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("widen runtime dir");
+        let mut active = vec!["left".to_string()];
+        let admitted = std::cell::Cell::new(0u32);
+        let rolled_back = std::cell::Cell::new(0u32);
+        let outcome = admit_with_ready_publication(
+            Some(&publisher),
+            &mut active,
+            "right",
+            || {
+                admitted.set(admitted.get() + 1);
+                Ok(())
+            },
+            |_| true,
+            |_| Ok::<(), (String, String)>(()),
+            |_| rolled_back.set(rolled_back.get() + 1),
+        );
+        assert!(outcome.is_err(), "unsafe runtime dir must refuse readiness");
+        assert_eq!(
+            admitted.get(),
+            0,
+            "the affected seat must have no admission side effects"
+        );
+        assert_eq!(
+            rolled_back.get(),
+            0,
+            "healthy seats must not be rolled back"
+        );
+        assert_eq!(active, vec!["left".to_string()]);
+        let still_healthy =
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("healthy ready file");
+        assert_eq!(still_healthy.seats, vec!["left".to_string()]);
+        assert_eq!(still_healthy.managed_sessions, 1);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("repair runtime dir");
+        let outcome = admit_with_ready_publication(
+            Some(&publisher),
+            &mut active,
+            "right",
+            || {
+                admitted.set(admitted.get() + 1);
+                Ok(())
+            },
+            |_| true,
+            |_| Ok::<(), (String, String)>(()),
+            |_| rolled_back.set(rolled_back.get() + 1),
+        );
+        assert!(outcome.is_ok(), "repaired runtime dir admits the seat");
+        assert_eq!(admitted.get(), 1);
+        assert_eq!(active, vec!["left".to_string(), "right".to_string()]);
+        let recovered = crate::ready::read_ready_file(&ready_path, uid, 5).expect("read ready");
+        assert_eq!(
+            recovered.seats,
+            vec!["left".to_string(), "right".to_string()]
+        );
+        assert_eq!(recovered.managed_sessions, 2);
+    }
+
+    #[test]
+    fn ready_readback_never_counts_candidate_while_admission_is_blocked_or_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("protect runtime dir");
+        let ready_path = dir.path().join("ready");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let publisher = ReadyPublisher {
+            path: ready_path.clone(),
+            service_generation: 5,
+            simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+        };
+        publisher
+            .publish(&["left".to_string()])
+            .expect("initial healthy ready publication");
+        let mut active = vec!["left".to_string()];
+
+        // The admission closure blocks before the new Session exists. An
+        // operator reading ready during that window must still see only the
+        // already-proven Seat, not the candidate being prepared.
+        let rejected = std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let publisher_ref = &publisher;
+            let active_ref = &mut active;
+            let handle = scope.spawn(move || {
+                admit_with_ready_publication(
+                    Some(publisher_ref),
+                    active_ref,
+                    "right",
+                    || {
+                        started_tx.send(()).expect("admission started signal");
+                        release_rx.recv().expect("release blocked admission");
+                        Err((
+                            "right".to_string(),
+                            "blocked admission rejected".to_string(),
+                        ))
+                    },
+                    |_: &()| true,
+                    |_| Ok::<(), (String, String)>(()),
+                    |_| panic!("rejected admission must not rollback healthy seats"),
+                )
+            });
+            started_rx.recv().expect("admission reached blocking point");
+            let during = crate::ready::read_ready_file(&ready_path, uid, 5)
+                .expect("ready readable during blocked admission");
+            assert_eq!(during.seats, vec!["left".to_string()]);
+            assert_eq!(during.managed_sessions, 1);
+            release_tx.send(()).expect("release admission");
+            handle.join().expect("admission thread joined")
+        });
+        let error = rejected.expect_err("rejected admission must fail");
+        assert!(error.message.contains("blocked admission rejected"));
+        assert!(!error.ready_publication);
+        assert_eq!(active, vec!["left".to_string()]);
+        let after_reject =
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("ready after reject");
+        assert_eq!(after_reject.seats, vec!["left".to_string()]);
+        assert_eq!(after_reject.managed_sessions, 1);
+
+        // The same holds while a successful admission blocks; the candidate
+        // appears only after the Session is established and publication
+        // commits.
+        let during_success = std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let publisher_ref = &publisher;
+            let active_ref = &mut active;
+            let handle = scope.spawn(move || {
+                admit_with_ready_publication(
+                    Some(publisher_ref),
+                    active_ref,
+                    "right",
+                    || {
+                        started_tx.send(()).expect("admission started signal");
+                        release_rx.recv().expect("release blocked admission");
+                        Ok(())
+                    },
+                    |_: &()| true,
+                    |_| Ok::<(), (String, String)>(()),
+                    |_| panic!("successful admission must not rollback healthy seats"),
+                )
+            });
+            started_rx.recv().expect("admission reached blocking point");
+            let during = crate::ready::read_ready_file(&ready_path, uid, 5)
+                .expect("ready readable during blocked admission");
+            assert_eq!(during.seats, vec!["left".to_string()]);
+            assert_eq!(during.managed_sessions, 1);
+            release_tx.send(()).expect("release admission");
+            handle
+                .join()
+                .expect("admission thread joined")
+                .expect("admitted seat");
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("ready after admission")
+        });
+        assert_eq!(
+            during_success.seats,
+            vec!["left".to_string(), "right".to_string()]
+        );
+        assert_eq!(during_success.managed_sessions, 2);
+        assert_eq!(active, vec!["left".to_string(), "right".to_string()]);
+    }
+
+    #[test]
+    fn final_commit_failure_refuses_candidate_before_admission_and_keeps_healthy_seat() {
+        let (_store_dir, store) = test_store();
+        let config = test_config();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("target unit");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("protect runtime dir");
+        let ready_path = dir.path().join("ready");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let publisher = ReadyPublisher {
+            path: ready_path.clone(),
+            service_generation: 5,
+            simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+        };
+        publisher
+            .publish(&["left".to_string()])
+            .expect("initial healthy ready publication");
+        publisher
+            .simulate_final_sync_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut active = vec!["left".to_string()];
+        let admitted = std::cell::Cell::new(0u32);
+        let activated = std::cell::Cell::new(0u32);
+        let rolled_back = std::cell::Cell::new(0u32);
+        let registered = std::cell::Cell::new(false);
+        let login_open = std::cell::Cell::new(false);
+        let outcome = admit_with_ready_publication(
+            Some(&publisher),
+            &mut active,
+            "right",
+            || {
+                admitted.set(admitted.get() + 1);
+                store
+                    .commit_and_read_back(&supervised_record(&target_unit, 10, 11, 12, 13))
+                    .expect("register candidate");
+                registered.set(true);
+                Ok(())
+            },
+            |_| true,
+            |_| {
+                activated.set(activated.get() + 1);
+                login_open.set(true);
+                Ok::<(), (String, String)>(())
+            },
+            |_| {
+                rolled_back.set(rolled_back.get() + 1);
+                assert!(store.delete(&target_unit).expect("delete candidate record"));
+                registered.set(false);
+                login_open.set(false);
+            },
+        );
+        let error = outcome.expect_err("final publish failure must refuse admission");
+        assert!(error.ready_publication);
+        assert!(error.message.contains("before admission"));
+        assert_eq!(
+            admitted.get(),
+            0,
+            "final commit failure must occur before admission opens any surface"
+        );
+        assert_eq!(
+            activated.get(),
+            0,
+            "final commit failure must occur before the runtime/login surface is opened"
+        );
+        assert_eq!(
+            rolled_back.get(),
+            0,
+            "no admission was opened, so nothing needs rollback"
+        );
+        assert!(
+            !registered.get(),
+            "the refused candidate must leave no active registration"
+        );
+        assert!(
+            store.read(&target_unit).expect("read store").is_none(),
+            "the refused candidate startup record must be removed"
+        );
+        assert!(
+            !login_open.get(),
+            "the refused candidate must leave no open login surface"
+        );
+        assert_eq!(active, vec!["left".to_string()]);
+        let healthy =
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("healthy ready intact");
+        assert_eq!(healthy.seats, vec!["left".to_string()]);
+        assert_eq!(healthy.managed_sessions, 1);
+
+        // The current daemon retries its pending ready publication; after the
+        // protected runtime directory is repaired it reads back the real
+        // active seat count instead of the refused candidate.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("widen runtime dir");
+        publisher
+            .simulate_final_sync_failure
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut pending = true;
+        retry_pending_ready_publication(Some(&publisher), &active, &mut pending);
+        assert!(
+            pending,
+            "unprotected runtime directory must keep readiness pending"
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("repair runtime dir");
+        retry_pending_ready_publication(Some(&publisher), &active, &mut pending);
+        assert!(!pending, "repaired directory clears the pending publish");
+        let recovered =
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("recovered ready file");
+        assert_eq!(recovered.seats, vec!["left".to_string()]);
+        assert_eq!(recovered.managed_sessions, 1);
+
+        assert!(store.read(&target_unit).expect("read store").is_none());
+    }
+
+    #[test]
+    fn unrecoverable_final_commit_restore_and_invalidation_failure_serves_healthy_seat() {
+        let (_store_dir, store) = test_store();
+        let config = test_config();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("target unit");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("protect runtime dir");
+        let ready_path = dir.path().join("ready");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let publisher = ReadyPublisher {
+            path: ready_path.clone(),
+            service_generation: 5,
+            simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+        };
+        publisher
+            .publish(&["left".to_string()])
+            .expect("initial healthy ready");
+        publisher
+            .simulate_final_sync_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher
+            .simulate_restore_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher
+            .simulate_invalidation_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut active = vec!["left".to_string()];
+        let rolled_back = std::cell::Cell::new(0u32);
+        let outcome = admit_with_ready_publication(
+            Some(&publisher),
+            &mut active,
+            "right",
+            || {
+                store
+                    .commit_and_read_back(&supervised_record(&target_unit, 10, 11, 12, 13))
+                    .expect("register candidate");
+                Ok(())
+            },
+            |_| true,
+            |_| Ok::<(), (String, String)>(()),
+            |_| {
+                rolled_back.set(rolled_back.get() + 1);
+                assert!(store.delete(&target_unit).expect("delete candidate record"));
+            },
+        );
+        let error = outcome.expect_err("unrecoverable final commit must reject candidate");
+        assert!(error.ready_publication);
+        assert!(error.message.contains("could not be invalidated"));
+        assert_eq!(rolled_back.get(), 0);
+        assert!(
+            store.read(&target_unit).expect("read store").is_none(),
+            "candidate registration must be rolled back"
+        );
+        assert_eq!(active, vec!["left".to_string()]);
+        let during = crate::ready::read_ready_file(&ready_path, uid, 5)
+            .expect("formal readback keeps the previous healthy document");
+        assert_eq!(during.seats, vec!["left".to_string()]);
+        assert_eq!(during.managed_sessions, 1);
+        let raw =
+            std::fs::read_to_string(&ready_path).expect("candidate bytes remain at final path");
+        assert!(
+            raw.contains("\"right\""),
+            "candidate document is left at the final path"
+        );
+
+        // The healthy Seat remains active; the actual daemon retry path
+        // republishes its true count under the same generation after repair.
+        publisher
+            .simulate_final_sync_failure
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        publisher
+            .simulate_restore_failure
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        publisher
+            .simulate_invalidation_failure
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut pending = true;
+        retry_pending_ready_publication(Some(&publisher), &active, &mut pending);
+        assert!(!pending, "repaired publication clears pending");
+        let recovered =
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("recovered healthy ready");
+        assert_eq!(recovered.seats, vec!["left".to_string()]);
+        assert_eq!(recovered.managed_sessions, 1);
+    }
+
+    #[test]
+    fn final_commit_failure_precedes_production_registration_and_start_unit() {
+        let (_dir, store) = test_store();
+        let config = test_config();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("target unit");
+        let template_unit = config.template_unit_name().expect("template unit");
+        let systemd = Arc::new(FakeSystemd::new());
+        systemd.set_snapshot(
+            &template_unit,
+            Some(snapshot(&template_unit, "inactive", None, None, None)),
+        );
+        systemd.set_snapshot(
+            &target_unit,
+            Some(snapshot(&target_unit, "inactive", None, None, None)),
+        );
+        let registry = Arc::new(Mutex::new(StartupRegistry::new(
+            None,
+            Duration::from_millis(100),
+        )));
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("protect runtime dir");
+        let ready_path = dir.path().join("ready");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let publisher = ReadyPublisher {
+            path: ready_path.clone(),
+            service_generation: 5,
+            simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+        };
+        publisher
+            .publish(&["left".to_string()])
+            .expect("initial healthy ready publication");
+        let mut active = vec!["left".to_string()];
+        let admitted = std::cell::Cell::new(0u32);
+        let attempt = |systemd: &Arc<FakeSystemd>| {
+            admitted.set(admitted.get() + 1);
+            let manager: Arc<dyn SystemdManager> = systemd.clone();
+            let initial_config = config.clone();
+            let initial_store = store.clone();
+            let target_unit = target_unit.clone();
+            let initial = move || {
+                let mut evidence = proven_initial_state();
+                evidence.records_reconciled_empty = record_directory_reconciled_empty(
+                    &initial_config,
+                    &initial_store,
+                    &target_unit,
+                    1,
+                );
+                evidence
+            };
+            start_supervised_unit_anchor_inner(
+                &config,
+                Path::new("/etc/seatloom/deployment.json"),
+                &manager,
+                Some(&store),
+                Some("unix:path=/nonexistent/seatloom-start-test.sock"),
+                &registry,
+                &config.seats[0],
+                1,
+                5,
+                1,
+                ":1.42",
+                "bus-1",
+                &|_, _, _, _, _| SessionLookup::Missing,
+                &initial,
+                &|record| {
+                    production_reconcile_evidence(
+                        record,
+                        &config,
+                        manager.as_ref(),
+                        None,
+                        &store,
+                        LocalReconcileFacts::default(),
+                    )
+                },
+                None,
+            )
+            .map(|_| ())
+            .map_err(|err| (config.seats[0].logical_seat.clone(), err))
+        };
+        publisher
+            .simulate_final_sync_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = admit_with_ready_publication(
+            Some(&publisher),
+            &mut active,
+            "right",
+            || attempt(&systemd),
+            |_| true,
+            |_| Ok::<(), (String, String)>(()),
+            |_| {},
+        );
+        let error = outcome.expect_err("final commit failure must refuse the Seat");
+        assert!(error.ready_publication);
+        assert!(
+            error.message.contains("before admission"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            admitted.get(),
+            0,
+            "the production admission path must not run after the final ready write fails"
+        );
+        assert!(
+            systemd.starts().is_empty(),
+            "final ready write failure must happen before StartUnit"
+        );
+        let listing = store.list().expect("list records");
+        assert!(listing.finals.is_empty());
+        assert!(listing.temporaries.is_empty());
+        assert_eq!(active, vec!["left".to_string()]);
+        let healthy = crate::ready::read_ready_file(&ready_path, uid, 5).expect("healthy ready");
+        assert_eq!(healthy.seats, vec!["left".to_string()]);
+        assert_eq!(healthy.managed_sessions, 1);
+
+        // With the final write healthy, the same production admission path
+        // reaches registration and StartUnit; its rejection rolls the
+        // provisional ready transaction back to the healthy document.
+        publisher
+            .simulate_final_sync_failure
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        systemd.push_start(Err(StartUnitError::Rejected("masked".to_string())));
+        let outcome = admit_with_ready_publication(
+            Some(&publisher),
+            &mut active,
+            "right",
+            || attempt(&systemd),
+            |_| true,
+            |_| Ok::<(), (String, String)>(()),
+            |_| {},
+        );
+        let error = outcome.expect_err("rejected StartUnit still fails admission");
+        assert!(!error.ready_publication);
+        assert_eq!(admitted.get(), 1);
+        assert_eq!(systemd.starts(), vec![target_unit.clone()]);
+        assert_eq!(active, vec!["left".to_string()]);
+        let after =
+            crate::ready::read_ready_file(&ready_path, uid, 5).expect("healthy ready restored");
+        assert_eq!(after.seats, vec!["left".to_string()]);
+        assert_eq!(after.managed_sessions, 1);
+        assert!(store.read(&target_unit).expect("read store").is_none());
+    }
+
+    #[test]
+    fn zero_active_seat_startup_publishes_empty_current_generation_ready() {
+        let (_store_dir, store) = test_store();
+        let config = test_config();
+        let target_unit = config
+            .unit_for_system_seat(&config.seats[0].system_seat)
+            .expect("target unit");
+        let residue = supervised_record(&target_unit, 10, 10, 11, 11);
+        store
+            .commit_and_read_back(&residue)
+            .expect("seed unresolved residue");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("protect runtime dir");
+        let ready_path = dir.path().join("ready");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let publisher = ReadyPublisher {
+            path: ready_path.clone(),
+            service_generation: 11,
+            simulate_final_sync_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_restore_failure: std::sync::atomic::AtomicBool::new(false),
+            simulate_invalidation_failure: std::sync::atomic::AtomicBool::new(false),
+        };
+        let active: Vec<String> = Vec::new();
+        let mut pending = true;
+        publish_empty_ready_if_no_active_seats(Some(&publisher), &active, &mut pending);
+        assert!(!pending);
+        let body = std::fs::read_to_string(&ready_path).expect("ready file");
+        assert_eq!(
+            body,
+            "ready\nschema-version=1\nservice-generation=11\ninput=disabled\ngreeter=unavailable\nseats=[]\nmanaged-sessions=0\n"
+        );
+        let parsed = crate::ready::read_ready_file(&ready_path, uid, 11).expect("readback");
+        assert!(parsed.seats.is_empty());
+        assert_eq!(parsed.managed_sessions, 0);
+        assert!(!body.contains("seat0"));
+        assert!(!body.contains("proven"));
+        assert!(
+            store.read(&target_unit).expect("read").is_some(),
+            "an empty ready document must not clear startup residue"
+        );
+
+        // A real write failure still refuses readiness and leaves no readable
+        // current-generation file until the protected directory is repaired.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("widen runtime dir");
+        std::fs::remove_file(&ready_path).expect("remove old ready");
+        let mut pending = false;
+        publish_empty_ready_if_no_active_seats(Some(&publisher), &active, &mut pending);
+        assert!(pending, "write failure must leave publication pending");
+        assert!(crate::ready::read_ready_file(&ready_path, uid, 11).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("repair runtime dir");
+        retry_pending_ready_publication(Some(&publisher), &active, &mut pending);
+        assert!(!pending);
+        let recovered = crate::ready::read_ready_file(&ready_path, uid, 11).expect("readback");
+        assert!(recovered.seats.is_empty());
+        assert_eq!(recovered.managed_sessions, 0);
+        assert!(store.read(&target_unit).expect("read").is_some());
     }
 }
