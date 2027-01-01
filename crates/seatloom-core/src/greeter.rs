@@ -198,6 +198,11 @@ pub struct GreeterView {
     attempt_id: u64,
     challenge: Option<GreeterChallenge>,
     account_edited: bool,
+    projection_generation: u64,
+    single_account_eligible: bool,
+    two_field_direct: bool,
+    first_open_armed: bool,
+    selector_cursor: usize,
 }
 
 impl fmt::Debug for GreeterView {
@@ -233,6 +238,11 @@ impl GreeterView {
             attempt_id: 0,
             challenge: None,
             account_edited: false,
+            projection_generation: 0,
+            single_account_eligible: false,
+            two_field_direct: false,
+            first_open_armed: false,
+            selector_cursor: 0,
         }
     }
 
@@ -260,6 +270,9 @@ impl GreeterView {
     /// visible only with two or more candidates; zero or one never renders it.
     pub fn set_account_candidates(&mut self, candidates: Vec<AccountCandidate>) {
         self.account_candidates = candidates;
+        if self.selector_cursor >= self.account_candidates.len() {
+            self.selector_cursor = 0;
+        }
         if self.selected_ref.is_some()
             && !self.account_candidates.iter().any(|candidate| {
                 self.selected_ref.as_deref() == Some(candidate.opaque_ref.as_str())
@@ -267,6 +280,96 @@ impl GreeterView {
         {
             self.clear_selection();
         }
+    }
+
+    /// Replace the current projection generation. Any change withdraws the
+    /// old selection, reference and avatar and returns to the empty account
+    /// step without selecting anything.
+    pub fn set_account_projection(
+        &mut self,
+        candidates: Vec<AccountCandidate>,
+        single_account_eligible: bool,
+        generation: u64,
+    ) {
+        let changed = generation != self.projection_generation;
+        self.projection_generation = generation;
+        self.single_account_eligible = single_account_eligible;
+        self.account_candidates = candidates;
+        if self.selector_cursor >= self.account_candidates.len() {
+            self.selector_cursor = 0;
+        }
+        if changed {
+            self.account.clear();
+            self.secret.clear();
+            self.clear_selection();
+            self.account_edited = false;
+            self.step = GreeterStep::Account;
+            self.focus = GreeterFocus::Account;
+            self.two_field_direct = false;
+            self.first_open_armed = false;
+            self.selector_cursor = 0;
+            if matches!(
+                self.phase,
+                GreeterPhase::Ready | GreeterPhase::Failed | GreeterPhase::Cancelled
+            ) {
+                self.phase = GreeterPhase::Ready;
+                self.notice = GreeterNotice::None;
+            }
+        } else if self.selected_ref.as_deref().is_some_and(|reference| {
+            !self
+                .account_candidates
+                .iter()
+                .any(|candidate| candidate.opaque_ref == reference)
+        }) {
+            self.clear_selection();
+        }
+    }
+
+    pub fn projection_generation(&self) -> u64 {
+        self.projection_generation
+    }
+
+    pub fn arm_first_open_exception(&mut self) {
+        self.first_open_armed = true;
+    }
+
+    pub fn two_field_direct(&self) -> bool {
+        self.two_field_direct
+    }
+
+    pub fn selector_cursor(&self) -> usize {
+        self.selector_cursor
+    }
+
+    /// Move the selector highlight. Only an explicit activation selects an
+    /// account; passing through the selector never does.
+    pub fn selector_move(&mut self, delta: isize) -> bool {
+        if !self.selector_visible() || self.focus != GreeterFocus::Selector {
+            return false;
+        }
+        let length = self.account_candidates.len();
+        if length == 0 {
+            return false;
+        }
+        let next = if delta < 0 {
+            (self.selector_cursor + length - 1) % length
+        } else {
+            (self.selector_cursor + 1) % length
+        };
+        if next == self.selector_cursor {
+            return false;
+        }
+        self.selector_cursor = next;
+        true
+    }
+
+    pub fn select_account_at(&mut self, index: usize) -> bool {
+        let Some(candidate) = self.account_candidates.get(index) else {
+            return false;
+        };
+        let opaque_ref = candidate.opaque_ref.clone();
+        self.selector_cursor = index;
+        self.select_account(&opaque_ref)
     }
 
     pub fn account_candidates(&self) -> &[AccountCandidate] {
@@ -289,6 +392,7 @@ impl GreeterView {
         }
         self.selected_ref = Some(opaque_ref.to_string());
         self.avatar = AvatarState::Real;
+        self.account_edited = false;
         if let Some(candidate) = self
             .account_candidates
             .iter()
@@ -309,6 +413,10 @@ impl GreeterView {
                 .iter()
                 .find(|candidate| candidate.opaque_ref == reference)
         })
+    }
+
+    pub fn selected_ref(&self) -> Option<&str> {
+        self.selected_ref.as_deref()
     }
 
     pub fn avatar(&self) -> AvatarState {
@@ -390,6 +498,9 @@ impl GreeterView {
         self.step = GreeterStep::Account;
         self.account_edited = false;
         self.focus = GreeterFocus::Account;
+        self.two_field_direct = false;
+        self.first_open_armed = false;
+        self.selector_cursor = 0;
     }
 
     pub fn set_ready(&mut self) {
@@ -402,7 +513,22 @@ impl GreeterView {
             self.clear_selection();
             self.step = GreeterStep::Account;
             self.focus = GreeterFocus::Account;
+            self.two_field_direct = false;
+            if self.first_open_armed {
+                self.first_open_armed = false;
+                if self.single_account_eligible && self.account_candidates.len() == 1 {
+                    let candidate = self.account_candidates[0].clone();
+                    self.selected_ref = Some(candidate.opaque_ref);
+                    self.avatar = AvatarState::Real;
+                    self.account = candidate.display_name.chars().take(MAX_ACCOUNT).collect();
+                    self.step = GreeterStep::Secret;
+                    self.focus = GreeterFocus::Secret;
+                    self.two_field_direct = true;
+                }
+            }
         } else {
+            self.first_open_armed = false;
+            self.two_field_direct = false;
             self.step = GreeterStep::Secret;
             self.focus = GreeterFocus::Secret;
         }
@@ -493,6 +619,21 @@ impl GreeterView {
         if !self.can_accept_input() {
             return order;
         }
+        if self.two_field_direct && self.purpose == GreeterPurpose::Login {
+            order.push(GreeterFocus::Account);
+            order.push(GreeterFocus::Secret);
+            order.push(GreeterFocus::SignIn);
+            if self.cancel_available() {
+                order.push(GreeterFocus::Cancel);
+            }
+            if self.rescue_available {
+                order.push(GreeterFocus::Rescue);
+            }
+            if self.osk_available {
+                order.push(GreeterFocus::OskToggle);
+            }
+            return order;
+        }
         if self.purpose == GreeterPurpose::Login && self.selector_visible() {
             order.push(GreeterFocus::Selector);
         }
@@ -550,6 +691,10 @@ impl GreeterView {
                 self.advance_to_secret();
                 None
             }
+            GreeterFocus::Account if self.two_field_direct => {
+                self.focus = GreeterFocus::Secret;
+                None
+            }
             GreeterFocus::Next if self.step == GreeterStep::Account => {
                 self.advance_to_secret();
                 None
@@ -557,9 +702,10 @@ impl GreeterView {
             GreeterFocus::SignIn if self.can_submit() => Some(GreeterAction::Submit),
             GreeterFocus::Cancel if self.cancel_available() => Some(GreeterAction::Cancel),
             GreeterFocus::Selector => {
-                if let Some(reference) = self.selected_ref.clone() {
-                    self.select_account(&reference);
-                }
+                let index = self
+                    .selector_cursor
+                    .min(self.account_candidates.len().saturating_sub(1));
+                self.select_account_at(index);
                 None
             }
             _ => None,
@@ -602,11 +748,14 @@ impl GreeterView {
         }
         match self.focus {
             GreeterFocus::Account => {
-                if self.selected_ref.is_some() && !self.account_edited && self.account.is_empty() {
+                if self.selected_ref.is_some() && !self.account_edited {
                     self.clear_selection();
                     self.secret.clear();
                     self.account_edited = true;
-                    return true;
+                    if self.account.is_empty() {
+                        return true;
+                    }
+                    return self.account.pop().is_some();
                 }
                 self.account.pop().is_some()
             }
@@ -731,7 +880,15 @@ impl GreeterView {
         if let Some(selector) = layout.selector {
             if selector.contains(x, y) {
                 self.focus = GreeterFocus::Selector;
-                return self.activate();
+                let row_start = selector.y + 18;
+                let index = if y <= row_start {
+                    0
+                } else {
+                    ((y - row_start) / 24) as usize
+                };
+                let index = index.min(self.account_candidates.len().saturating_sub(1));
+                self.select_account_at(index);
+                return None;
             }
         }
         if let Some(osk) = layout.osk {
@@ -778,6 +935,9 @@ pub struct GreeterFrame {
     account_candidates: Vec<AccountCandidate>,
     selector_visible: bool,
     selected_display_name: Option<String>,
+    selected_ref: Option<String>,
+    selector_cursor: usize,
+    two_field_direct: bool,
     network: NetworkState,
     rescue_available: bool,
     osk_available: bool,
@@ -799,6 +959,9 @@ impl GreeterFrame {
             selected_display_name: view
                 .selected_account()
                 .map(|candidate| candidate.display_name.clone()),
+            selected_ref: view.selected_ref.clone(),
+            selector_cursor: view.selector_cursor,
+            two_field_direct: view.two_field_direct,
             network: view.network,
             rescue_available: view.rescue_available,
             osk_available: view.osk_available,
@@ -847,6 +1010,10 @@ impl GreeterFrame {
 
     pub fn selected_display_name(&self) -> Option<&str> {
         self.selected_display_name.as_deref()
+    }
+
+    pub fn two_field_direct(&self) -> bool {
+        self.two_field_direct
     }
 
     pub fn network_state(&self) -> NetworkState {
@@ -965,7 +1132,7 @@ impl GreeterFrame {
             x: inner_x,
             y: network_y + 24,
             width: inner_width,
-            height: 34,
+            height: 18 + 24 * self.account_candidates.len().max(1) as u32,
         });
         let field_top = match selector {
             Some(selector) => selector.y + selector.height + 12,
@@ -1121,23 +1288,75 @@ impl GreeterFrame {
                 | GreeterPhase::InsufficientViewport
         ) {
             if let Some(selector) = layout.selector {
+                draw_text(
+                    &mut surface,
+                    selector.x,
+                    selector.y,
+                    "ACCOUNTS",
+                    1,
+                    0xff9d_b4d0,
+                );
+                for (index, candidate) in self.account_candidates.iter().enumerate() {
+                    let row = Rect {
+                        x: selector.x,
+                        y: selector.y + 18 + index as u32 * 24,
+                        width: selector.width,
+                        height: 22,
+                    };
+                    let selected =
+                        self.selected_ref.as_deref() == Some(candidate.opaque_ref.as_str());
+                    let focused =
+                        self.focus == GreeterFocus::Selector && self.selector_cursor == index;
+                    fill_rect(
+                        &mut surface,
+                        row.x,
+                        row.y,
+                        row.width,
+                        row.height,
+                        if selected { 0xff1f_3a5c } else { 0xff12_1b2b },
+                    );
+                    stroke_rect(
+                        &mut surface,
+                        row.x,
+                        row.y,
+                        row.width,
+                        row.height,
+                        if focused { 0xff3d_7cff } else { 0xff2b_3a50 },
+                    );
+                    let dot = Rect {
+                        x: row.x + 8,
+                        y: row.y + 6,
+                        width: 10,
+                        height: 10,
+                    };
+                    fill_rect(
+                        &mut surface,
+                        dot.x,
+                        dot.y,
+                        dot.width,
+                        dot.height,
+                        if selected { 0xff3d_7cff } else { 0xff2b_3a50 },
+                    );
+                    draw_text(
+                        &mut surface,
+                        row.x + 26,
+                        row.y + 4,
+                        &candidate.display_name,
+                        2,
+                        0xffff_ffff,
+                    );
+                }
+            }
+            if self.step == GreeterStep::Account || self.two_field_direct {
                 draw_field(
                     &mut surface,
-                    selector,
+                    layout.account,
                     "ACCOUNT",
-                    self.selected_display_name.as_deref().unwrap_or(""),
-                    self.focus == GreeterFocus::Selector,
+                    &self.account,
+                    self.focus == GreeterFocus::Account,
                     None,
                 );
             }
-            draw_field(
-                &mut surface,
-                layout.account,
-                "ACCOUNT",
-                &self.account,
-                self.focus == GreeterFocus::Account,
-                None,
-            );
             if self.step == GreeterStep::Account {
                 draw_button(
                     &mut surface,
@@ -1698,5 +1917,196 @@ mod tests {
         assert_eq!(NetworkState::Connected.label(), "CONNECTED");
         assert_eq!(NetworkState::Disconnected.label(), "DISCONNECTED");
         assert_eq!(NetworkState::Unknown.label(), "STATUS UNKNOWN");
+    }
+}
+
+#[cfg(test)]
+mod single_account_exception_tests {
+    use super::*;
+
+    fn candidate(display_name: &str, opaque_ref: &str) -> AccountCandidate {
+        AccountCandidate {
+            display_name: display_name.to_string(),
+            opaque_ref: opaque_ref.to_string(),
+        }
+    }
+
+    fn ready_view() -> GreeterView {
+        let mut view = GreeterView::new(false, false);
+        view.set_challenge(Some(GreeterChallenge {
+            id: 9,
+            generation: 2,
+        }));
+        view
+    }
+
+    #[test]
+    fn single_account_first_open_prefills_transiently_and_focuses_secret() {
+        let mut view = ready_view();
+        view.set_account_projection(vec![candidate("alice", "r1")], true, 1);
+        assert!(!view.selector_visible());
+        view.arm_first_open_exception();
+        view.set_ready();
+        assert_eq!(view.selected_ref(), Some("r1"));
+        assert_eq!(view.avatar(), AvatarState::Real);
+        assert_eq!(view.account(), "alice");
+        assert_eq!(view.step(), GreeterStep::Secret);
+        assert_eq!(view.focus(), GreeterFocus::Secret);
+        assert!(view.two_field_direct());
+        assert!(view.tab(false));
+        assert_eq!(view.focus(), GreeterFocus::SignIn);
+        assert!(view.tab(false));
+        assert_eq!(view.focus(), GreeterFocus::Cancel);
+        assert!(view.tab(false));
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        assert!(view.tab(true));
+        assert_eq!(view.focus(), GreeterFocus::Cancel);
+        assert!(view.tab(true));
+        assert_eq!(view.focus(), GreeterFocus::SignIn);
+        assert!(view.tab(true));
+        assert_eq!(view.focus(), GreeterFocus::Secret);
+    }
+
+    #[test]
+    fn first_account_edit_clears_selection_avatar_and_secret_even_retyping_same_name() {
+        let mut view = ready_view();
+        view.set_account_projection(vec![candidate("alice", "r1")], true, 1);
+        view.arm_first_open_exception();
+        view.set_ready();
+        for character in "hunter2".chars() {
+            assert!(view.type_char(character));
+        }
+        assert!(view.tab(false));
+        assert!(view.tab(false));
+        assert!(view.tab(false));
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        assert!(view.type_char('x'));
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.avatar(), AvatarState::Default);
+        assert_eq!(view.secret_len(), 0);
+        assert_eq!(view.account(), "alicex");
+        for _ in 0..6 {
+            assert!(view.backspace());
+        }
+        assert_eq!(view.account(), "");
+        for character in "alice".chars() {
+            assert!(view.type_char(character));
+        }
+        assert_eq!(view.account(), "alice");
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.avatar(), AvatarState::Default);
+        assert!(view.two_field_direct());
+        assert!(view.tab(false));
+        assert_eq!(view.focus(), GreeterFocus::Secret);
+        assert!(view.type_char('s'));
+        assert!(view.can_submit());
+    }
+
+    #[test]
+    fn first_backspace_edit_clears_selection_before_changing_text() {
+        let mut view = ready_view();
+        view.set_account_projection(vec![candidate("alice", "r1")], true, 1);
+        view.arm_first_open_exception();
+        view.set_ready();
+        assert!(view.tab(false));
+        assert!(view.tab(false));
+        assert!(view.tab(false));
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        assert!(view.backspace());
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.avatar(), AvatarState::Default);
+        assert_eq!(view.account(), "alic");
+        assert_eq!(view.step(), GreeterStep::Secret);
+    }
+
+    #[test]
+    fn denied_or_cancelled_attempt_does_not_reselect_on_the_same_view() {
+        let mut view = ready_view();
+        view.set_account_projection(vec![candidate("alice", "r1")], true, 1);
+        view.arm_first_open_exception();
+        view.set_ready();
+        assert!(view.type_char('s'));
+        view.show_login_unavailable();
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.avatar(), AvatarState::Default);
+        assert_eq!(view.account(), "");
+        assert_eq!(view.step(), GreeterStep::Account);
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        view.set_ready();
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.account(), "");
+        assert_eq!(view.focus(), GreeterFocus::Account);
+    }
+
+    #[test]
+    fn multi_account_selector_is_visible_and_initially_unselected() {
+        let mut view = ready_view();
+        view.set_account_projection(
+            vec![candidate("alice", "r1"), candidate("bob", "r2")],
+            false,
+            4,
+        );
+        view.arm_first_open_exception();
+        view.set_ready();
+        assert!(view.selector_visible());
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.avatar(), AvatarState::Default);
+        assert_eq!(view.step(), GreeterStep::Account);
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        assert!(!view.two_field_direct());
+        assert!(view.tab(true));
+        assert_eq!(view.focus(), GreeterFocus::Selector);
+        assert!(view.selector_move(1));
+        assert_eq!(view.selector_cursor(), 1);
+        assert_eq!(view.selected_ref(), None);
+        assert!(view.activate().is_none());
+        assert_eq!(view.selected_ref(), Some("r2"));
+        assert_eq!(view.account(), "bob");
+        assert_eq!(view.avatar(), AvatarState::Real);
+    }
+
+    #[test]
+    fn projection_generation_change_resets_form_and_never_autoselects() {
+        let mut view = ready_view();
+        view.set_account_projection(vec![candidate("alice", "r1")], true, 1);
+        view.arm_first_open_exception();
+        view.set_ready();
+        assert_eq!(view.selected_ref(), Some("r1"));
+        view.set_account_projection(
+            vec![candidate("alice", "r2"), candidate("bob", "r3")],
+            false,
+            2,
+        );
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.avatar(), AvatarState::Default);
+        assert_eq!(view.account(), "");
+        assert_eq!(view.secret_len(), 0);
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        assert_eq!(view.step(), GreeterStep::Account);
+        assert!(view.selector_visible());
+        assert!(!view.two_field_direct());
+        assert!(!view.first_open_armed);
+        view.set_ready();
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.account(), "");
+    }
+
+    #[test]
+    fn direct_fill_remains_available_without_any_candidate() {
+        let mut view = ready_view();
+        view.set_account_projection(Vec::new(), false, 3);
+        view.arm_first_open_exception();
+        view.set_ready();
+        assert!(!view.selector_visible());
+        assert_eq!(view.selected_ref(), None);
+        assert_eq!(view.focus(), GreeterFocus::Account);
+        for character in "carol".chars() {
+            assert!(view.type_char(character));
+        }
+        assert!(view.advance_to_secret());
+        for character in "secret".chars() {
+            assert!(view.type_char(character));
+        }
+        assert!(view.can_submit());
     }
 }

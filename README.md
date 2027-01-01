@@ -205,11 +205,13 @@ Greeter. It authenticates through the human-login PAM service, starts the
 deployment session supervisor and returns to the Greeter on logout. The
 desktop opens only after the session compositor becomes the active producer and
 its first frame is actually presented; authentication and process launch are
-not readiness. This narrowed entry runs cooperative pause/resume and per-Seat
-trusted input shares through each Seat's logind authority event and input
-workers, but does not enable retirement isolation or VT handoff; the formal
-human-login authority proof remains separate work, and real PAM/logind and
-physical-input D/U evidence is still required before readiness is claimed.
+not readiness. The entry runs cooperative pause/resume and per-Seat trusted
+input production through each Seat's logind authority event and input
+workers, and opens the trusted Greeter only after live input shares and a
+real secure presentation are proven; the managed ready file reports the
+resulting live input and Greeter state. VT handoff remains disabled. Real
+PAM/logind and physical-input D/U evidence is still required before
+deployment readiness is claimed.
 
 The C-R6-P protected deployment values (anchor entry and path, per-seat unit
 naming, service account and UID, greeter and user PAM service literals,
@@ -253,6 +255,7 @@ the environment, logs, diagnostics or trace.
 
 `packaging/seatloomd.service`, `packaging/seatloom-session-anchor@.service`,
 `packaging/seatloom-anchor-start.service`, `packaging/seatloom-anchor-start.socket`,
+`packaging/seatloom-account-authority.service`,
 `packaging/tmpfiles.d/seatloom.conf`, `packaging/seatloomd.env.example`,
 `packaging/deployment.json.example`, the socket-activated privileged anchor-start
 broker and both PAM stacks
@@ -522,9 +525,10 @@ than the demo binary, because they need the daemon lifecycle.
 - `crates/seatloomd` — the daemon: `SOCK_SEQPACKET` producer endpoint,
   protected `SOCK_STREAM` control channels (supervisor, host and session),
   process-identity proof checks, the
-  `seatloomd`, `seatloom-domain-host` and `seatloom-support` binaries, and the
-  support entry (`support_info`, `package`), plus the managed-domain control
-  surface (`domain`).
+  `seatloomd`, `seatloom-domain-host`, `seatloom-support` and
+  `seatloom-account-authority` binaries, the persistent per-seat account
+  history and Greeter projection, the support entry (`support_info`,
+  `package`), and the managed-domain control surface (`domain`).
 - `crates/seatloom-example-producer` — minimal third-party Buffer-only
   producer (supervisor + child).
 - `crates/seatloom-example-compositor` — reference client compositor on the

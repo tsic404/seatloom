@@ -51,6 +51,8 @@ seatloom-<version>-<target>.tar.gz.sha256
   bin/seatloom-domain-host
   bin/seatloom-example-producer
   bin/seatloom-support
+  bin/seatloom-anchor-start
+  bin/seatloom-account-authority
   share/doc/seatloom/{README.md,docs/*.md}
   share/seatloom/package.env        # shell-readable identity
   share/seatloom/package.json       # machine-readable identity
@@ -58,6 +60,9 @@ seatloom-<version>-<target>.tar.gz.sha256
   share/seatloom/seatloomd.env.example
   share/seatloom/seatloomd.service
   share/seatloom/seatloom-session-anchor@.service
+  share/seatloom/seatloom-anchor-start.service
+  share/seatloom/seatloom-anchor-start.socket
+  share/seatloom/seatloom-account-authority.service
   share/seatloom/tmpfiles.d/seatloom.conf
   share/seatloom/pam.d/seatloom
   share/seatloom/pam.d/seatloom-greeter
@@ -104,8 +109,10 @@ are symlinks into `current`. The previous version stays on disk.
   protected config is preserved only when it agrees with the installed
   unit/env; conflicting or invalid config, or an unverified greeter stack,
   refuses the install without switching the active version. The installer also installs
-  `seatloomd.service`, `seatloom-session-anchor@.service`, the tmpfiles entry
-  and `seatloomd.env`, and runs `seatloom-support --verify-deployment-config`.
+  `seatloomd.service`, `seatloom-session-anchor@.service`,
+  `seatloom-anchor-start.service`/`.socket`, `seatloom-account-authority.service`,
+  the tmpfiles entry and `seatloomd.env`, and runs
+  `seatloom-support --verify-deployment-config`.
 
 Identity checks:
 
@@ -326,10 +333,26 @@ PAM success that did not register a logind Session is a failure.
 
 The packaged tmpfiles entry creates `/run/seatloom` (root, `0755`),
 `/run/seatloom/managed-sessions` (dedicated service UID, `0700`) and
-`/run/seatloom/runtime` (dedicated service UID, `0700`, for the producer,
+`/run/seatloom/runtime` (dedicated service UID, `0755`, for the producer,
 control, ready and protected channel endpoints) on the
 `/run` tmpfs; `seatloomd.service` has no `RuntimeDirectory=seatloom`, so the
 directory survives a service stop/start and does not survive a reboot. Each
+Seat also keeps its trusted config records and persistent account history under
+`/var/lib/seatloom` (root-owned `0755`, written privately by the service UID).
+The root-run `seatloom-account-authority.service` owns the private account fact
+and admin sockets in `/run/seatloom/runtime` and the persistent authority
+generation; its declaration file `account-authority.json` sits next to the
+deployment config. The facts socket accepts only connections from the declared
+login authority UID and executable (`login_authority_uid`,
+`login_authority_executable`) and verifies each message against the kernel
+peer credentials and a pidfd. The M-5 client verifies the same declaration and
+kernel peer credentials; because the non-root daemon cannot read the root
+authority's `/proc/<pid>/exe`, it uses the root-owned declaration plus the
+peer's kernel credentials and pidfd instead of failing on that read. Channel
+and ticket failures are written to the daemon's stderr so a missing authority
+connection is visible rather than silently dropping history facts. The admin
+socket accepts only connections from `admin_uid` whose process belongs to an
+active local administrator logind session. Each
 Seat has one final record named by its full template instance, owned by the
 service UID with mode `0600`. `seatloomd` is the only writer; the bootstrap
 and anchor never inherit the record file or directory handles, and the
@@ -453,19 +476,23 @@ parent from sysfs, falling back to the verified `rdev`) are isolated together
 because independent write/scanout scope is not proven; a different connector
 list on the same GPU does not split the domain.
 
-This narrowed entry establishes the device session and proves the initial
-`TakeControl(false)`/`TakeDevice` grant; it does not install the per-Seat
-logind event worker for cooperative `PauseDevice`, `ResumeDevice`,
-`force`/`gone`, owner changes or seat removal, and it does not open a managed
-input share. Those capabilities are carried by separate work and are refused
-rather than half-enabled: `vt_allocation`/`vt_timeout_ms`/`pause_timeout_ms`
-values fail closed as `unconfigured`, and the managed entry starts no per-Seat
-libinput source or input worker.
+Every proven Seat also installs its per-Seat logind event worker for
+cooperative `PauseDevice`, `ResumeDevice`, `force`/`gone`, owner changes and
+seat removal, opens managed input shares through the controlled Session's
+`TakeDevice`, and runs a per-Seat libinput source and input worker. The
+Greeter form opens only after live input shares and an actual secure
+presentation on a qualified operating output are proven; while input is
+unproven or the surface cannot be presented, the Seat stays unavailable and
+publishes no form (C-R6). The VT-handoff keys
+`vt_allocation`/`vt_timeout_ms`/`pause_timeout_ms` are still rejected as
+`unconfigured` rather than half-enabled.
 
-The managed ready file reports `ready`, `input=disabled`,
-`greeter=unavailable`, `seats=N` and `managed-sessions=proven`. It does not
-claim Greeter readiness: this narrowed entry has no trusted input production
-path, so the Greeter surface stays closed until that fixture exists.
+The managed ready file reports `ready`, `input=enabled|disabled`,
+`greeter=ready|unavailable`, `seats=N` and `managed-sessions=proven`. The
+input field is `enabled` only while at least one proven Seat holds live
+managed input shares, and the greeter field is `ready` only while at least
+one Seat has actually presented its trusted Greeter form. The file follows
+the live per-Seat state and is refreshed when that state changes.
 
 ### Greeter, authentication and login
 
@@ -535,8 +562,9 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/seatloom.conf
 The installer places `/etc/seatloom/deployment.json` (root-owned `0640`, group
 read for the service account), the
 protected `seatloomd.env`, both anchor units, the root-owned
-`seatloom-anchor-start.service`/`.socket` broker units, the tmpfiles entry and
-the two PAM stacks. The broker socket is the only authorized start interface:
+`seatloom-anchor-start.service`/`.socket` broker units, the root-run
+`seatloom-account-authority.service` unit, the tmpfiles entry and the two PAM
+stacks. The broker socket is the only authorized start interface:
 it has no caller-selectable mode, verb or arbitrary unit, and the installer
 removes any obsolete `50-seatloom.rules` direct `manage-units` grant from an
 older package. `packaging/deployment.json.example` documents the complete schema;
@@ -613,20 +641,27 @@ The command composes one frame, writes the raw linear pixels and prints the
 proof summary (formats, sync types, checksum, sampled pixel).
 
 Both `seatloomd.service` and the per-seat template run as the dedicated
-non-root `seatloom` account. `seatloomd` has only `CAP_SETUID` and
-`CAP_SETGID` (to enter the authenticated user session); it does not join
-generic device groups or take device nodes directly — devices arrive only via
-the proven `TakeDevice` grant. The per-seat anchor unit has only `CAP_SETUID`
-(`CapabilityBoundingSet=CAP_SETUID`) for its design-authorized PAM lifecycle
-elevation, narrowed to `pam_open_session` over the sealed verified greeter
-view and fixed module allowlist; it restores the service UID immediately.
+non-root `seatloom` account. `seatloomd` has `CAP_SETUID`, `CAP_SETGID` and
+`CAP_KILL`: SETUID/SETGID enter the authenticated user session as that user's
+UID, and CAP_KILL ends that session's process group when it logs out; it does
+not join generic device groups or take device nodes directly — devices arrive
+only via the proven `TakeDevice` grant. The per-seat anchor unit has only
+`CAP_SETUID` (`CapabilityBoundingSet=CAP_SETUID`) for its design-authorized
+PAM lifecycle elevation, narrowed to `pam_open_session` over the sealed
+verified greeter view and fixed module allowlist; it restores the service UID
+immediately.
 `seatloomd.service` starts on `graphical.target`
 and conflicts with the VT getty; it must not use `RuntimeDirectory=seatloom`
 because the packaged tmpfiles entry owns `/run/seatloom` and
 `/run/seatloom/managed-sessions` (see the trusted startup records section).
 The runtime endpoints live in `/run/seatloom/runtime`, the only directory
 writable by the non-root service UID; the record directory and its parent
-stay outside it.
+stay outside it. Only the service UID creates or replaces entries there; the
+directory is traversable and the producer socket is connectable from local
+user sessions (`0666`) because the user-domain compositor connects itself so
+the daemon can bind its kernel peer credential to the launch proof (C-107).
+Socket access is not authorization, and the control socket and ready marker
+stay `0600`.
 The control socket is root-owned through `--authority-uid
 0`, so privileged recovery and test actions can use:
 
@@ -699,6 +734,9 @@ recovery and test actions can use:
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --status
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --lock
 sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock --seat 1 --seat-generation 1 --logout
+sudo seatloom-support --control-socket /run/seatloom/runtime/control.sock \
+    --clear-account-history clear-req-1 --clear-account-history-seat <logical-seat-ref> \
+    --clear-account-history-binding-generation <binding-generation>
 ```
 
 `--lock` and `--logout` are display-manager commands: the manager seals input,
@@ -710,6 +748,35 @@ VT yield/resume, hotplug, GPU reset, raw trusted-layer or input mutations)
 return `managed` with zero effect on any Seat; `--lock`/`--logout` (and
 `SeatLock`/`SeatLogout` only as upper-level requests) still enter the
 display-manager state machine, which is the sole effect writer.
+
+The Greeter projection is limited to confirmed eligible accounts from the
+trusted account authority (C-71-A/A1/A2/A3). A login attempt first opens an
+opaque single-use ticket bound to the attempt, the account name and the
+peer's kernel identity; the login authority redeems that ticket only after
+PAM confirms a successful login, and only then does the account authority
+mint or reuse the opaque account reference. Persistent account history is
+written from that authority-issued fact, never from a self-reported account
+name, and only after the first frame is proven and live input is open. Zero or
+one eligible account hides the selector, and the first
+trusted Greeter open transiently prefills a single account while its first
+edit clears the selection and secret (AC-262). The trusted local control
+plane clears one seat's history only through an authenticated administrator
+session: `seatloom-support --clear-account-history` opens a one-shot
+administrator session on the root-only account authority admin socket,
+for a caller whose process is authenticated by logind as an active local
+administrator session, then requests an `authorization_context` bound to the
+session principal,
+`request_ref`, target `logical_seat_ref`, `binding_generation` and a
+monotonic deadline, then sends `ClearAccountHistory { request_ref,
+logical_seat_ref, binding_generation, authorization_context }`. `seatloomd`
+verifies that context once with the authority before touching history, so a
+same-UID control client or admin-socket caller without an authenticated
+administrator session is rejected with `unauthorized`. The operation is
+idempotent per `request_ref`, rejects a
+wrong binding with `stale_target` or an unknown seat with `unknown_target`,
+and echoes only `result`, `request_ref`, `logical_seat_ref` and the
+requested `binding_generation`. Established logins are not revoked by a
+clear.
 
 `seatloom-support --control-socket <path> --seat <id> --seat-generation <gen>
 --status` reads the per-Seat state and evidence (`state`, `input_sealed`,
@@ -780,10 +847,11 @@ sessions. The session agent submits `PrepareLaunch` and `LaunchSupervised`;
 the daemon spawns the application and confirms its kernel identity, so a
 launch and its window facts are reachable on the formal `--display-manager`
 path.
-Under the formal service identity (`CAP_SETUID`/`CAP_SETGID` ambient and
-bounding, no `CAP_KILL`), the supervisor observes a foreign-UID host through
-the held pidfd's poll notification and `/proc/<pid>/stat`, never by sending a
-signal: an `EPERM` on signal 0 or `pidfd_send_signal` is not exit evidence.
+Under the formal service identity (`CAP_SETUID`/`CAP_SETGID`/`CAP_KILL`
+ambient and bounding), the supervisor observes a foreign-UID host through the
+held pidfd's poll notification and `/proc/<pid>/stat`; signal permission is
+never exit evidence, and an `EPERM` on signal 0 or `pidfd_send_signal` is not
+treated as exit evidence.
 An explicit `POLLIN`/`POLLHUP` notification from the bound pidfd takes
 priority; a live pidfd whose `/proc/<pid>/stat` entry is missing or
 unreadable is `Unknown`, never `Exited`, and `POLLERR` alone is not an exit

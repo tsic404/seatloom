@@ -15,11 +15,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
-    Authenticator, AuthorityBinding, DeviceResumeProof, Engine, GreeterAction, GreeterChallenge,
-    GreeterPhase, GreeterPurpose, ProcessSessionLauncher, SeatState, SessionLaunch,
-    SessionLauncher, TrustedLayerKind,
+    AccountCandidate, Authenticator, AuthorityBinding, DeviceResumeProof, Engine, GreeterAction,
+    GreeterChallenge, GreeterPhase, GreeterPurpose, ProcessSessionLauncher, SeatState,
+    SessionLaunch, SessionLauncher, TrustedLayerKind,
 };
 
+use crate::account_history::{AccountHistoryRuntime, LoginAccountFact, ProjectionSnapshot};
 use crate::cleanup::{AuthResultOutcome, CleanupExecutor, SessionLease};
 use crate::control::TrustedInputEvent;
 use crate::effect::{
@@ -274,6 +275,14 @@ struct AttemptOwner {
     /// `Some(unavailable)` while a complete negative result is waiting for
     /// the Engine/job locks to withdraw its challenge and publish the form.
     negative: Option<bool>,
+    success_seq: Option<u64>,
+    login_fact: Option<LoginAccountFact>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingLoginFact {
+    seq: u64,
+    fact: LoginAccountFact,
 }
 
 impl AttemptOwner {
@@ -383,6 +392,9 @@ pub struct DisplayManager {
     has_authenticator: bool,
     vt_commit: Option<Arc<VtCommit>>,
     session_control_path: Option<PathBuf>,
+    account_history: Option<Arc<AccountHistoryRuntime>>,
+    pending_login_fact: Option<PendingLoginFact>,
+    pending_projection: Option<(ProjectionSnapshot, bool)>,
     #[cfg(test)]
     on_acceptance_revoked: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -544,9 +556,16 @@ impl DisplayManager {
             has_authenticator,
             vt_commit: None,
             session_control_path: None,
+            account_history: None,
+            pending_login_fact: None,
+            pending_projection: None,
             #[cfg(test)]
             on_acceptance_revoked: None,
         }
+    }
+
+    pub(crate) fn set_account_history(&mut self, history: Arc<AccountHistoryRuntime>) {
+        self.account_history = Some(history);
     }
 
     pub fn set_vt_commit(&mut self, commit: Arc<VtCommit>) {
@@ -748,6 +767,15 @@ impl DisplayManager {
             false
         };
         let state = if reopen {
+            self.prepare_greeter_projection(true);
+            if let Some(projection) = self.pending_projection_payload() {
+                self.view
+                    .set_account_projection(projection.0.clone(), projection.1, projection.2);
+                if projection.3 {
+                    self.view.arm_first_open_exception();
+                }
+            }
+            self.pending_projection = None;
             self.view.set_ready();
             let state = self.committer.present_initial(&mut self.view, true, true)?;
             let (seat_generation, challenge) = self.committer.greeter_route();
@@ -1041,6 +1069,16 @@ impl DisplayManager {
     fn handle_key(&mut self, code: u32) {
         match code {
             1 => self.cancel_attempt(),
+            103 | 105 => {
+                if self.view.selector_move(-1) {
+                    self.dirty = true;
+                }
+            }
+            106 | 108 => {
+                if self.view.selector_move(1) {
+                    self.dirty = true;
+                }
+            }
             14 => {
                 if self.view.backspace() {
                     self.dirty = true;
@@ -1079,6 +1117,16 @@ impl DisplayManager {
         self.enforce_attempt_status();
         if self.attempt.is_some() || !self.view.can_submit() {
             return;
+        }
+        if let Some(selected_ref) = self.view.selected_ref() {
+            if let Some(history) = self.account_history.as_ref() {
+                let (seat_generation, _) = self.committer.greeter_route();
+                let view_generation = self.authority.view_generation();
+                if !history.validate_selection(&selected_ref, seat_generation, view_generation) {
+                    self.fail_acceptance_without_attempt();
+                    return;
+                }
+            }
         }
         if !self.cleanup.is_healthy() {
             self.view.set_unavailable();
@@ -1156,6 +1204,8 @@ impl DisplayManager {
             revoke: None,
             view_action: AttemptView::Expire,
             negative: None,
+            success_seq: None,
+            login_fact: None,
         });
         self.spawn_acceptance_monitor(handle, fallback, deadline, view_generation, form_attempt_id);
         self.enforce_attempt_status();
@@ -1674,6 +1724,12 @@ impl DisplayManager {
                     attempt.phase = AttemptPhase::Running;
                     attempt.binding = Some(result_binding);
                     attempt.job_verified = true;
+                    if !unlock && attempt.success_seq.is_none() {
+                        attempt.success_seq = self
+                            .account_history
+                            .as_ref()
+                            .and_then(|history| history.allocate_success_seq());
+                    }
                     if recorded {
                         if let Some(starter) = &self.starter {
                             starter.try_send(StartRequest::Auth {
@@ -2652,6 +2708,24 @@ impl DisplayManager {
             .attempt
             .as_mut()
             .and_then(|attempt| attempt.deferred_result.take());
+        if let Some(AuthResultOutcome::Success { identity, .. }) = decision.as_ref() {
+            let needs_fact = self.attempt.as_ref().is_some_and(|attempt| {
+                attempt.purpose == GreeterPurpose::Login && attempt.login_fact.is_none()
+            });
+            if needs_fact {
+                if let Some(history) = self.account_history.clone() {
+                    let verified = identity
+                        .account_fact
+                        .as_ref()
+                        .and_then(|fact| history.verify_login_fact(fact));
+                    if let Some(fact) = verified {
+                        if let Some(attempt) = self.attempt.as_mut() {
+                            attempt.login_fact = Some(fact);
+                        }
+                    }
+                }
+            }
+        }
         let pam_service = self
             .attempt
             .as_ref()
@@ -2715,6 +2789,17 @@ impl DisplayManager {
                 identity,
                 cleanup,
             }) => {
+                let login_fact = self
+                    .attempt
+                    .as_ref()
+                    .and_then(|attempt| attempt.login_fact.clone());
+                let success_seq = self
+                    .attempt
+                    .as_ref()
+                    .and_then(|attempt| attempt.success_seq);
+                if let (Some(seq), Some(fact)) = (success_seq, login_fact) {
+                    self.pending_login_fact = Some(PendingLoginFact { seq, fact });
+                }
                 self.finish_settled_attempt(handle);
                 self.attempt = None;
                 self.pending_session = Some(PendingSession {
@@ -3146,7 +3231,10 @@ impl DisplayManager {
             &mut cleanup,
             &mut self.view,
         ) {
-            CommitOutcome::Committed(SessionReadyOutcome::Active) => {
+            CommitOutcome::Committed(SessionReadyOutcome::Active { retired }) => {
+                if let Some(retired) = retired {
+                    self.cleanup_retired(retired);
+                }
                 if let Some(state) = self.committer.try_state() {
                     self.last_state = Some(state);
                 }
@@ -3194,6 +3282,12 @@ impl DisplayManager {
         };
         if matches!(state, SeatState::Paused | SeatState::Quarantined) {
             return;
+        }
+        let retry_ready = self.pending_session.as_ref().is_some_and(|pending| {
+            pending.ready.is_some() && self.committer.now() < pending.deadline
+        });
+        if retry_ready {
+            self.activate_pending_session();
         }
         let expired_pending = self
             .pending_session
@@ -3382,6 +3476,12 @@ impl DisplayManager {
                 AttemptPhase::Invalidated | AttemptPhase::Settling
             )
         });
+        if state == SeatState::Greeter
+            && self.last_state == Some(SeatState::Greeter)
+            && !invalidation_pending
+        {
+            self.sync_greeter_projection();
+        }
         if self.last_state != Some(state) && !invalidation_pending {
             match state {
                 SeatState::Retiring => {
@@ -3401,20 +3501,28 @@ impl DisplayManager {
                 | SeatState::Locked
                 | SeatState::Preparing
                 | SeatState::Recovering => {
+                    if state == SeatState::Greeter {
+                        let arm = matches!(self.last_state, None | Some(SeatState::Desktop));
+                        self.prepare_greeter_projection(arm);
+                    }
+                    let projection = self.pending_projection_payload();
                     let publication = self.form_gate(true);
-                    let outcome = self.committer.commit_state_presentation(
+                    let outcome = self.committer.commit_state_presentation_with_projection(
                         &mut self.view,
                         state,
                         publication,
+                        projection,
                     );
                     match outcome {
                         CommitOutcome::Committed(_) => {
+                            if state == SeatState::Greeter {
+                                self.pending_projection = None;
+                            }
                             self.apply_presented(outcome);
                         }
                         CommitOutcome::Busy | CommitOutcome::Deferred => {}
                         CommitOutcome::Rejected(_) | CommitOutcome::Uncertain(_) => {
                             self.apply_presented(outcome);
-                            self.last_state = Some(state);
                         }
                     }
                 }
@@ -3439,11 +3547,104 @@ impl DisplayManager {
                 }
             }
         }
+        match state {
+            SeatState::Desktop => self.maybe_record_login_success(),
+            SeatState::Greeter | SeatState::Locked => self.pending_login_fact = None,
+            _ => {}
+        }
+    }
+
+    fn prepare_greeter_projection(&mut self, arm: bool) {
+        if self.pending_projection.is_some() {
+            return;
+        }
+        let Some(history) = self.account_history.clone() else {
+            return;
+        };
+        let Some((seat_generation, _)) = self.committer.try_greeter_route() else {
+            return;
+        };
+        let view_generation = self.authority.view_generation();
+        let snapshot = history.refresh_projection(seat_generation, view_generation);
+        self.pending_projection = Some((snapshot, arm));
+    }
+
+    /// A trusted clear changes the projection generation while the Greeter is
+    /// already presented. Apply the new projection and withdraw any submission
+    /// started from the invalidated one.
+    fn sync_greeter_projection(&mut self) {
+        let Some(history) = self.account_history.clone() else {
+            return;
+        };
+        if self.view.projection_generation() == history.projection_generation() {
+            return;
+        }
+        if self.attempt.is_some() {
+            self.invalidate_attempt(Vec::new(), AttemptView::Stale);
+            return;
+        }
+        let Some(snapshot) = history.latest_projection() else {
+            return;
+        };
+        self.view.set_account_projection(
+            snapshot.candidates,
+            snapshot.single_account_eligible,
+            snapshot.generation,
+        );
+        self.dirty = true;
+    }
+
+    fn pending_projection_payload(&self) -> Option<(Vec<AccountCandidate>, bool, u64, bool)> {
+        self.pending_projection.as_ref().map(|(snapshot, arm)| {
+            (
+                snapshot.candidates.clone(),
+                snapshot.single_account_eligible,
+                snapshot.generation,
+                *arm,
+            )
+        })
+    }
+
+    fn maybe_record_login_success(&mut self) {
+        let Some(pending) = self.pending_login_fact.clone() else {
+            return;
+        };
+        let Some(history) = self.account_history.clone() else {
+            self.pending_login_fact = None;
+            return;
+        };
+        let ready = {
+            let engine = self.committer.engine();
+            let ready = match engine.try_lock() {
+                Ok(engine) => {
+                    engine.system().state() == SeatState::Desktop
+                        && engine.system().lifecycle().first_frame_proven()
+                        && self.live_input_available()
+                }
+                Err(_) => return,
+            };
+            ready
+        };
+        if !ready {
+            return;
+        }
+        self.pending_login_fact = None;
+        if history.record_login_success(
+            pending.seq,
+            &pending.fact.account_ref,
+            &pending.fact.display_name,
+        ) {
+            if let Some((seat_generation, _)) = self.committer.try_greeter_route() {
+                let view_generation = self.authority.view_generation();
+                let _ = history.refresh_projection(seat_generation, view_generation);
+            }
+        }
     }
 
     /// Clear the transient attempt state when the Seat leaves the normal
     /// lifecycle for a paused or isolated state.
     fn abandon_pending_on_stop(&mut self) -> bool {
+        self.pending_login_fact = None;
         let had_attempt = self.attempt.is_some();
         if had_attempt {
             self.invalidate_attempt(Vec::new(), AttemptView::Suppress);
@@ -3597,6 +3798,7 @@ fn key_character(code: u32, shift: bool) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::fd::BorrowedFd;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3605,7 +3807,7 @@ mod tests {
     use std::thread;
 
     use seatloom_core::credential::CredentialSigner;
-    use seatloom_core::greeter::{AccountCandidate, GreeterFocus, GreeterStep};
+    use seatloom_core::greeter::{AccountCandidate, AvatarState, GreeterFocus, GreeterStep};
     use seatloom_core::{
         AuthDecision, AuthRequest, AuthStage, BackendDecision, BackendFrame, Clock, DeviceEvent,
         EngineConfig, HeadlessBackend, Inbound, InputKind, ManualClock, OutputConfig, PeerIdentity,
@@ -3614,6 +3816,7 @@ mod tests {
     };
     use seatloom_protocol::{ActivateProducer, Hello, Message, SubmitBuffer, VersionRange};
 
+    use crate::account_history::{ClearHistoryRequest, ClearHistoryResult};
     use crate::cleanup::{CleanupExecutor, CleanupResource};
     use crate::effect::{
         ActiveKind, ActiveWait, AuthorityKind, BeginAuthOutcome, SeatBinding, SeatEffectCommitter,
@@ -4100,6 +4303,7 @@ mod tests {
             home: PathBuf::from("/home/tester"),
             shell: PathBuf::from("/bin/sh"),
             pam_env: Vec::new(),
+            account_fact: None,
         }
     }
 
@@ -7264,6 +7468,82 @@ mod tests {
             fixture.launcher.terminated.load(Ordering::SeqCst)
         });
         assert!(fixture.launcher.terminated.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn session_ready_retries_after_a_transient_busy_commit_before_timeout() {
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth);
+        fixture.manager.config.preparation_timeout = Duration::from_millis(300);
+        fixture.manager.committer.force_next_session_ready_busy();
+        fixture.manager.start().expect("start");
+        submit_credentials(&mut fixture, "alice");
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.active_session().is_some()
+        });
+        assert!(!fixture.launcher.terminated.load(Ordering::SeqCst));
+    }
+
+    fn install_current_domain_host(fixture: &mut Fixture) -> crate::domain::SharedDomainHosts {
+        use crate::domain;
+        use crate::proc::{process_group, process_start_time};
+        use seatloom_domain_host::{HostScope, ProcessIdentity};
+
+        let hosts = domain::new_service(Some(domain::self_binding()));
+        let pid = std::process::id();
+        let uid = nix::unistd::getuid().as_raw();
+        let start_time = process_start_time(pid).expect("host start time");
+        let group = process_group(pid).expect("host process group");
+        let scope = HostScope {
+            login_instance: 1,
+            login_generation: 1,
+            domain: 1,
+            seat: 1,
+            uid,
+        };
+        domain::register_login(&hosts, scope).expect("register login scope");
+        hosts
+            .lock()
+            .expect("domain host lock")
+            .start_host_with_renderer(
+                domain::self_peer(),
+                1,
+                ProcessIdentity {
+                    pid,
+                    start_time,
+                    uid,
+                    supervised_instance: group,
+                },
+                1,
+            )
+            .expect("install current host");
+        fixture.manager.set_domain_hosts(hosts.clone());
+        hosts
+    }
+
+    #[test]
+    fn session_start_timeout_retires_the_registered_domain_host() {
+        let mut alice = identity("alice");
+        alice.uid = nix::unistd::getuid().as_raw();
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: alice,
+            session: None,
+        }]);
+        let mut fixture = Fixture::new(auth);
+        fixture.manager.config.preparation_timeout = Duration::from_millis(300);
+        *fixture.launcher.delay.lock().expect("delay") = Duration::from_millis(1200);
+        let hosts = install_current_domain_host(&mut fixture);
+        fixture.manager.start().expect("start");
+        submit_credentials(&mut fixture, "alice");
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.view().phase() == GreeterPhase::Failed
+        });
+        let guard = hosts.lock().expect("domain host lock");
+        assert!(guard.current_host(1).is_none());
+        assert!(guard.supervisor().scope(1).is_none());
     }
 
     #[test]
@@ -13257,5 +13537,447 @@ mod tests {
         assert!(!fixture.manager.view().can_submit());
         assert!(fixture.authority.has_pending_recovery());
         assert_eq!(fixture.auth.starts.load(Ordering::SeqCst), 0);
+    }
+
+    struct TestHistory {
+        root: PathBuf,
+        handle: crate::account_authority::AccountAuthorityHandle,
+        history: Arc<AccountHistoryRuntime>,
+    }
+
+    impl Drop for TestHistory {
+        fn drop(&mut self) {
+            self.handle.stop();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn history_deployment_config(service_uid: u32) -> crate::deployment::DeploymentConfig {
+        let value = serde_json::json!({
+            "generation": "gen-1",
+            "anchor_executable": "/usr/local/bin/seatloomd",
+            "anchor_entry": "session-bootstrap",
+            "user_session_entry": "/usr/libexec/luwe-session",
+            "domain_host_executable": "/usr/libexec/seatloom-domain-host",
+            "domain_host_display_min": 100,
+            "domain_host_display_max": 999,
+            "domain_host_attach_timeout_ms": 5000,
+            "domain_host_stop_timeout_ms": 2000,
+            "seat_unit_template": "seatloom-session-anchor@%i.service",
+            "service_account": "seatloom",
+            "service_uid": service_uid,
+            "greeter_pam_service": "seatloom-greeter",
+            "user_pam_service": "seatloom",
+            "user_pam_runtime_view": {
+                "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+                "service_policy": {"path": "/etc/pam.d/seatloom", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+                "included_policies": [],
+                "modules": [
+                    {"path": "/usr/lib/security/pam_unix.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+                ]
+            },
+            "greeter_pam_runtime_view": {
+                "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+                "service_policy": {"path": "/etc/pam.d/seatloom-greeter", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+                "included_policies": [],
+                "modules": [
+                    {"path": "/usr/lib/security/pam_systemd.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+                ]
+            },
+            "greeter_pam_stack_verified": true,
+            "channel_path": "/run/seatloom/runtime/anchor.sock",
+            "channel_mode": 0o600,
+            "systemd_version_min": 255,
+            "logind_version_min": 255,
+            "session_start_timeout_ms": 5000,
+            "login_accept_timeout_ms": 1500,
+            "take_control_timeout_ms": 1000,
+            "avatar_authority": "org.freedesktop.Accounts",
+            "avatar_formats": ["png"],
+            "avatar_max_bytes": 262144,
+            "avatar_max_pixels": 512,
+            "release_tier": "managed",
+            "seats": [{"logical_seat": "left", "system_seat": "seat0", "card": "/dev/dri/card0"}]
+        });
+        crate::deployment::DeploymentConfig::parse(&value.to_string()).expect("deployment config")
+    }
+
+    fn test_history(name: &str) -> TestHistory {
+        use crate::account_authority::{
+            start, test_support, write_declaration, AccountAuthorityConfig, ACCOUNT_ADMIN_SOCKET,
+            ACCOUNT_DECLARATION_FILE, ACCOUNT_FACTS_SOCKET,
+        };
+        let root = PathBuf::from("/tmp").join(format!(
+            "sl-dm-{name}-{}",
+            crate::account_store::random_hex(6).expect("nonce")
+        ));
+        let runtime = root.join("r");
+        fs::create_dir_all(&runtime).expect("runtime");
+        let state_root = root.join("state");
+        fs::create_dir_all(&state_root).expect("state");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let gid = nix::unistd::Gid::effective().as_raw();
+        let config = history_deployment_config(uid);
+        crate::config_records::sync_config_records(&config, "digest-1", &state_root)
+            .expect("records");
+        let declaration = root.join(ACCOUNT_DECLARATION_FILE);
+        let facts_socket = runtime.join(ACCOUNT_FACTS_SOCKET);
+        let admin_socket = runtime.join(ACCOUNT_ADMIN_SOCKET);
+        write_declaration(
+            &declaration,
+            &test_support::test_authority_declaration(
+                uid,
+                facts_socket.clone(),
+                admin_socket.clone(),
+            ),
+        )
+        .expect("declaration");
+        let handle = start(AccountAuthorityConfig {
+            state_root: state_root.clone(),
+            facts_socket,
+            admin_socket,
+            service_uid: uid,
+            service_gid: gid,
+            admin_uid: uid,
+            declaration_path: Some(declaration.clone()),
+            admin_sessions: test_support::default_test_admin_sessions(),
+        })
+        .expect("start authority");
+        let history = AccountHistoryRuntime::new(
+            state_root,
+            declaration,
+            "left".to_string(),
+            "seat0".to_string(),
+            uid,
+        );
+        TestHistory {
+            root,
+            handle,
+            history,
+        }
+    }
+
+    fn record_known_account(history: &AccountHistoryRuntime, account: &str) -> String {
+        let fact = history.confirm_login_for_tests(account);
+        let seq = history.allocate_success_seq().expect("allocate");
+        assert!(history.record_login_success(seq, &fact.account_ref, &fact.display_name));
+        fact.account_ref
+    }
+
+    fn identity_with_fact(
+        history: &AccountHistoryRuntime,
+        account: &str,
+    ) -> seatloom_core::UserIdentity {
+        seatloom_core::UserIdentity {
+            account_fact: Some(history.confirm_login_for_tests(account)),
+            ..identity(account)
+        }
+    }
+
+    #[test]
+    fn greeter_projection_prefills_a_single_known_account_on_first_open_and_edit_clears_it() {
+        let harness = test_history("single-open");
+        record_known_account(&harness.history, "alice");
+        let mut fixture = Fixture::new(FakeAuth::new(Vec::new()));
+        fixture.manager.set_account_history(harness.history.clone());
+        fixture.manager.start().expect("start");
+        let projected_ref = harness
+            .history
+            .latest_projection()
+            .expect("projection")
+            .candidates[0]
+            .opaque_ref
+            .clone();
+        assert_eq!(fixture.manager.view().account(), "alice");
+        assert_eq!(fixture.manager.view().selected_ref(), Some(projected_ref));
+        assert_eq!(fixture.manager.view().avatar(), AvatarState::Real);
+        assert_eq!(fixture.manager.view().focus(), GreeterFocus::Secret);
+        assert_eq!(fixture.manager.view().step(), GreeterStep::Secret);
+        assert!(fixture.manager.view().two_field_direct());
+        assert_eq!(fixture.manager.view().account_candidates().len(), 1);
+        assert!(!fixture.manager.view().selector_visible());
+
+        fixture.type_text("pw");
+        assert_eq!(fixture.manager.view().secret_len(), 2);
+        for _ in 0..3 {
+            fixture.press(15);
+        }
+        assert_eq!(fixture.manager.view().focus(), GreeterFocus::Account);
+        fixture.type_text("x");
+        assert_eq!(fixture.manager.view().selected_ref(), None);
+        assert_eq!(fixture.manager.view().avatar(), AvatarState::Default);
+        assert_eq!(fixture.manager.view().secret_len(), 0);
+        assert_eq!(fixture.manager.view().account(), "alicex");
+    }
+
+    #[test]
+    fn greeter_projection_shows_an_unselected_selector_for_multiple_accounts() {
+        let harness = test_history("multi-selector");
+        record_known_account(&harness.history, "alice");
+        record_known_account(&harness.history, "bob");
+        let mut fixture = Fixture::new(FakeAuth::new(Vec::new()));
+        fixture.manager.set_account_history(harness.history.clone());
+        fixture.manager.start().expect("start");
+        assert_eq!(fixture.manager.view().account_candidates().len(), 2);
+        assert!(fixture.manager.view().selector_visible());
+        assert_eq!(fixture.manager.view().selected_ref(), None);
+        assert_eq!(fixture.manager.view().avatar(), AvatarState::Default);
+        assert_eq!(fixture.manager.view().account(), "");
+        assert_eq!(fixture.manager.view().focus(), GreeterFocus::Account);
+        assert!(!fixture.manager.view().two_field_direct());
+    }
+
+    #[test]
+    fn login_success_writes_history_only_after_the_first_frame_is_proven() {
+        let harness = test_history("success-write");
+        let history = harness.history.clone();
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity_with_fact(&history, "alice"),
+            session: None,
+        }]));
+        fixture.manager.set_account_history(history.clone());
+        fixture.manager.start().expect("start");
+        submit_credentials(&mut fixture, "alice");
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.view().phase() == GreeterPhase::Preparing
+        });
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.active_session().is_some()
+        });
+        fixture.manager.poll();
+        let (records, allocated, watermark, _) = history.history_state_for_tests();
+        assert!(
+            records.is_empty(),
+            "a prepared session is not a proven login"
+        );
+        assert_eq!((allocated, watermark), (1, 0));
+
+        let (_conn, producer_id) = activate_existing_producer(&fixture.engine, 1, 1);
+        fixture.manager.poll();
+        let (records, _, watermark, _) = history.history_state_for_tests();
+        assert!(records.is_empty(), "no first frame means no history write");
+        assert_eq!(watermark, 0);
+
+        {
+            let mut engine = fixture.engine.lock().expect("engine");
+            engine.system_mut().first_frame_presented(
+                seatloom_core::FirstFrameProof::current(true, true, true, true, true),
+                RouteFacts {
+                    domain: 1,
+                    producer_id,
+                    authorization_generation: 1,
+                },
+            );
+        }
+        fixture.manager.poll();
+        assert_eq!(
+            fixture.engine.lock().expect("engine").system().state(),
+            SeatState::Desktop
+        );
+        let (records, allocated, watermark, _) = history.history_state_for_tests();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].display_name, "alice");
+        assert_eq!((allocated, watermark), (1, 1));
+
+        fixture.manager.poll();
+        let (records, allocated, watermark, _) = history.history_state_for_tests();
+        assert_eq!(records.len(), 1);
+        assert_eq!((allocated, watermark), (1, 1));
+    }
+
+    #[test]
+    fn denied_login_and_unproven_preparation_write_no_history() {
+        let denied = test_history("denied");
+        let denied_history = denied.history.clone();
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Denied]));
+        fixture.manager.set_account_history(denied_history.clone());
+        fixture.manager.start().expect("start");
+        submit_credentials(&mut fixture, "alice");
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.view().phase() == GreeterPhase::Failed
+        });
+        let (records, allocated, watermark, _) = denied_history.history_state_for_tests();
+        assert!(records.is_empty());
+        assert_eq!((allocated, watermark), (1, 0));
+
+        let prepared = test_history("prepared");
+        let prepared_history = prepared.history.clone();
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity_with_fact(&prepared_history, "alice"),
+            session: None,
+        }]));
+        fixture
+            .manager
+            .set_account_history(prepared_history.clone());
+        fixture.manager.start().expect("start");
+        submit_credentials(&mut fixture, "alice");
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.view().phase() == GreeterPhase::Preparing
+        });
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.active_session().is_some()
+        });
+        fixture.manager.poll();
+        let (records, _, watermark, _) = prepared_history.history_state_for_tests();
+        assert!(records.is_empty());
+        assert_eq!(watermark, 0);
+    }
+
+    #[test]
+    fn login_without_an_authority_issued_fact_writes_no_history() {
+        let harness = test_history("self-reported");
+        let history = harness.history.clone();
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity("alice"),
+            session: None,
+        }]));
+        fixture.manager.set_account_history(history.clone());
+        enter_desktop(&mut fixture);
+        let (records, allocated, watermark, _) = history.history_state_for_tests();
+        assert!(
+            records.is_empty(),
+            "a self-reported name is not an authority-issued account reference"
+        );
+        assert_eq!((allocated, watermark), (1, 0));
+
+        let forged_harness = test_history("forged-fact");
+        let forged_history = forged_harness.history.clone();
+        let forged = seatloom_core::UserIdentity {
+            account_fact: Some(seatloom_core::auth::LoginAccountFact {
+                account_ref: "alice".to_string(),
+                display_name: "alice".to_string(),
+                authority_generation: 1,
+            }),
+            ..identity("alice")
+        };
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Success {
+            identity: forged,
+            session: None,
+        }]));
+        fixture.manager.set_account_history(forged_history.clone());
+        enter_desktop(&mut fixture);
+        let (records, _, watermark, _) = forged_history.history_state_for_tests();
+        assert!(records.is_empty());
+        assert_eq!(watermark, 0);
+        assert!(
+            matches!(
+                crate::account_authority::admin_request(
+                    &forged_harness.handle.admin_socket,
+                    &crate::account_authority::AdminRequest::ShowAccount {
+                        account: "alice".to_string(),
+                    },
+                )
+                .expect("admin"),
+                crate::account_authority::AdminResponse::Err { .. }
+            ),
+            "a self-reported name must never create an authority account"
+        );
+    }
+
+    #[test]
+    fn clear_while_logged_in_keeps_the_session_and_empties_the_projection_on_logout() {
+        let harness = test_history("clear-desktop");
+        let history = harness.history.clone();
+        let mut fixture = Fixture::new(FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity_with_fact(&history, "alice"),
+            session: None,
+        }]));
+        fixture.manager.set_account_history(history.clone());
+        enter_desktop(&mut fixture);
+        assert_eq!(history.history_state_for_tests().0.len(), 1);
+        let binding = history.current_binding().expect("binding");
+        let reply = history.clear_authorized_for_tests(ClearHistoryRequest {
+            request_ref: "clear-desktop-1".to_string(),
+            logical_seat_ref: binding.logical_seat_ref.clone(),
+            binding_generation: binding.binding_generation,
+        });
+        assert_eq!(reply.result, ClearHistoryResult::Completed);
+        assert_eq!(
+            fixture.engine.lock().expect("engine").system().state(),
+            SeatState::Desktop
+        );
+        assert_eq!(fixture.manager.active_session(), Some(42));
+        assert!(history.history_state_for_tests().0.is_empty());
+
+        fixture.launcher.exits.store(true, Ordering::SeqCst);
+        poll_until(&mut fixture, |fixture| {
+            fixture.engine.lock().expect("engine").system().state() == SeatState::Greeter
+        });
+        assert_eq!(fixture.manager.view().phase(), GreeterPhase::Ready);
+        assert_eq!(fixture.manager.view().account(), "");
+        assert_eq!(fixture.manager.view().selected_ref(), None);
+        assert!(fixture.manager.view().account_candidates().is_empty());
+    }
+
+    #[test]
+    fn clear_during_an_inflight_attempt_blocks_its_late_success_event() {
+        let harness = test_history("clear-inflight");
+        let history = harness.history.clone();
+        record_known_account(&history, "alice");
+        let auth = FakeAuth::new(vec![AuthDecision::Success {
+            identity: identity_with_fact(&history, "alice"),
+            session: None,
+        }]);
+        let gate = auth.block_finish();
+        let mut fixture = Fixture::new(auth);
+        fixture.manager.set_account_history(history.clone());
+        fixture.manager.start().expect("start");
+        assert_eq!(fixture.manager.view().account(), "alice");
+        fixture.type_text("hunter2");
+        fixture.press(28);
+        poll_until(&mut fixture, |fixture| {
+            fixture.auth.finish_entered.load(Ordering::SeqCst) == 1
+        });
+
+        let binding = history.current_binding().expect("binding");
+        let reply = history.clear_authorized_for_tests(ClearHistoryRequest {
+            request_ref: "clear-inflight-1".to_string(),
+            logical_seat_ref: binding.logical_seat_ref.clone(),
+            binding_generation: binding.binding_generation,
+        });
+        assert_eq!(reply.result, ClearHistoryResult::Completed);
+        fixture.manager.poll();
+        gate.send(()).expect("release auth");
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.view().phase() == GreeterPhase::Preparing
+        });
+        poll_until(&mut fixture, |fixture| {
+            fixture.manager.active_session().is_some()
+        });
+        let (_conn, producer_id) = activate_existing_producer(&fixture.engine, 1, 1);
+        fixture.manager.poll();
+        {
+            let mut engine = fixture.engine.lock().expect("engine");
+            engine.system_mut().first_frame_presented(
+                seatloom_core::FirstFrameProof::current(true, true, true, true, true),
+                RouteFacts {
+                    domain: 1,
+                    producer_id,
+                    authorization_generation: 1,
+                },
+            );
+        }
+        fixture.manager.poll();
+        assert_eq!(
+            fixture.engine.lock().expect("engine").system().state(),
+            SeatState::Desktop
+        );
+        fixture.manager.poll();
+        let (records, allocated, watermark, _) = history.history_state_for_tests();
+        assert!(
+            records.is_empty(),
+            "a pre-clear success event must not write"
+        );
+        assert_eq!(watermark, 2);
+        assert_eq!(allocated, 2);
+
+        fixture.launcher.exits.store(true, Ordering::SeqCst);
+        poll_until(&mut fixture, |fixture| {
+            fixture.engine.lock().expect("engine").system().state() == SeatState::Greeter
+        });
+        assert_eq!(fixture.manager.view().phase(), GreeterPhase::Ready);
+        assert_eq!(fixture.manager.view().account(), "");
+        assert_eq!(fixture.manager.view().selected_ref(), None);
+        assert!(fixture.manager.view().account_candidates().is_empty());
     }
 }

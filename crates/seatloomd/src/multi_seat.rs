@@ -24,6 +24,7 @@ use seatloom_core::{
 };
 use seatloom_domain_host::{ControlChannel, ControlPeer, SupervisorBinding};
 
+use crate::account_history::{AccountHistoryRuntime, ClearHistoryRequest, ClearHistoryResult};
 use crate::control::{self, ControlResponse, SeatRecord, SeatStatusItem, SeatTarget};
 use crate::display_manager::{
     DisplayCommandQueue, DisplayManager, DisplayManagerConfig, DisplayOutput,
@@ -126,6 +127,7 @@ pub type SeatDisplayDeps = (
     Option<Arc<dyn Authenticator>>,
     Option<Arc<dyn SessionLauncher>>,
     bool,
+    Option<Arc<AccountHistoryRuntime>>,
 );
 
 pub struct SeatRuntime {
@@ -141,6 +143,7 @@ pub struct SeatRuntime {
     flags: Arc<SeatFlags>,
     device_card: Option<String>,
     render_plane: Option<Arc<Mutex<crate::render_plane::RenderPlane>>>,
+    account_history: Option<Arc<AccountHistoryRuntime>>,
 }
 
 impl SeatRuntime {
@@ -295,7 +298,9 @@ impl SeatRuntime {
         let mut gate = None;
         let mut display_thread = None;
         let shutdown = Arc::new(AtomicBool::new(false));
-        if let Some((config, auth, launcher, auto_poll)) = display {
+        let mut account_history = None;
+        if let Some((config, auth, launcher, auto_poll, history)) = display {
+            account_history = history.clone();
             let mut manager = DisplayManager::with_authority(
                 engine.clone(),
                 display_outputs,
@@ -310,6 +315,10 @@ impl SeatRuntime {
             manager.set_session_control_path(handle.session_control_path());
             if let Some(plane) = &render_plane {
                 manager.set_render_plane(plane.clone());
+            }
+            if let Some(history) = history {
+                manager.set_account_history(history.clone());
+                handle.set_account_history(history);
             }
             gate = Some(manager.gate());
             if !quarantined {
@@ -357,6 +366,7 @@ impl SeatRuntime {
             }),
             device_card,
             render_plane,
+            account_history,
         })
     }
 
@@ -403,6 +413,10 @@ impl SeatRuntime {
 
     pub fn gate(&self) -> Option<Arc<crate::starter::StartGate>> {
         self.gate.clone()
+    }
+
+    pub fn account_history(&self) -> Option<Arc<AccountHistoryRuntime>> {
+        self.account_history.clone()
     }
 
     pub fn producer_path(&self) -> &Path {
@@ -715,7 +729,62 @@ fn dispatch_untargeted(
                 None => unavailable(),
             }
         }
+        crate::control::ControlRequest::ClearAccountHistory {
+            request_ref,
+            logical_seat_ref,
+            binding_generation,
+            authorization_context,
+        } => clear_account_history(
+            seats,
+            ClearHistoryRequest {
+                request_ref,
+                logical_seat_ref,
+                binding_generation,
+            },
+            authorization_context.as_ref(),
+        ),
         _ => unavailable(),
+    }
+}
+
+fn clear_account_history(
+    seats: &SeatRoutes,
+    request: ClearHistoryRequest,
+    authorization_context: Option<&crate::account_history::AuthorizationContext>,
+) -> ControlResponse {
+    let histories = seats
+        .lock()
+        .expect("seat routes")
+        .values()
+        .filter_map(|(_, handle, _)| handle.account_history())
+        .collect::<Vec<_>>();
+    let mut any_history = false;
+    let mut binding_unavailable = false;
+    for history in histories {
+        any_history = true;
+        match history.current_binding() {
+            Ok(binding) if binding.logical_seat_ref == request.logical_seat_ref => {
+                let reply = history.handle_clear_authorized(request, authorization_context);
+                return ControlResponse::ClearAccountHistory {
+                    result: reply.result,
+                    request_ref: reply.request_ref,
+                    logical_seat_ref: reply.logical_seat_ref,
+                    binding_generation: reply.binding_generation,
+                };
+            }
+            Ok(_) => {}
+            Err(_) => binding_unavailable = true,
+        }
+    }
+    ControlResponse::ClearAccountHistory {
+        result: if !any_history || binding_unavailable {
+            ClearHistoryResult::Unavailable
+        } else {
+            ClearHistoryResult::UnknownTarget
+        },
+        request_ref: request.request_ref,
+        logical_seat_ref: request.logical_seat_ref,
+        binding_generation: request.binding_generation,
     }
 }
 
@@ -1094,6 +1163,7 @@ pub(crate) mod tests {
                         home: PathBuf::from("/home/tester"),
                         shell: PathBuf::from("/bin/sh"),
                         pam_env: Vec::new(),
+                        account_fact: None,
                     },
                     session: None,
                 },
@@ -1167,6 +1237,7 @@ pub(crate) mod tests {
             Some(Arc::new(SuccessAuth { uid, gid }) as Arc<dyn Authenticator>),
             Some(Arc::new(RealPidLauncher) as Arc<dyn SessionLauncher>),
             false,
+            None,
         )
     }
 
@@ -1482,6 +1553,7 @@ pub(crate) mod tests {
             Some(Arc::new(DenyAuth) as Arc<dyn Authenticator>),
             Some(Arc::new(NoLauncher) as Arc<dyn SessionLauncher>),
             false,
+            None,
         )
     }
 

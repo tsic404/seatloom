@@ -1,4 +1,5 @@
 use std::io::BufRead;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::{self, Command, Stdio};
 
@@ -7,6 +8,7 @@ use nix::unistd::{getgid, getuid, Pid};
 use seatloom_core::{Inbound, IssueRequest, OutputConfig, PeerIdentity, SeatConfig};
 use seatloom_protocol::{ActivateProducer, Hello, Message, VersionRange};
 use seatloom_sdk::{Client, ConnectOptions, EventKind, SdkError};
+use seatloomd::account_history::ClearHistoryResult;
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
 use seatloomd::proc::{process_start_time, process_uid, verify_process_instance};
 use seatloomd::{start, DaemonConfig, DaemonHandle};
@@ -111,6 +113,77 @@ fn control_rejects_untrusted_uid() {
         ControlResponse::Err { error } => assert_eq!(error, "unauthorized"),
         other => panic!("expected unauthorized, got {other:?}"),
     }
+}
+
+#[test]
+fn control_clear_account_history_echoes_only_the_target_and_rejects_untrusted_uid() {
+    let trusted = fixture(getuid().as_raw());
+    let mut stream = UnixStream::connect(trusted.handle.control_path()).expect("control connect");
+    let response = control_call(
+        &mut stream,
+        ControlRequest::ClearAccountHistory {
+            request_ref: "clear-req-1".to_string(),
+            logical_seat_ref: "seat-ref-1".to_string(),
+            binding_generation: 7,
+            authorization_context: None,
+        },
+    );
+    match response {
+        ControlResponse::ClearAccountHistory {
+            result,
+            request_ref,
+            logical_seat_ref,
+            binding_generation,
+        } => {
+            assert_eq!(result, ClearHistoryResult::Unavailable);
+            assert_eq!(request_ref, "clear-req-1");
+            assert_eq!(logical_seat_ref, "seat-ref-1");
+            assert_eq!(binding_generation, 7);
+        }
+        other => panic!("expected a clear reply, got {other:?}"),
+    }
+
+    let denied = fixture(getuid().as_raw().wrapping_add(1));
+    let mut stream = UnixStream::connect(denied.handle.control_path()).expect("control connect");
+    let response = control_call(
+        &mut stream,
+        ControlRequest::ClearAccountHistory {
+            request_ref: "clear-req-1".to_string(),
+            logical_seat_ref: "seat-ref-1".to_string(),
+            binding_generation: 7,
+            authorization_context: None,
+        },
+    );
+    match response {
+        ControlResponse::Err { error } => assert_eq!(error, "unauthorized"),
+        other => panic!("expected unauthorized, got {other:?}"),
+    }
+}
+
+#[test]
+fn producer_endpoint_is_connectable_from_user_sessions_while_control_stays_private() {
+    let fixture = fixture(getuid().as_raw());
+    let producer_mode = std::fs::metadata(fixture.handle.producer_path())
+        .expect("producer socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        producer_mode, 0o666,
+        "the user-domain producer connects itself, so the endpoint must be reachable from its UID"
+    );
+    let control_mode = std::fs::metadata(fixture.handle.control_path())
+        .expect("control socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        control_mode, 0o600,
+        "the control endpoint stays closed to user sessions"
+    );
+    let connection = seatloom_sdk::transport::SeqPacket::connect(fixture.handle.producer_path())
+        .expect("a local peer connects to the producer endpoint before authorization");
+    drop(connection);
 }
 
 #[test]

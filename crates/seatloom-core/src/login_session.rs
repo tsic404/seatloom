@@ -407,12 +407,20 @@ impl PendingSession for ProcessPendingSession {
         }
         let _ = writer.shutdown(Shutdown::Write);
         drop(writer);
-        Ok(Box::new(ProcessSession { child }))
+        Ok(Box::new(ProcessSession {
+            child,
+            terminate_attempted: false,
+            terminate_grace: TERMINATE_GRACE,
+        }))
     }
 
     fn terminate(&mut self) {
         if let Some(child) = self.child.take() {
-            let mut session = ProcessSession { child };
+            let mut session = ProcessSession {
+                child,
+                terminate_attempted: false,
+                terminate_grace: TERMINATE_GRACE,
+            };
             session.terminate();
         }
     }
@@ -428,13 +436,19 @@ fn terminate_and_fail(
     child: Child,
     error: SessionError,
 ) -> Result<Box<dyn LoginSession>, SessionError> {
-    let mut session = ProcessSession { child };
+    let mut session = ProcessSession {
+        child,
+        terminate_attempted: false,
+        terminate_grace: TERMINATE_GRACE,
+    };
     session.terminate();
     Err(error)
 }
 
 struct ProcessSession {
     child: Child,
+    terminate_attempted: bool,
+    terminate_grace: Duration,
 }
 
 impl LoginSession for ProcessSession {
@@ -449,26 +463,76 @@ impl LoginSession for ProcessSession {
     }
 
     fn terminate(&mut self) {
-        let pid = self.child.id() as i32;
-        let _ = killpg(Pid::from_raw(pid), Signal::SIGTERM);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
-            }
+        if self.terminate_attempted {
+            return;
         }
-        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
-        let _ = self.child.wait();
+        self.terminate_attempted = true;
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = self.child.id() as i32;
+        terminate_session_group(
+            &mut self.child,
+            pid,
+            |signal| killpg(Pid::from_raw(pid), signal),
+            self.terminate_grace,
+        );
     }
 }
 
 impl Drop for ProcessSession {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
+        if !self.terminate_attempted && matches!(self.child.try_wait(), Ok(None)) {
             self.terminate();
         }
+    }
+}
+
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+
+/// Signal the session process group with bounded waits. A session agent runs
+/// as the login user while the daemon is the service account, so the signal
+/// may be refused; `terminate` must still return so the display manager can
+/// release the PAM session instead of blocking forever in `wait`.
+fn terminate_session_group(
+    child: &mut Child,
+    pid: i32,
+    signal: impl Fn(Signal) -> nix::Result<()>,
+    grace: Duration,
+) -> bool {
+    if let Err(err) = signal(Signal::SIGTERM) {
+        eprintln!("seatloom: terminate session group {pid} with SIGTERM failed: {err}");
+    }
+    if wait_for_exit(child, grace) {
+        return true;
+    }
+    if let Err(err) = signal(Signal::SIGKILL) {
+        eprintln!("seatloom: terminate session group {pid} with SIGKILL failed: {err}");
+    }
+    if wait_for_exit(child, grace) {
+        return true;
+    }
+    eprintln!(
+        "seatloom: session process group {pid} did not exit within the bounded terminate grace"
+    );
+    false
+}
+
+fn wait_for_exit(child: &mut Child, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("seatloom: wait for session process failed: {err}");
+                return false;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -566,6 +630,7 @@ mod tests {
     use crate::auth::UserIdentity;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
+    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
     fn identity(name: &str) -> UserIdentity {
@@ -578,6 +643,7 @@ mod tests {
             home: std::env::temp_dir(),
             shell: PathBuf::from("/bin/sh"),
             pam_env: Vec::new(),
+            account_fact: None,
         }
     }
 
@@ -599,6 +665,21 @@ mod tests {
 
     fn reporting_script(tail: &str) -> String {
         format!("sleep 30 & child=$!; printf '%s\\n' \"$child\" >&3; {tail}")
+    }
+
+    fn spawn_session_script(script: &str) -> Child {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        // SAFETY: the pre-exec closure only calls setpgid.
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::setpgid(0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().expect("spawn child")
     }
 
     #[cfg(test)]
@@ -664,6 +745,71 @@ mod tests {
         session.terminate();
         let status = session.try_wait().expect("wait").expect("exited");
         assert!(status.signal().is_some() || !status.success());
+    }
+
+    #[test]
+    fn terminate_wait_is_bounded_when_signal_permission_is_denied() {
+        let mut child = spawn_session_script("sleep 30");
+        let pid = child.id() as i32;
+        let started = Instant::now();
+        assert!(!terminate_session_group(
+            &mut child,
+            pid,
+            |_| Err(nix::errno::Errno::EPERM),
+            Duration::from_millis(50),
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "terminate must not block when the process group cannot be signalled"
+        );
+        assert!(matches!(child.try_wait(), Ok(None)));
+        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn terminate_escalates_to_sigkill_when_the_group_ignores_sigterm() {
+        let mut child = spawn_session_script("trap '' TERM; sleep 30");
+        let pid = child.id() as i32;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(terminate_session_group(
+            &mut child,
+            pid,
+            |signal| killpg(Pid::from_raw(pid), signal),
+            Duration::from_millis(100),
+        ));
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn process_session_terminate_does_not_block_the_caller() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id() as i32;
+        let mut session = ProcessSession {
+            child,
+            terminate_attempted: false,
+            terminate_grace: Duration::from_millis(50),
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            session.terminate();
+            let _ = done_tx.send(());
+            session
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        if !returned {
+            let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let mut session = handle.join().expect("terminate thread");
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+        assert!(
+            returned,
+            "ProcessSession::terminate must return within its bounded grace"
+        );
     }
 
     #[test]

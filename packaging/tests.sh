@@ -64,6 +64,8 @@ echo "== per-seat template and trusted record tmpfiles"
 listing="$(tar -tzf "$archive_a")"
 grep -qx './share/seatloom/seatloom-session-anchor@.service' <<<"$listing"
 grep -qx './bin/seatloom-anchor-start' <<<"$listing"
+grep -qx './bin/seatloom-account-authority' <<<"$listing"
+grep -qx './share/seatloom/seatloom-account-authority.service' <<<"$listing"
 grep -qx './share/seatloom/seatloom-anchor-start.service' <<<"$listing"
 grep -qx './share/seatloom/seatloom-anchor-start.socket' <<<"$listing"
 grep -qx './share/seatloom/tmpfiles.d/seatloom.conf' <<<"$listing"
@@ -85,12 +87,20 @@ done
 tmpfiles="$(tar -xOzf "$archive_a" ./share/seatloom/tmpfiles.d/seatloom.conf)"
 grep -qx 'd /run/seatloom 0755 root root -' <<<"$tmpfiles"
 grep -qx 'd /run/seatloom/managed-sessions 0700 seatloom seatloom -' <<<"$tmpfiles"
-grep -qx 'd /run/seatloom/runtime 0700 seatloom seatloom -' <<<"$tmpfiles"
+grep -qx 'd /run/seatloom/runtime 0755 seatloom seatloom -' <<<"$tmpfiles"
 grep -qx 'd /run/seatloom/rescue 0755 root root -' <<<"$tmpfiles"
 grep -qx 'd /run/seatloom/rescue-consumed 0700 seatloom seatloom -' <<<"$tmpfiles"
+grep -qx 'd /var/lib/seatloom 0755 root root -' <<<"$tmpfiles"
+grep -qx 'd /var/lib/seatloom/account-history 0700 seatloom seatloom -' <<<"$tmpfiles"
+grep -qx 'd /var/lib/seatloom/config-records 0750 root seatloom -' <<<"$tmpfiles"
 service="$(tar -xOzf "$archive_a" ./share/seatloom/seatloomd.service)"
 grep -qx 'User=seatloom' <<<"$service"
 grep -qx 'Group=seatloom' <<<"$service"
+if ! grep -qx 'AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_KILL' <<<"$service" \
+    || ! grep -qx 'CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL' <<<"$service"; then
+    echo "packaging-tests: seatloomd.service must grant CAP_SETUID CAP_SETGID CAP_KILL" >&2
+    exit 1
+fi
 grep -qx 'Wants=seatloom-anchor-start.socket' <<<"$service"
 grep -qx 'After=systemd-user-sessions.service seatloom-anchor-start.socket' <<<"$service"
 anchor_start_service="$(tar -xOzf "$archive_a" ./share/seatloom/seatloom-anchor-start.service)"
@@ -156,8 +166,8 @@ if [[ "$records_owner" != "$service_user" || "$records_group" != "$service_group
     echo "packaging-tests: $records_path must stay $service_user:$service_group 0700 (got $records_owner:$records_group $records_mode)" >&2
     exit 1
 fi
-if [[ "$runtime_owner" != "$service_user" || "$runtime_group" != "$service_group" || "$runtime_mode" != "0700" ]]; then
-    echo "packaging-tests: $runtime_path must stay $service_user:$service_group 0700 (got $runtime_owner:$runtime_group $runtime_mode)" >&2
+if [[ "$runtime_owner" != "$service_user" || "$runtime_group" != "$service_group" || "$runtime_mode" != "0755" ]]; then
+    echo "packaging-tests: $runtime_path must stay $service_user:$service_group 0755 (got $runtime_owner:$runtime_group $runtime_mode)" >&2
     exit 1
 fi
 if [[ "$rescue_owner" != "$service_user" || "$rescue_group" != "$service_group" || "$rescue_mode" != "0700" ]]; then
@@ -575,6 +585,11 @@ test -f "$prefix/etc/systemd/system/seatloomd.service"
 test -f "$prefix/etc/systemd/system/seatloom-session-anchor@.service"
 grep -qx "User=$SEATLOOM_SERVICE_ACCOUNT" "$prefix/etc/systemd/system/seatloomd.service"
 grep -qx "Group=$service_group" "$prefix/etc/systemd/system/seatloomd.service"
+if ! grep -qx 'AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_KILL' "$prefix/etc/systemd/system/seatloomd.service" \
+    || ! grep -qx 'CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL' "$prefix/etc/systemd/system/seatloomd.service"; then
+    echo "packaging-tests: installed seatloomd.service must grant CAP_SETUID CAP_SETGID CAP_KILL" >&2
+    exit 1
+fi
 grep -qx "User=$SEATLOOM_SERVICE_ACCOUNT" "$prefix/etc/systemd/system/seatloom-session-anchor@.service"
 grep -qx "Group=$service_group" "$prefix/etc/systemd/system/seatloom-session-anchor@.service"
 grep -qF -- "--deployment-config $deployment_config" "$prefix/etc/systemd/system/seatloom-session-anchor@.service"
@@ -584,6 +599,10 @@ grep -qF -- '--deployment-config "${SEATLOOM_DEPLOYMENT_CONFIG}"' "$prefix/etc/s
 grep -qx 'Wants=seatloom-anchor-start.socket' "$prefix/etc/systemd/system/seatloomd.service"
 grep -qx 'After=systemd-user-sessions.service seatloom-anchor-start.socket' "$prefix/etc/systemd/system/seatloomd.service"
 test -x "$prefix/bin/seatloom-anchor-start"
+test -x "$prefix/bin/seatloom-account-authority"
+test -f "$prefix/etc/systemd/system/seatloom-account-authority.service"
+grep -qx "User=root" "$prefix/etc/systemd/system/seatloom-account-authority.service"
+grep -qF -- "seatloom-account-authority --deployment-config $deployment_config" "$prefix/etc/systemd/system/seatloom-account-authority.service"
 test -f "$prefix/etc/systemd/system/seatloom-anchor-start.service"
 test -f "$prefix/etc/systemd/system/seatloom-anchor-start.socket"
 grep -qx "User=root" "$prefix/etc/systemd/system/seatloom-anchor-start.service"

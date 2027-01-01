@@ -65,6 +65,7 @@ fn managed_runtime_with_output(
             None,
             None,
             false,
+            None,
         )
     });
     SeatRuntime::start_managed(

@@ -22,10 +22,11 @@ Group=seatloom
 EnvironmentFile=-/etc/seatloom/seatloomd.env
 # Devices arrive only through the proven logind TakeDevice grant on the
 # managed session (no direct node access and no generic device groups). The
-# only capabilities are the ones needed to enter an authenticated user
-# session as that user's UID.
-AmbientCapabilities=CAP_SETUID CAP_SETGID
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+# only capabilities are the ones needed to enter and end an authenticated
+# user session: SETUID/SETGID to launch it as that user's UID and CAP_KILL to
+# terminate its process group on logout.
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_KILL
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
 ExecStart=/usr/local/bin/seatloomd --display-manager \
     --deployment-config "${SEATLOOM_DEPLOYMENT_CONFIG}" \
     --authority-uid 0 \

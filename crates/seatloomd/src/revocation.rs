@@ -685,6 +685,57 @@ impl FormView {
         self.edit(|view| view.set_account(account), ());
     }
 
+    pub(crate) fn set_account_projection(
+        &mut self,
+        candidates: Vec<AccountCandidate>,
+        single_account_eligible: bool,
+        generation: u64,
+    ) {
+        self.write(
+            |view| view.set_account_projection(candidates, single_account_eligible, generation),
+            (),
+        );
+    }
+
+    pub(crate) fn arm_first_open_exception(&mut self) {
+        self.write(|view| view.arm_first_open_exception(), ());
+    }
+
+    pub(crate) fn selector_move(&mut self, delta: isize) -> bool {
+        self.write(|view| view.selector_move(delta), false)
+    }
+
+    pub(crate) fn projection_generation(&self) -> u64 {
+        self.read(|view| view.projection_generation(), 0)
+    }
+
+    pub(crate) fn selected_ref(&self) -> Option<String> {
+        self.read(|view| view.selected_ref().map(str::to_string), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn account_candidates(&self) -> Vec<seatloom_core::AccountCandidate> {
+        self.read(|view| view.account_candidates().to_vec(), Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn two_field_direct(&self) -> bool {
+        self.read(|view| view.two_field_direct(), false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selector_visible(&self) -> bool {
+        self.read(|view| view.selector_visible(), false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn avatar(&self) -> seatloom_core::greeter::AvatarState {
+        self.read(
+            |view| view.avatar(),
+            seatloom_core::greeter::AvatarState::Default,
+        )
+    }
+
     pub(crate) fn type_char(&mut self, character: char) -> bool {
         self.edit(|view| view.type_char(character), false)
     }

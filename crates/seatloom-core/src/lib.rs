@@ -30,6 +30,7 @@ pub use auth::{
     AuthPurpose, AuthRequest, AuthStage, Authenticator, GreeterDeviceSession, GreeterSessionClose,
     GreeterSessionOpenError, PamAuthenticator, PamPending, PamSession, PendingAuthentication,
     Secret, UnsettledGreeterSession, UserIdentity, GREETER_SESSION_CLASS,
+    PAM_SESSION_RESTORE_FAILED,
 };
 pub use authority::{AuthorityBinding, AuthorityProofOutcome, PamRuntimeView, RuntimeViewFile};
 pub use backend::{
@@ -53,8 +54,8 @@ pub use engine::{
     HostRecoveryProof, HostWindowBinding, Inbound,
 };
 pub use greeter::{
-    GreeterAction, GreeterChallenge, GreeterFocus, GreeterLayout, GreeterPhase, GreeterPurpose,
-    GreeterSubmission, GreeterView, LayoutMode,
+    AccountCandidate, GreeterAction, GreeterChallenge, GreeterFocus, GreeterLayout, GreeterPhase,
+    GreeterPurpose, GreeterSubmission, GreeterView, LayoutMode,
 };
 pub use input::{
     DropReason, InputEvent, InputKind, InputPayload, InputRouter, InputTrust, RouteDecision,
