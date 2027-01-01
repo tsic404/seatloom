@@ -31,6 +31,7 @@ use crate::control::{self, ControlRequest, ControlResponse, SeatTarget, TrustedI
 use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::domain::{self, HostLaneBinding, HostLanes, SharedDomainHosts};
 use crate::domain_supervision::DomainHostLaunch;
+use crate::gpu_switch_control::GpuSwitchControl;
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::render_plane::RenderPlane;
 use crate::revocation::RevocationAuthority;
@@ -307,6 +308,7 @@ pub struct DaemonHandle {
     managed: bool,
     vt_proof: Option<Arc<VtProof>>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    gpu_switch: Arc<Mutex<GpuSwitchControl>>,
 }
 
 impl DaemonHandle {
@@ -404,6 +406,7 @@ impl DaemonHandle {
             peer,
             &mut retired,
             self.render_plane.as_ref(),
+            Some(&self.gpu_switch),
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -433,6 +436,7 @@ impl DaemonHandle {
             peer,
             &mut retired,
             self.render_plane.as_ref(),
+            Some(&self.gpu_switch),
         );
         for (domain, generation) in retired {
             notify_host_retired(&self.host_connections, domain, generation);
@@ -651,6 +655,7 @@ fn start_with_engine_inner(
             )
         })?;
     let host_connections: HostConnections = domain_hosts.lanes().clone();
+    let gpu_switch = Arc::new(Mutex::new(GpuSwitchControl::new()));
     let control_shared = ControlShared {
         authority_uid: config.authority_uid,
         engine: engine.clone(),
@@ -663,6 +668,7 @@ fn start_with_engine_inner(
         host_connections: host_connections.clone(),
         next_host_connection: Arc::new(AtomicU64::new(1)),
         render_plane: render_plane.clone(),
+        gpu_switch: gpu_switch.clone(),
     };
     let control_shutdown = shutdown.clone();
     let mut threads = vec![producer_thread];
@@ -722,6 +728,7 @@ fn start_with_engine_inner(
         managed: managed_display,
         vt_proof,
         render_plane,
+        gpu_switch,
     })
 }
 
@@ -1124,6 +1131,7 @@ struct ControlShared {
     host_connections: HostConnections,
     next_host_connection: Arc<AtomicU64>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
+    gpu_switch: Arc<Mutex<GpuSwitchControl>>,
 }
 
 fn accept_control(
@@ -1284,6 +1292,7 @@ fn control_connection(
                 peer,
                 &mut retired,
                 shared.render_plane.as_ref(),
+                Some(&shared.gpu_switch),
             )
         } else {
             match domain::handle_domain_request(
@@ -1385,6 +1394,7 @@ fn handle_control_request(
         peer,
         retired,
         None,
+        None,
     )
 }
 
@@ -1402,6 +1412,7 @@ fn handle_control_request_with_render(
     peer: ControlPeer,
     retired: &mut Vec<(u64, HostGeneration)>,
     render_plane: Option<&Arc<Mutex<RenderPlane>>>,
+    gpu_switch: Option<&Arc<Mutex<GpuSwitchControl>>>,
 ) -> ControlResponse {
     // Domain-host operations carry their own peer proof and are admitted only
     // through the domain-host service, never through the display-manager
@@ -1848,6 +1859,24 @@ fn handle_control_request_with_render(
             events
                 .retain(|event| current == Some((event.challenge_id, event.challenge_generation)));
             ControlResponse::TrustedInput { events }
+        }
+        // Cross-GPU switch state lives on the daemon, not in the Engine. Lock
+        // order is Engine then render plane then switch, matching producer
+        // submission; the plane lock stays held through admission so a GPU or
+        // Worker invalidation cannot land between validation and a new ticket.
+        request if crate::gpu_switch_control::is_gpu_switch_request(&request) => {
+            let Some(gpu_switch) = gpu_switch else {
+                return ControlResponse::Err {
+                    error: "unavailable".to_string(),
+                };
+            };
+            let engine = engine.lock().expect("engine lock");
+            let mut plane = render_plane.map(|plane| plane.lock().expect("render plane lock"));
+            gpu_switch.lock().expect("gpu switch lock").handle(
+                request,
+                &engine,
+                plane.as_deref_mut(),
+            )
         }
         // Domain-host operations are intercepted before this dispatcher; this
         // arm keeps the match exhaustive if a future caller bypasses it.

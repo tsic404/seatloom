@@ -7,6 +7,12 @@ use seatloom_domain_host::{
     PresentationCommit, SessionBinding, X07,
 };
 
+use crate::gpu_switch_control::{
+    GpuCopyFault, GpuCopyPlanInput, GpuCopySegmentSpec, GpuCopyTicketKind, GpuFrameObservation,
+    GpuMeterCopy, GpuMeterWindow, GpuMovementObservation, GpuPathRequest, GpuSwitchSpec,
+    GpuSwitchStep,
+};
+
 /// Control-plane requests are local, length-prefixed JSON on a protected
 /// `SOCK_STREAM` socket. Only the configured authority UID may use it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +225,58 @@ pub enum ControlRequest {
         domain: u64,
         host_generation: HostGeneration,
     },
+    GpuSwitchBegin {
+        spec: GpuSwitchSpec,
+    },
+    GpuSwitchAdvance {
+        operation: u64,
+        step: GpuSwitchStep,
+    },
+    GpuSwitchStatus {
+        operation: Option<u64>,
+    },
+    GpuPathQuery {
+        request: GpuPathRequest,
+    },
+    GpuCopyPlan {
+        input: GpuCopyPlanInput,
+    },
+    GpuCopyEnqueue {
+        spec: GpuCopySegmentSpec,
+    },
+    GpuCopyComplete {
+        segment_id: u64,
+        target_write_ready_proven: bool,
+    },
+    GpuCopyIssueTicket {
+        segment_id: u64,
+        kind: GpuCopyTicketKind,
+    },
+    GpuCopySettleTicket {
+        ticket_id: u64,
+    },
+    GpuCopyFail {
+        segment_id: u64,
+        fault: GpuCopyFault,
+        known_moved_bytes: Option<u64>,
+    },
+    GpuCopyStatus {
+        segment_id: u64,
+    },
+    GpuMeterBegin {
+        window: GpuMeterWindow,
+    },
+    GpuMeterRecordCopy {
+        copy: GpuMeterCopy,
+    },
+    GpuMeterObserveMovement {
+        movement: GpuMovementObservation,
+    },
+    GpuMeterRequestUpdate,
+    GpuMeterObserveFrame {
+        observation: GpuFrameObservation,
+    },
+    GpuMeterQuery,
 }
 
 /// One Seat in a batch status response. It carries only the opaque reference,
@@ -301,6 +359,9 @@ pub enum ControlResponse {
     },
     TrustedInput {
         events: Vec<TrustedInputEvent>,
+    },
+    GpuSwitch {
+        json: String,
     },
     Err {
         error: String,

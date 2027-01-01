@@ -693,6 +693,13 @@ fn dispatch_untargeted(
                 None => unavailable(),
             }
         }
+        request if crate::gpu_switch_control::is_gpu_switch_request(&request) => {
+            let target = seats.lock().expect("seat routes").values().next().cloned();
+            match target {
+                Some((_, handle, _)) => handle.control_request_with_peer(request, peer),
+                None => unavailable(),
+            }
+        }
         request if crate::domain::is_domain_request(&request) => {
             // An untargeted domain-host request can only be resolved when a
             // single Seat owns the ledger; multi-Seat callers target the Seat

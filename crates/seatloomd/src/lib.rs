@@ -17,6 +17,7 @@ pub mod domain_supervision;
 pub mod effect;
 pub mod frame_scheduling;
 pub mod gpu_switch;
+pub mod gpu_switch_control;
 pub mod gpu_workers;
 pub mod logind;
 pub mod managed;
