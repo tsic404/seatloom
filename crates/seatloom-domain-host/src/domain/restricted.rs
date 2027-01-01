@@ -277,6 +277,16 @@ pub enum ControlError {
     InvalidRequest,
     #[error("no receipt exists for this connection and request")]
     UnknownRequest,
+    #[error("system_reserved_combination")]
+    SystemReservedCombination,
+    #[error("stale_reserved_set")]
+    StaleReservedSet,
+    #[error("shortcut_conflict")]
+    ShortcutConflict,
+    #[error("shortcut_expired")]
+    ShortcutExpired,
+    #[error("shortcut has an empty or invalid definition")]
+    InvalidShortcut,
 }
 
 struct RuleRequestRecord {
@@ -327,7 +337,12 @@ impl DomainDesktop {
         self.control.intents.clear();
         self.control.rule_requests.clear();
         self.control.last_rule_revision = None;
+        self.shortcuts.reset_for_login_change();
         self.touch_projection();
+    }
+
+    pub(super) fn consumer_login(&self) -> Option<ConsumerLogin> {
+        self.control.consumer_login
     }
 
     pub fn bind_consumer(&mut self, ctx: &ConsumerContext) -> Result<(), ControlError> {
@@ -342,6 +357,7 @@ impl DomainDesktop {
                 .retain(|(connection, _), _| *connection != ctx.connection);
         }
         self.control.bindings.insert(ctx.connection, *ctx);
+        self.shortcuts.on_authority_changed();
         self.touch_projection();
         Ok(())
     }
@@ -356,10 +372,14 @@ impl DomainDesktop {
         self.control
             .rule_requests
             .retain(|(candidate, _), _| *candidate != connection);
+        self.shortcuts.on_authority_changed();
         self.touch_projection();
     }
 
-    fn validate_context_authority(&self, ctx: &ConsumerContext) -> Result<(), ControlError> {
+    pub(super) fn validate_context_authority(
+        &self,
+        ctx: &ConsumerContext,
+    ) -> Result<(), ControlError> {
         if ctx.domain != self.domain {
             return Err(ControlError::WrongDomain);
         }
@@ -384,7 +404,7 @@ impl DomainDesktop {
         }
     }
 
-    fn validate_consumer(&self, ctx: &ConsumerContext) -> Result<(), ControlError> {
+    pub(super) fn validate_consumer(&self, ctx: &ConsumerContext) -> Result<(), ControlError> {
         self.validate_context_authority(ctx)?;
         match self.control.bindings.get(&ctx.connection) {
             Some(binding) if binding == ctx => Ok(()),
@@ -400,7 +420,7 @@ impl DomainDesktop {
         Ok(())
     }
 
-    fn check_window_identity(&self, window: WindowId) -> Result<(), ControlError> {
+    pub(super) fn check_window_identity(&self, window: WindowId) -> Result<(), ControlError> {
         if window.domain != self.domain {
             return Err(ControlError::WrongDomain);
         }
@@ -410,7 +430,10 @@ impl DomainDesktop {
         Ok(())
     }
 
-    fn check_workspace_identity(&self, workspace: WorkspaceId) -> Result<(), ControlError> {
+    pub(super) fn check_workspace_identity(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<(), ControlError> {
         if workspace.domain != self.domain {
             return Err(ControlError::WrongDomain);
         }
@@ -420,7 +443,7 @@ impl DomainDesktop {
         Ok(())
     }
 
-    fn scope_covers_window(&self, ctx: &ConsumerContext, window: WindowId) -> bool {
+    pub(super) fn scope_covers_window(&self, ctx: &ConsumerContext, window: WindowId) -> bool {
         let Some(grant) = self.scopes.get(&ctx.scope) else {
             return false;
         };
@@ -430,7 +453,11 @@ impl DomainDesktop {
         grant.range.covers(window, state.workspace)
     }
 
-    fn scope_covers_workspace(&self, ctx: &ConsumerContext, workspace: WorkspaceId) -> bool {
+    pub(super) fn scope_covers_workspace(
+        &self,
+        ctx: &ConsumerContext,
+        workspace: WorkspaceId,
+    ) -> bool {
         self.scopes
             .get(&ctx.scope)
             .is_some_and(|grant| grant.range.covers_workspace(workspace))
@@ -595,6 +622,7 @@ impl DomainDesktop {
                 let mut changed = self.keyboard_focus != Some(*window);
                 if changed {
                     self.keyboard_focus = Some(*window);
+                    self.shortcuts.on_focus_changed();
                 }
                 let rank = self.next_stack_rank;
                 if self

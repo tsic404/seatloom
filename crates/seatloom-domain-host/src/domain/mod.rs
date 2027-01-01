@@ -3,12 +3,14 @@
 //! One `DomainDesktop` is the host's single authority for the windows of one
 //! managed domain. Wayland surfaces and X11 windows land in the same tree,
 //! workspace stack and focus record; X11 instance identities stay instance
-//! local. Restricted projections and window-rule receipts live in
-//! [`restricted`].
+//! local. Restricted projections, window-rule receipts and shortcut
+//! arbitration live in [`restricted`] and [`shortcuts`].
 
 mod restricted;
+mod shortcuts;
 
 pub use restricted::*;
+pub use shortcuts::*;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -48,6 +50,7 @@ domain_identifier!(ClientId);
 domain_identifier!(X11InstanceId);
 domain_identifier!(SubjectId);
 domain_identifier!(ScopeId);
+domain_identifier!(ShortcutRegistrationId);
 
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -284,6 +287,10 @@ pub enum DomainError {
     InvalidGeometry,
     #[error("this caller may not change host policy state")]
     NotAuthorized,
+    #[error("control view carries an empty reserved shortcut combination")]
+    InvalidControlView,
+    #[error("control view carries a reserved set generation older than the current view")]
+    StaleControlView,
 }
 
 struct ClientState {
@@ -394,6 +401,7 @@ pub struct DomainDesktop {
     scopes: BTreeMap<ScopeId, ScopeGrant>,
     approved_extensions: BTreeSet<String>,
     control: HostControlState,
+    shortcuts: ShortcutState,
 }
 
 impl DomainDesktop {
@@ -429,6 +437,7 @@ impl DomainDesktop {
             scopes: BTreeMap::new(),
             approved_extensions: BTreeSet::new(),
             control: HostControlState::new(),
+            shortcuts: ShortcutState::new(),
         };
         let workspace = desktop.allocate_workspace_id();
         desktop.workspaces.insert(workspace, ());
@@ -551,11 +560,13 @@ impl DomainDesktop {
     }
 
     fn reconcile_input(&mut self) {
+        let mut keyboard_focus_changed = false;
         if self
             .keyboard_focus
             .is_some_and(|window| !self.is_legal_window(window))
         {
             self.keyboard_focus = None;
+            keyboard_focus_changed = true;
         }
         if self
             .pointer_focus
@@ -568,6 +579,9 @@ impl DomainDesktop {
             .is_some_and(|window| !self.is_legal_window(window))
         {
             self.grab = None;
+        }
+        if keyboard_focus_changed {
+            self.shortcuts.on_focus_changed();
         }
     }
 
@@ -1306,6 +1320,7 @@ impl DomainDesktop {
         match window {
             None => {
                 if self.keyboard_focus.take().is_some() {
+                    self.shortcuts.on_focus_changed();
                     self.touch_scene();
                 }
             }
@@ -1324,6 +1339,7 @@ impl DomainDesktop {
                     return Ok(());
                 }
                 self.keyboard_focus = Some(id);
+                self.shortcuts.on_focus_changed();
                 self.touch_scene();
             }
         }
@@ -1561,6 +1577,7 @@ impl DomainDesktop {
         };
         if self.keyboard_focus != Some(window) {
             self.keyboard_focus = Some(window);
+            self.shortcuts.on_focus_changed();
             self.touch_scene();
         }
         self.set_pointer_focus(Some(window));
@@ -1630,6 +1647,7 @@ impl DomainDesktop {
         grant.range = range;
         self.touch_projection();
         self.cancel_press_if_unauthorized();
+        self.shortcuts.on_authority_changed();
         Ok(())
     }
 
@@ -1639,6 +1657,7 @@ impl DomainDesktop {
             .ok_or(DomainError::UnknownScope(scope))?;
         self.touch_projection();
         self.cancel_press_if_unauthorized();
+        self.shortcuts.on_authority_changed();
         Ok(())
     }
 

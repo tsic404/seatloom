@@ -9,9 +9,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::domain::{
     Authority, BufferInfo, ClientId, ConsumerContext, ControlError, DomainDesktop, DomainError,
-    Hit, IntentReceipt, PointerResponse, ProjectionCursor, ProjectionSnapshot, ProjectionUpdate,
-    RuleReceipt, RuleRequestId, RuleSubmission, ShellRequest, SurfaceId, WindowId, WindowRole,
-    X11InstanceId,
+    Hit, IntentReceipt, KeyChord, KeyDispatch, KeySymbol, PointerResponse, ProjectionCursor,
+    ProjectionSnapshot, ProjectionUpdate, ReservedSetControlView, RuleReceipt, RuleRequestId,
+    RuleSubmission, ShellRequest, ShortcutRegistrationReceipt, ShortcutRegistrationRequest,
+    SurfaceId, WindowId, WindowRole, X11InstanceId,
 };
 use crate::generation::{EndpointRef, HostGeneration, LaunchId};
 use crate::geometry::{Point, Rect};
@@ -391,6 +392,46 @@ impl DomainHostRuntime {
         request_id: RuleRequestId,
     ) -> Result<RuleReceipt, ControlError> {
         self.desktop.read_window_rule_receipt(context, request_id)
+    }
+
+    pub fn publish_reserved_control_view(
+        &mut self,
+        view: ReservedSetControlView,
+    ) -> Result<(), DomainError> {
+        self.desktop
+            .publish_reserved_control_view(view, Authority::TrustedHost)
+    }
+
+    pub fn read_reserved_control_view(&mut self) -> Option<ReservedSetControlView> {
+        self.desktop.read_reserved_control_view()
+    }
+
+    pub fn set_keymap_generation(&mut self, generation: u64) -> Result<(), DomainError> {
+        self.desktop
+            .set_keymap_generation(generation, Authority::TrustedHost)
+    }
+
+    pub fn set_seat_input_route_generation(&mut self, generation: u64) -> Result<(), DomainError> {
+        self.desktop
+            .set_seat_input_route_generation(generation, Authority::TrustedHost)
+    }
+
+    pub fn submit_shortcut_registration(
+        &mut self,
+        context: &ConsumerContext,
+        request: &ShortcutRegistrationRequest,
+        now: u64,
+    ) -> Result<ShortcutRegistrationReceipt, ControlError> {
+        self.desktop
+            .submit_shortcut_registration(context, request, now)
+    }
+
+    pub fn keyboard_press(&mut self, chord: KeyChord, now: u64) -> KeyDispatch {
+        self.desktop.keyboard_press(chord, now)
+    }
+
+    pub fn keyboard_release(&mut self, key: KeySymbol) -> KeyDispatch {
+        self.desktop.keyboard_release(key)
     }
 }
 
