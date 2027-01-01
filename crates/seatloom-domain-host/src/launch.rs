@@ -43,6 +43,7 @@ impl Publisher {
 pub enum SessionRole {
     SessionLauncher,
     SystemOps,
+    Settings,
 }
 
 /// Protected channel through which one request arrived. The daemon derives

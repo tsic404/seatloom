@@ -1,0 +1,49 @@
+{
+  "manifest": {
+    "format": 1,
+    "effect_api": [1, 1],
+    "id": "user.7c2e7c2e7c2e7c2e7c2e7c2e7c2e7c2e.focus-outline",
+    "version": "1.0.0",
+    "author": "本地示例",
+    "origin": "local",
+    "params": {
+      "width_dp": {"type": "number", "unit": "dp", "min": 0, "max": 4, "default": 1},
+      "color_rgba": {"type": "rgba", "unit": "linear-srgb", "default": [1, 0, 0, 1]}
+    },
+    "inputs": ["window-mask", "focus"],
+    "requires": ["shape-mask", "linear-blend"],
+    "budget": {"passes": 2, "work": 1048576, "bytes": 8388608, "deadline_us": 3000}
+  },
+  "plan": {
+    "primary": [
+      {
+        "node": "focus-outline",
+        "args": {
+          "width_dp": {"param": "width_dp"},
+          "color_rgba": {"param": "color_rgba"}
+        }
+      }
+    ],
+    "fallbacks": []
+  },
+  "vectors": [
+    {
+      "fixture": "focus-on-v1",
+      "params": {"width_dp": 2},
+      "variant": "primary",
+      "checks": [
+        {"probe": "rim", "expect": [1, 0, 0, 1]},
+        {"probe": "center", "expect": [0, 0, 0, 1]}
+      ]
+    },
+    {
+      "fixture": "focus-off-v1",
+      "params": {"width_dp": 2},
+      "variant": "primary",
+      "checks": [
+        {"probe": "rim", "expect": [0, 0, 0, 1]},
+        {"probe": "center", "expect": [0, 0, 0, 1]}
+      ]
+    }
+  ]
+}

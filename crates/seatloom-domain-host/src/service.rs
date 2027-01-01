@@ -6,11 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::bridge::{BridgeStatus, X07};
+use crate::effect_registry::{PackageRegistry, SupervisorState};
 use crate::endpoint::{Endpoint, EndpointSet};
 use crate::generation::{EndpointRef, HostGeneration, LaunchId, LaunchSlot};
 use crate::host::{
     FramePresentationProof, HostBinding, HostError, HostLoss, HostRecord, HostReservation,
     HostScope, HostStart, HostSupervisor, ProcessIdentity, ProcessProofSource, RendererLoss,
+};
+use crate::host_runtime::{
+    frame_status, HostRenderError, HostWindowStateReport, ManagedDomainRuntime, SettingsRequest,
+    SettingsResponse,
 };
 use crate::launch::{
     layout_generation_token, AuthorityView, ConfirmedLaunchAccess, ControlChannel, ControlPeer,
@@ -18,6 +23,10 @@ use crate::launch::{
     LaunchError, LaunchPhase, LaunchRecord, LaunchRequest, LaunchView, PreparedLaunch,
     PresentationCommit, Publisher, SessionBinding, SessionRole, SlotRecord, SupervisedProcess,
     SupervisorBinding, SystemPresentationReceipt, LAUNCH_SLOT_TTL_NS,
+};
+use crate::render_projection::{
+    DeviceLoss, FrameDescriptor, FrameStatusReport, InstanceState, LateCompletion, LossStage,
+    ReaderKind, RecoveryOutcome, SelectionOutcome, SubmitOutcome, TicketOutcome,
 };
 
 /// Monotonic clock used for launch-slot expiry and bridge deadlines. Injected
@@ -149,6 +158,8 @@ pub struct DomainHostService {
     slots: HashMap<LaunchSlot, SlotRecord>,
     domain_authority: HashMap<u64, u32>,
     domain_revision: HashMap<u64, u64>,
+    runtimes: HashMap<u64, ManagedDomainRuntime>,
+    package_supervisor: SupervisorState,
 }
 
 /// Supervisor-side description of the real process it should create for a
@@ -183,6 +194,8 @@ impl DomainHostService {
             slots: HashMap::new(),
             domain_authority: HashMap::new(),
             domain_revision: HashMap::new(),
+            runtimes: HashMap::new(),
+            package_supervisor: SupervisorState::new(),
         }
     }
 
@@ -328,6 +341,7 @@ impl DomainHostService {
             .supervisor
             .install_host(reservation, Some(process))
             .map_err(map_host_error)?;
+        self.bind_runtime_host(domain, start.host_generation, renderer_generation)?;
         self.bump_revision(domain);
         Ok(start)
     }
@@ -370,12 +384,57 @@ impl DomainHostService {
             return Err(LaunchError::NotAvailable);
         }
         self.validate_supervised_process(scope.uid, process)?;
+        let renderer_generation = reservation.renderer_generation;
         let start = self
             .supervisor
             .install_host(reservation, Some(process))
             .map_err(map_host_error)?;
+        self.bind_runtime_host(domain, start.host_generation, renderer_generation)?;
         self.bump_revision(domain);
         Ok(start)
+    }
+
+    fn bind_runtime_host(
+        &mut self,
+        domain: u64,
+        host_generation: HostGeneration,
+        renderer_generation: u64,
+    ) -> Result<(), LaunchError> {
+        let scope = self
+            .supervisor
+            .scope(domain)
+            .ok_or(LaunchError::NotAvailable)?;
+        let authorization_generation = u64::from(self.authority_view(domain).authority_generation);
+        if self
+            .runtimes
+            .get(&domain)
+            .is_some_and(|runtime| runtime.matches_scope(scope))
+        {
+            if let Some(runtime) = self.runtimes.get_mut(&domain) {
+                runtime.rebind_host(
+                    host_generation,
+                    renderer_generation,
+                    authorization_generation,
+                );
+            }
+            return Ok(());
+        }
+        let snapshot = self
+            .package_supervisor
+            .snapshot(scope.login_instance, domain);
+        let registry = PackageRegistry::from_snapshot(&snapshot, scope.login_instance, domain)
+            .map_err(|_| LaunchError::NotAvailable)?;
+        self.runtimes.insert(
+            domain,
+            ManagedDomainRuntime::new(
+                scope,
+                host_generation,
+                renderer_generation,
+                authorization_generation,
+                registry,
+            ),
+        );
+        Ok(())
     }
 
     fn validate_supervised_process(
@@ -562,11 +621,13 @@ impl DomainHostService {
         }
         let Some(existing) = &record.window_fact else {
             if let Some(record) = self.launches.get_mut(&fact.launch_id) {
-                record.window_fact = Some(fact);
+                record.window_fact = Some(fact.clone());
             }
+            self.observe_runtime_window(&fact)?;
             return Ok(());
         };
         if existing == &fact {
+            self.observe_runtime_window(&fact)?;
             return Ok(());
         }
         // The same window/view keeps its identity across content revisions; a
@@ -591,7 +652,65 @@ impl DomainHostService {
             return Err(LaunchError::Conflict);
         }
         if let Some(record) = self.launches.get_mut(&fact.launch_id) {
-            record.window_fact = Some(fact);
+            record.window_fact = Some(fact.clone());
+        }
+        self.observe_runtime_window(&fact)?;
+        Ok(())
+    }
+
+    /// Trusted Host report of the current window state (maximized, tiled,
+    /// fullscreen, focused). The state is bound to the current Host channel
+    /// and an already observed window fact; a change refreshes the effect
+    /// plan and invalidates old receipts until a new frame is presented.
+    pub fn host_report_window_state(
+        &mut self,
+        caller: ControlPeer,
+        report: HostWindowStateReport,
+    ) -> Result<(), HostRenderError> {
+        self.require_current_host(caller, report.domain, report.host_generation)
+            .map_err(HostRenderError::Launch)?;
+        let host = self
+            .supervisor
+            .current(report.domain)
+            .ok_or(HostRenderError::Launch(LaunchError::StaleGeneration))?;
+        if host.generation != report.host_generation {
+            return Err(HostRenderError::Launch(LaunchError::StaleGeneration));
+        }
+        let record = self
+            .launches
+            .get(&report.launch_id)
+            .ok_or(HostRenderError::Launch(LaunchError::NotAvailable))?;
+        if record.domain != report.domain
+            || record.host_generation != report.host_generation
+            || !matches!(
+                record.phase,
+                LaunchPhase::Dispatched | LaunchPhase::Presented | LaunchPhase::Interactive
+            )
+        {
+            return Err(HostRenderError::Launch(LaunchError::NotAuthorized));
+        }
+        let fact = record
+            .window_fact
+            .clone()
+            .ok_or(HostRenderError::Launch(LaunchError::NotReady))?;
+        if fact.domain != report.domain
+            || fact.host_generation != report.host_generation
+            || fact.launch_id != report.launch_id
+            || fact.window != report.window
+            || fact.view != report.view
+        {
+            return Err(HostRenderError::Launch(LaunchError::Invalid));
+        }
+        let runtime = self
+            .runtimes
+            .get_mut(&report.domain)
+            .ok_or(HostRenderError::NotAvailable)?;
+        runtime.report_window_state(&fact, report.state)
+    }
+
+    fn observe_runtime_window(&mut self, fact: &HostWindowFact) -> Result<(), LaunchError> {
+        if let Some(runtime) = self.runtimes.get_mut(&fact.domain) {
+            runtime.observe_window(fact).map_err(map_render_error)?;
         }
         Ok(())
     }
@@ -607,9 +726,16 @@ impl DomainHostService {
         renderer_generation: u64,
     ) -> Result<RendererLoss, LaunchError> {
         self.require_supervisor(caller)?;
-        self.supervisor
+        let loss = self
+            .supervisor
             .renderer_lost(domain, host_generation, renderer_generation)
-            .map_err(map_host_error)
+            .map_err(map_host_error)?;
+        if let Some(runtime) = self.runtimes.get_mut(&domain) {
+            if runtime.host_generation() == host_generation {
+                runtime.on_renderer_lost();
+            }
+        }
+        Ok(loss)
     }
 
     /// A stale host-loss report must not revoke a successor. The lost
@@ -637,6 +763,11 @@ impl DomainHostService {
             .map_err(map_host_error)?;
         self.bump_authority(domain);
         self.bump_revision(domain);
+        if let Some(runtime) = self.runtimes.get_mut(&domain) {
+            if runtime.host_generation() == lost_generation {
+                runtime.on_host_lost();
+            }
+        }
         Ok(loss)
     }
 
@@ -671,6 +802,7 @@ impl DomainHostService {
             .retire_domain(domain, reason)
             .map_err(map_host_error)?;
         self.sessions.retain(|_, binding| binding.domain != domain);
+        self.runtimes.remove(&domain);
         self.bump_authority(domain);
         self.bump_revision(domain);
         Ok(loss)
@@ -1262,6 +1394,13 @@ impl DomainHostService {
                 frame_revision: commit.frame_revision,
                 host_hit_revision: commit.host_hit_revision,
             });
+        if proof.is_some() {
+            if let Some(runtime) = self.runtimes.get_mut(&record.domain) {
+                runtime
+                    .present_window(window_fact, commit.frame_id)
+                    .map_err(map_render_error)?;
+            }
+        }
         if let Some(stored) = self.launches.get_mut(&record.launch_id) {
             stored.phase = LaunchPhase::Presented;
             stored.endpoint = Some(commit.endpoint);
@@ -1601,6 +1740,310 @@ impl DomainHostService {
             .ok_or(LaunchError::NotAvailable)
     }
 
+    /// Settings C-R2 entry. The caller's login and domain are derived from the
+    /// supervised Settings session, so requests cannot select another domain.
+    pub fn handle_settings_request(
+        &mut self,
+        caller: ControlPeer,
+        request: SettingsRequest,
+    ) -> Result<SettingsResponse, HostRenderError> {
+        let binding = self
+            .require_settings(caller)
+            .map_err(HostRenderError::Launch)?
+            .clone();
+        let scope = self
+            .supervisor
+            .scope(binding.domain)
+            .ok_or(HostRenderError::NotAvailable)?;
+        if scope.login_instance != binding.login_instance
+            || scope.login_generation != binding.login_generation
+            || scope.uid != binding.uid
+        {
+            return Err(HostRenderError::NotAvailable);
+        }
+        let host_generation = self
+            .supervisor
+            .current(binding.domain)
+            .map(|host| host.generation)
+            .ok_or(HostRenderError::NotAvailable)?;
+        let now = self.clock.mono_ns();
+        let runtime = self
+            .runtimes
+            .get_mut(&binding.domain)
+            .ok_or(HostRenderError::NotAvailable)?;
+        if !runtime.matches_scope(scope) || runtime.host_generation() != host_generation {
+            return Err(HostRenderError::NotAvailable);
+        }
+        runtime.handle_settings(
+            request,
+            &mut self.package_supervisor,
+            &binding.uid.to_string(),
+            now,
+        )
+    }
+
+    /// Supervisor-published capability snapshot for the current login/domain.
+    pub fn publish_capability_snapshot(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        request: crate::host_runtime::CapabilitySnapshot,
+    ) -> Result<SelectionOutcome, HostRenderError> {
+        self.require_supervisor(caller)
+            .map_err(HostRenderError::Launch)?;
+        let runtime = self
+            .runtimes
+            .get_mut(&domain)
+            .ok_or(HostRenderError::NotAvailable)?;
+        runtime.publish_capability_snapshot(
+            &request.snapshot,
+            request.mode,
+            request.output_id,
+            request.output_generation,
+            request.layout_generation,
+            request.visible_size,
+        )
+    }
+
+    pub fn host_submit_frame(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        descriptor: FrameDescriptor,
+        expected_fd_generation: u64,
+    ) -> Result<SubmitOutcome, HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        let runtime = self.host_runtime(domain, host_generation)?;
+        runtime.submit_frame(descriptor, expected_fd_generation)
+    }
+
+    pub fn host_complete_frame(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+    ) -> Result<Option<FrameDescriptor>, HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        Ok(self.host_runtime(domain, host_generation)?.complete_frame())
+    }
+
+    pub fn host_open_frame_reader(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        frame_id: u64,
+        reader: ReaderKind,
+    ) -> Result<(), HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .open_frame_reader(frame_id, reader)
+    }
+
+    pub fn host_signal_frame_acquire(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        frame_id: u64,
+    ) -> Result<(), HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .signal_frame_acquire(frame_id)
+    }
+
+    pub fn host_read_frame_source(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        frame_id: u64,
+        reader: ReaderKind,
+    ) -> Result<(), HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .read_frame_source(frame_id, reader)
+    }
+
+    pub fn host_settle_frame_reader(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        frame_id: u64,
+        reader: ReaderKind,
+        outcome: TicketOutcome,
+    ) -> Result<(), HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .settle_frame_reader(frame_id, reader, outcome)
+    }
+
+    pub fn host_frame_buffer_reusable(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        frame_id: u64,
+    ) -> Result<bool, HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .frame_buffer_reusable(frame_id)
+    }
+
+    pub fn host_revoke_frames(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+    ) -> Result<Option<u64>, HostRenderError> {
+        self.require_current_host(caller, domain, host_generation)
+            .map_err(HostRenderError::Launch)?;
+        Ok(self.host_runtime(domain, host_generation)?.revoke_frames())
+    }
+
+    pub fn host_record_frame_status(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        query: crate::host_runtime::FrameStatusQuery,
+    ) -> Result<FrameStatusReport, HostRenderError> {
+        if caller.channel == ControlChannel::Host {
+            self.require_current_host(caller, domain, host_generation)
+                .map_err(HostRenderError::Launch)?;
+        } else {
+            self.require_supervisor(caller)
+                .map_err(HostRenderError::Launch)?;
+            let host = self
+                .supervisor
+                .current(domain)
+                .ok_or(HostRenderError::NotAvailable)?;
+            if host.generation != host_generation {
+                return Err(HostRenderError::Launch(LaunchError::StaleGeneration));
+            }
+        }
+        let _ = self.host_runtime(domain, host_generation)?;
+        Ok(frame_status(
+            query.frame_id,
+            query.capability_generation,
+            query.domain_complete,
+            query.receipt.as_ref(),
+        ))
+    }
+
+    pub fn host_device_lost(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        loss: DeviceLoss,
+    ) -> Result<InstanceState, HostRenderError> {
+        self.require_supervisor(caller)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .device_lost(loss)
+    }
+
+    pub fn host_begin_device_recovery(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+    ) -> Result<(), HostRenderError> {
+        self.require_supervisor(caller)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .begin_device_recovery()
+    }
+
+    pub fn host_replay_device_projection(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+    ) -> Result<(), HostRenderError> {
+        self.require_supervisor(caller)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .replay_device_projection()
+    }
+
+    pub fn host_complete_device_recovery(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        new_generation: u64,
+        stage: LossStage,
+    ) -> Result<RecoveryOutcome, HostRenderError> {
+        self.require_supervisor(caller)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .complete_device_recovery(new_generation, stage)
+    }
+
+    pub fn host_device_late_completion(
+        &mut self,
+        caller: ControlPeer,
+        domain: u64,
+        host_generation: HostGeneration,
+        capability_generation: u64,
+    ) -> Result<LateCompletion, HostRenderError> {
+        self.require_supervisor(caller)
+            .map_err(HostRenderError::Launch)?;
+        self.host_runtime(domain, host_generation)?
+            .late_completion(capability_generation)
+    }
+
+    fn host_runtime(
+        &mut self,
+        domain: u64,
+        host_generation: HostGeneration,
+    ) -> Result<&mut ManagedDomainRuntime, HostRenderError> {
+        let runtime = self
+            .runtimes
+            .get_mut(&domain)
+            .ok_or(HostRenderError::NotAvailable)?;
+        if runtime.host_generation() != host_generation {
+            return Err(HostRenderError::Launch(LaunchError::StaleGeneration));
+        }
+        Ok(runtime)
+    }
+
+    fn require_settings(&self, caller: ControlPeer) -> Result<&SessionBinding, LaunchError> {
+        if caller.channel != ControlChannel::Session {
+            return Err(LaunchError::Unauthenticated);
+        }
+        let binding = self
+            .sessions
+            .values()
+            .find(|binding| {
+                binding.role == SessionRole::Settings
+                    && binding.pid == caller.pid
+                    && binding.start_time == caller.start_time
+                    && binding.uid == caller.uid
+            })
+            .ok_or(LaunchError::NotAuthorized)?;
+        if !self.probe.in_group(
+            binding.pid,
+            binding.start_time,
+            binding.uid,
+            binding.supervisor_instance,
+        ) {
+            return Err(LaunchError::AuthorityUnavailable);
+        }
+        Ok(binding)
+    }
+
     fn require_supervisor(&self, caller: ControlPeer) -> Result<(), LaunchError> {
         if caller.channel != ControlChannel::Supervisor {
             return Err(LaunchError::Unauthenticated);
@@ -1777,6 +2220,16 @@ fn map_host_error(error: HostError) -> LaunchError {
         HostError::NoCurrentHost => LaunchError::NotReady,
         HostError::RecoveryExhausted => LaunchError::RecoveryExhausted,
         HostError::StaleGeneration => LaunchError::StaleGeneration,
+        _ => LaunchError::Invalid,
+    }
+}
+
+fn map_render_error(error: HostRenderError) -> LaunchError {
+    match error {
+        HostRenderError::Launch(error) => error,
+        HostRenderError::NotAuthorized => LaunchError::NotAuthorized,
+        HostRenderError::NotAvailable => LaunchError::NotAvailable,
+        HostRenderError::InvalidArgument(_) => LaunchError::Invalid,
         _ => LaunchError::Invalid,
     }
 }
