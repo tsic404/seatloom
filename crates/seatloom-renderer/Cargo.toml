@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Seatloom managed render Worker: capability probe and pixel renderer"
 
+[lib]
+name = "seatloom_renderer"
+path = "src/lib.rs"
+
 [[bin]]
 name = "seatloom-renderer"
 path = "src/main.rs"
@@ -14,3 +18,5 @@ path = "src/main.rs"
 serde.workspace = true
 serde_json.workspace = true
 nix.workspace = true
+seatloom-protocol.workspace = true
+ash = "0.38"

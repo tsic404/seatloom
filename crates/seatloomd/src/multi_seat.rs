@@ -465,12 +465,14 @@ impl SeatRuntime {
         node: &crate::managed_session::DeviceNode,
         outputs: &[u64],
     ) -> Result<(), String> {
-        self.render_plane
+        let plane = self
+            .render_plane
             .as_ref()
-            .ok_or_else(|| "managed render plane is not enabled".to_string())?
-            .lock()
-            .expect("render plane lock")
-            .configure_managed_device(node, outputs)
+            .ok_or_else(|| "managed render plane is not enabled".to_string())?;
+        let engine = self.engine.lock().expect("engine lock");
+        let mut plane = plane.lock().expect("render plane lock");
+        crate::server::sync_m4_output_evidence(&engine, &mut plane);
+        plane.configure_managed_device(node, outputs)
     }
 
     pub fn set_input_enabled(&self, enabled: bool) {
@@ -988,18 +990,72 @@ pub(crate) mod tests {
         let mode_file = root.join("worker-mode");
         let profile_file = root.join("profiles.json");
         let executable = root.join("render-worker");
-        let script = format!(
-            "#!/bin/sh\n\
-             [ \"$(cat {mode})\" = absent ] && exit 1\n\
-             IFS= read -r req\n\
-             gpu=$(printf '%s' \"$req\" | sed -n 's/.*\"gpu_generation\":\\([0-9][0-9]*\\).*/\\1/p')\n\
-             worker=$(printf '%s' \"$req\" | sed -n 's/.*\"worker_generation\":\\([0-9][0-9]*\\).*/\\1/p')\n\
-             printf '{{\"gpu_generation\":%s,\"worker_generation\":%s,\"proofs\":[{{\"api\":\"vulkan\",\"fence_proven\":true,\"acquire_proven\":true,\"release_proven\":true,\"formats\":[{{\"fourcc\":{fourcc},\"modifier\":0}}],\"sync_types\":[1],\"max_width\":4096,\"max_height\":4096,\"effects\":[]}}],\"software\":null}}\\n' \"$gpu\" \"$worker\"\n\
-             while [ ! -f {stop} ]; do sleep 0.02; done\n",
-            mode = mode_file.display(),
-            fourcc = seatloom_core::FOURCC_XR24,
-            stop = root.join("worker-stop").display(),
-        );
+        let script = r#"#!/usr/bin/env python3
+import json, os, struct, sys, time
+
+MODE = "__MODE__"
+STOP = "__STOP__"
+FOURCC = __FOURCC__
+
+try:
+    mode = open(MODE).read().strip()
+except OSError:
+    mode = 'absent'
+if mode == 'absent':
+    sys.exit(1)
+data = os.read(0, 4 * 1024 * 1024)
+if len(data) < 8:
+    sys.exit(1)
+length, _schema, kind = struct.unpack('<IHH', data[:8])
+if kind != 1:
+    sys.exit(2)
+request = json.loads(data[8:8 + length])
+binding = dict(request['binding'])
+keys = ['api_version', 'driver_version', 'egl_platform_base', 'gbm_platform', 'surfaceless',
+        'dma_buf_import', 'dma_buf_export', 'native_fence_sync_file', 'timeline',
+        'color_conversion', 'plane_constraints']
+items = []
+for output in request['outputs']:
+    combination = {
+        'api': 'vulkan',
+        'gpu_generation': binding['gpu_generation'],
+        'api_instance_generation': binding['api_instance_generation'],
+        'fourcc': FOURCC,
+        'modifier': 0,
+        'direction': 'import',
+        'sync_type': 1,
+        'output': output,
+        'plane_constraint': 'full_composition',
+    }
+    for key in keys:
+        items.append({
+            'key': key, 'api': 'vulkan', 'combination': combination,
+            'result': 'verified', 'observed': 'fixture', 'evidence_source': 'worker_probe',
+        })
+    items.append({
+        'key': 'format:%08x:%016x' % (FOURCC, 0), 'api': 'vulkan',
+        'combination': combination,
+        'result': 'verified', 'observed': 'fixture', 'evidence_source': 'worker_probe',
+    })
+response = {
+    'request_id': request['request_id'], 'gpu': request['gpu'], 'binding': binding,
+    'proofs': [{
+        'api': 'vulkan', 'fence_proven': True, 'acquire_proven': True, 'release_proven': True,
+        'formats': [{'fourcc': FOURCC, 'modifier': 0}], 'sync_types': [1],
+        'max_width': 4096, 'max_height': 4096, 'effects': [],
+    }],
+    'software': None, 'items': items,
+    'retained_objects': [{'kind': 'vk_instance', 'binding': binding}],
+    'rebuild_notice': None, 'declared_fd_count': 0,
+}
+payload = json.dumps(response).encode()
+os.write(1, struct.pack('<IHH', len(payload), 1, 2) + payload)
+while not os.path.exists(STOP):
+    time.sleep(0.02)
+"#
+        .replace("__MODE__", &mode_file.display().to_string())
+        .replace("__STOP__", &root.join("worker-stop").display().to_string())
+        .replace("__FOURCC__", &seatloom_core::FOURCC_XR24.to_string());
         std::fs::write(&executable, script).expect("worker script");
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
             .expect("worker mode");
@@ -3387,7 +3443,12 @@ pub(crate) mod tests {
             },
             SeatConfig {
                 seat_id: 1,
-                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+                outputs: vec![{
+                    let mut output = OutputConfig::standard("primary", 640, 480);
+                    output.direct_scanout = false;
+                    output.full_system_composition = true;
+                    output
+                }],
             },
             vec![DisplayOutput {
                 output_id: 1,
@@ -3399,7 +3460,7 @@ pub(crate) mod tests {
             dir.path().join("control.sock"),
             uid,
             true,
-            Some(desktop_config("primary")),
+            None,
             false,
             Some(Arc::new(VtProof::new(true))),
             Some("card0".to_string()),
@@ -3425,13 +3486,20 @@ pub(crate) mod tests {
 
         std::fs::write(&mode_file, "absent").expect("worker unavailable");
 
-        let outcome = runtime
-            .display()
-            .expect("display manager")
-            .lock()
-            .expect("display manager")
-            .committer()
-            .commit_authority(AuthorityKind::GpuReset);
+        let mut committer = crate::effect::SeatEffectCommitter::new(
+            runtime.engine(),
+            vec![DisplayOutput {
+                output_id: 1,
+                width: 640,
+                height: 480,
+            }],
+            Arc::new(Mutex::new(crate::effect::JobRegistry::default())),
+            Arc::new(crate::starter::StartGate::new()),
+            Arc::new(Mutex::new(())),
+            runtime.handle.revocation_authority(),
+        );
+        committer.set_render_plane(plane.clone());
+        let outcome = committer.commit_authority(AuthorityKind::GpuReset);
         assert!(matches!(
             outcome,
             crate::effect::CommitOutcome::Committed(())

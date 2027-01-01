@@ -2827,23 +2827,34 @@ impl SeatEffectCommitter {
         } else {
             engine_arc.lock().expect("engine lock")
         };
-        let generation = match kind {
+        let (generation, dispatches, software_probe) = match kind {
             AuthorityKind::GpuReset => {
                 let generation = engine.seal_effects();
                 engine.gpu_reset();
-                if let Some(plane) = &self.render_plane {
-                    plane.lock().expect("render plane lock").reset_gpus();
-                }
-                generation
+                let (dispatches, software_probe) = if let Some(plane) = &self.render_plane {
+                    let mut plane_guard = plane.lock().expect("render plane lock");
+                    crate::server::sync_m4_output_evidence(&engine, &mut plane_guard);
+                    (
+                        plane_guard.begin_reset_gpus(),
+                        plane_guard.begin_software_reprobe_if_display_only(),
+                    )
+                } else {
+                    (Vec::new(), None)
+                };
+                (generation, dispatches, software_probe)
             }
             AuthorityKind::CompositorLost => {
                 let generation = engine.seal_effects();
                 let _ = engine.system_mut().compositor_disconnected();
-                generation
+                (generation, Vec::new(), None)
             }
             AuthorityKind::ControlPlaneLost { safe_state_proven } => {
                 let _ = engine.system_mut().control_plane_lost(safe_state_proven);
-                engine.system().lifecycle().pause_generation()
+                (
+                    engine.system().lifecycle().pause_generation(),
+                    Vec::new(),
+                    None,
+                )
             }
         };
         let jobs_arc = self.jobs.clone();
@@ -2861,6 +2872,13 @@ impl SeatEffectCommitter {
         jobs.seal();
         drop(jobs);
         gate.mark_sealed(&mut guard, generation);
+        drop(guard);
+        drop(_segments);
+        drop(engine);
+        if let Some(plane) = &self.render_plane {
+            crate::server::run_recovery_dispatches(plane, dispatches);
+            crate::server::run_software_probe(plane, software_probe);
+        }
         CommitOutcome::Committed(())
     }
 
@@ -2878,6 +2896,21 @@ impl SeatEffectCommitter {
         let step = engine.hotplug(layout_generation);
         if step.reason.is_some() {
             return CommitOutcome::Rejected("hotplug generation was stale".to_string());
+        }
+        let (dispatches, software_probe) = if let Some(plane) = &self.render_plane {
+            let mut plane_guard = plane.lock().expect("render plane lock");
+            crate::server::sync_m4_output_evidence(&engine, &mut plane_guard);
+            (
+                plane_guard.begin_reselect_topology(),
+                plane_guard.begin_software_reprobe_if_display_only(),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        drop(engine);
+        if let Some(plane) = &self.render_plane {
+            crate::server::run_recovery_dispatches(plane, dispatches);
+            crate::server::run_software_probe(plane, software_probe);
         }
         CommitOutcome::Committed(())
     }

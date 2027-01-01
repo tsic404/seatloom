@@ -7,6 +7,7 @@
 //! domains.
 
 pub mod anchor;
+pub mod backend_manager;
 pub mod cleanup;
 pub mod composition;
 pub mod control;
@@ -32,6 +33,7 @@ pub mod server;
 pub mod starter;
 pub mod support_info;
 pub mod vt;
+pub mod worker_control;
 
 pub use composition::{apply_composition_mode, DEFAULT_COMPOSITION_MODE};
 pub use control::{ControlRequest, ControlResponse};
