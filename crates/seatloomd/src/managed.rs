@@ -9,7 +9,7 @@
 //! pause, resume, per-Seat input shares and retirement isolation are not
 //! enabled here and remain separate work.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,11 @@ use crate::deployment::DeploymentSeat;
 use crate::display_manager::{
     AcceptanceProbeResult, DisplayManagerConfig, DisplayOutput, SubmissionConfig,
 };
+use crate::login_authority::LoginDelegationHost;
 use crate::logind::{LogindClient, LogindError, LogindSession};
+use crate::logind_delegation::{
+    CurrentState, HostError, LoginGeneration, SeatState as AuthoritySeat,
+};
 use crate::managed_session::{ManagedSeatSession, SeatDevicePlan};
 use crate::multi_seat::{SeatRuntime, SeatSpec, SeatSupervisor};
 
@@ -1702,6 +1706,7 @@ pub fn run_managed_daemon(
     control_socket: PathBuf,
     authority_uid: u32,
     auth: Option<Arc<dyn Authenticator>>,
+    login_host: Option<Arc<LoginDelegationHost>>,
     session_launcher: Option<Arc<dyn SessionLauncher>>,
     session_command: PathBuf,
     session_args: Vec<String>,
@@ -1905,6 +1910,8 @@ pub fn run_managed_daemon(
     }
     let shared = shared_control_domains(&shared_inputs);
 
+    let authority_seats: Arc<Mutex<HashMap<u64, SeatAuthoritySource>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut supervisor = SeatSupervisor::new(control_socket.clone(), authority_uid);
     let context = ManagedRuntimeContext {
         config: &config,
@@ -1915,6 +1922,7 @@ pub fn run_managed_daemon(
         control_socket: &control_socket,
         authority_uid,
         auth: &auth,
+        authority_seats: &authority_seats,
         session_launcher: &session_launcher,
         session_args: &session_args,
         clock: &clock,
@@ -1926,6 +1934,21 @@ pub fn run_managed_daemon(
             Ok(running_seat) => running.push(running_seat),
             Err((name, err)) => eprintln!("seatloomd: seat {name}: {err}"),
         }
+    }
+
+    if let Some(host) = login_host.as_ref() {
+        let seats = Arc::clone(&authority_seats);
+        let config_path = config_path.to_path_buf();
+        host.set_state_provider(Arc::new(move |seat_ref: &str| {
+            let seat_id: u64 = seat_ref.parse().map_err(|_| HostError::Unavailable)?;
+            let source = seats
+                .lock()
+                .map_err(|_| HostError::Unavailable)?
+                .get(&seat_id)
+                .cloned()
+                .ok_or(HostError::Unavailable)?;
+            source.current_state(&config_path)
+        }));
     }
 
     if let Err(err) = supervisor.start_public_control() {
@@ -1980,9 +2003,68 @@ struct ManagedRuntimeContext<'a> {
     control_socket: &'a Path,
     authority_uid: u32,
     auth: &'a Option<Arc<dyn Authenticator>>,
+    authority_seats: &'a Arc<Mutex<HashMap<u64, SeatAuthoritySource>>>,
     session_launcher: &'a Option<Arc<dyn SessionLauncher>>,
     session_args: &'a [String],
     clock: &'a Arc<SystemClock>,
+}
+
+/// Live production authority view for one Seat. The engine and display
+/// manager handles are shared with the running SeatRuntime, so the login
+/// delegation host rechecks current generations on every request instead of
+/// trusting a snapshot captured at startup.
+#[derive(Clone)]
+struct SeatAuthoritySource {
+    seat_id: u64,
+    engine: Arc<Mutex<seatloom_core::Engine>>,
+    display: Option<Arc<Mutex<crate::display_manager::DisplayManager>>>,
+}
+
+impl SeatAuthoritySource {
+    fn current_state(&self, config_path: &Path) -> Result<CurrentState, HostError> {
+        let display = self.display.as_ref().ok_or(HostError::Unavailable)?;
+        let (purpose, account, challenge_generation, view_generation) = {
+            let manager = display.lock().map_err(|_| HostError::Unavailable)?;
+            let view = manager.view();
+            let purpose = view.purpose();
+            let account = view.account();
+            let challenge_generation = view.challenge().map(|challenge| challenge.generation);
+            let view_generation = manager.view_generation();
+            (purpose, account, challenge_generation, view_generation)
+        };
+        let (generation, state) = {
+            let engine = self.engine.lock().map_err(|_| HostError::Unavailable)?;
+            (
+                engine.system().lifecycle().seat_generation(),
+                engine.system().state(),
+            )
+        };
+        if state == seatloom_core::SeatState::Quarantined {
+            return Err(HostError::Unavailable);
+        }
+        let config = DeploymentConfig::load(config_path).map_err(|_| HostError::Unavailable)?;
+        let seat_ref = self.seat_id.to_string();
+        let mut logins = Vec::new();
+        if purpose == seatloom_core::GreeterPurpose::Unlock {
+            if let (false, Some(generation)) = (account.is_empty(), challenge_generation) {
+                logins.push(LoginGeneration {
+                    login_ref: account,
+                    generation: generation.to_string(),
+                });
+            }
+        }
+        Ok(CurrentState {
+            authority_generation: generation.to_string(),
+            view_generation: view_generation.to_string(),
+            config_generation: config.generation,
+            pam_service: config.user_pam_service,
+            seats: vec![AuthoritySeat {
+                seat_ref,
+                device_route_generation: generation.to_string(),
+            }],
+            logins,
+        })
+    }
 }
 
 /// One managed Seat that has passed the proof chain and has a live runtime.
@@ -2453,6 +2535,14 @@ fn start_managed_seat(
             deployment_seat.system_seat.clone(),
         ));
     }
+    ctx.authority_seats.lock().expect("authority seats").insert(
+        runtime.seat_id(),
+        SeatAuthoritySource {
+            seat_id: runtime.seat_id(),
+            engine: runtime.engine(),
+            display: runtime.display(),
+        },
+    );
     supervisor.add(runtime);
     Ok(RunningSeat {
         session: seat.session,
@@ -3134,6 +3224,10 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+            "logind_unit": "seatloom-logind.service",
+            "logind_executable": "/usr/libexec/seatloom/seatloom-logind",
+            "logind_socket": "/run/seatloom/seatloom-logind.sock",
+            "logind_delegate_socket": "/run/seatloom/seatloomd-logind.sock",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,
@@ -3682,6 +3776,10 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+            "logind_unit": "seatloom-logind.service",
+            "logind_executable": "/usr/libexec/seatloom/seatloom-logind",
+            "logind_socket": "/run/seatloom/seatloom-logind.sock",
+            "logind_delegate_socket": "/run/seatloom/seatloomd-logind.sock",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,

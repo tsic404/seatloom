@@ -51,7 +51,7 @@ out="${OUT_DIR:-$root/dist}"
 mkdir -p "$out"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/bin" "$stage/share/doc/seatloom" "$stage/share/seatloom"
+mkdir -p "$stage/bin" "$stage/libexec/seatloom" "$stage/share/doc/seatloom" "$stage/share/seatloom"
 
 install -m 0755 "$target_dir/$target_subdir/seatloomd" "$stage/bin/seatloomd"
 install -m 0755 "$target_dir/$target_subdir/seatloom-example-producer" \
@@ -60,12 +60,22 @@ install -m 0755 "$target_dir/$target_subdir/seatloom-domain-host" \
     "$stage/bin/seatloom-domain-host"
 install -m 0755 "$target_dir/$target_subdir/seatloom-support" "$stage/bin/seatloom-support"
 install -m 0755 "$target_dir/$target_subdir/seatloom-renderer" "$stage/bin/seatloom-renderer"
+install -m 0755 "$target_dir/$target_subdir/seatloom-logind" \
+    "$stage/libexec/seatloom/seatloom-logind"
+install -m 0755 "$target_dir/$target_subdir/seatloom-listener-proof" \
+    "$stage/libexec/seatloom/seatloom-listener-proof"
 
 cp README.md "$stage/share/doc/seatloom/README.md"
 cp docs/*.md "$stage/share/doc/seatloom/"
 install -m 0644 packaging/seatloomd.service "$stage/share/seatloom/seatloomd.service"
 install -m 0644 packaging/seatloom-session-anchor@.service \
     "$stage/share/seatloom/seatloom-session-anchor@.service"
+install -m 0644 packaging/seatloom-logind.service \
+    "$stage/share/seatloom/seatloom-logind.service"
+install -m 0644 packaging/seatloom-logind.socket \
+    "$stage/share/seatloom/seatloom-logind.socket"
+install -m 0644 packaging/seatloomd-logind.socket \
+    "$stage/share/seatloom/seatloomd-logind.socket"
 install -D -m 0644 packaging/tmpfiles.d/seatloom.conf \
     "$stage/share/seatloom/tmpfiles.d/seatloom.conf"
 install -D -m 0644 packaging/pam.d/seatloom "$stage/share/seatloom/pam.d/seatloom"

@@ -65,9 +65,9 @@ seatloom-<version>-<target>.tar.gz.sha256
 sudo bash packaging/install.sh dist/seatloom-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
     --prefix /usr/local
 
-# unprivileged verification into a temporary prefix
+# unprivileged verification into a staged root
 bash packaging/install.sh dist/seatloom-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
-    --prefix "$PWD/prefix"
+    --root "$PWD/prefix"
 ```
 
 The installer keeps every version under `<prefix>/lib/seatloom/<version>-<target>` and points
@@ -79,6 +79,36 @@ are symlinks into `current`. The previous version stays on disk.
 - **Downgrade**: refused with exit code 3 unless `--allow-downgrade` is passed.
   A rollback is an intentional downgrade: pass the flag and the previously
   installed archive.
+- **System units and rollback surface**: `install.sh` also installs the
+  package's `.service`/`.socket` units into `/etc/systemd/system` (or
+  `<root>/etc/systemd/system` with `--root`) and records the managed set in
+  `<prefix>/share/seatloom/installed-units.list`. On an upgrade or approved
+  rollback it stops the active Seatloom units before switching the tree,
+  removes units that the target archive no longer contains from
+  `/etc/systemd/system`, their `*.wants`/`*.requires` links and the share
+  directory, and removes `/usr/libexec/seatloom` helper links when the target
+  package does not ship those helpers. A rollback to a release without the
+  logind surface therefore removes `seatloom-logind.service`,
+  `seatloom-logind.socket` and `seatloomd-logind.socket`, restores that
+  release's `seatloomd.service` (without the `Requires=` edge to the removed
+  socket), and removes the old helper links. On a live systemd host, stopping
+  the obsolete socket units runs their `ExecStopPost` revoke and
+  `RemoveOnStop` cleanup before helper links are removed; if a logind listener
+  endpoint still exists afterwards the installer exits with an error instead
+  of unlinking an unknown object, and the operator must rescue it. A failed
+  `systemctl stop`, a unit that is still active, or an old `MainPID` that is
+  still running aborts the install with exit code 6 before units, helper
+  links, endpoints or the selected tree are changed. A staged root (`--root`)
+  has no live system manager that can prove endpoint ownership, so any
+  residual logind endpoint there is preserved and the install exits with code
+  5; the operator must verify and remove it explicitly before retrying.
+- **After a version switch**: the installer stops the active Seatloom units
+  on upgrade and rollback; run `systemctl daemon-reload`, install or refresh
+  the PAM/tmpfiles/deployment files for the selected version, then enable and
+  start `seatloomd.service` and (only when that package ships it)
+  `seatloom-logind.socket`. On a rollback the old `seatloomd.service` no longer
+  depends on the removed logind socket and starts without the dependency
+  failure.
 - **Readiness**: after installing, the script starts the *installed* daemon
   with `--backend headless --session none --input none`, waits for its ready
   file, queries the installed `seatloom-support` over the control socket and
@@ -151,6 +181,7 @@ cannot substitute another file. Required keys:
 | `greeter_pam_service`, `user_pam_service` | separate device-session and human-login PAM service literals |
 | `greeter_pam_stack_verified` | `true` only when the greeter stack has paired `pam_systemd` registration and teardown |
 | `channel_path`, `channel_mode` | protected local anchor channel path and mode (owner rw, closed to other users) |
+| `logind_unit`, `logind_executable`, `logind_socket`, `logind_delegate_socket` | fixed login delegation proxy identity: `seatloom-logind.service`, `/usr/libexec/seatloom/seatloom-logind`, `/run/seatloom/seatloom-logind.sock` and `/run/seatloom/seatloomd-logind.sock` |
 | `systemd_version_min`, `logind_version_min` | supported platform versions |
 | `take_control_timeout_ms`, `session_start_timeout_ms`, `login_accept_timeout_ms` | manager/logind call, anchor session-start and login-acceptance bounds |
 | `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card` |
@@ -410,18 +441,24 @@ the missing configuration; it never substitutes a default. The legacy
 flags still drive the non-managed logical-Seat path and are not a fallback for
 the managed deployment.
 
-Install the packaged unit, PAM stacks and a release-owned deployment config
-(adjust the prefix if the package was installed elsewhere than `/usr/local`):
+The packaged units reference the fixed executable entry points
+`/usr/local/bin/seatloomd`, `/usr/libexec/seatloom/seatloom-logind` and
+`/usr/libexec/seatloom/seatloom-listener-proof`. `install.sh` installs the
+unit files into `/etc/systemd/system` (or under `--root`) and installs the
+helper links at `/usr/libexec/seatloom` only when the selected package ships
+those helpers; it removes both when a rollback target lacks the logind
+surface. If you copy units manually instead of using `install.sh`, you must
+replicate that removal on rollback; copying units without helpers leaves
+`ExecStart` and the socket unit's `ExecStartPost`/`ExecStopPost` pointing at
+missing files. Install the PAM stacks, tmpfiles entry and a release-owned
+deployment config (adjust paths only if the package was installed elsewhere
+than the default prefix):
 
 ```sh
 sudo install -Dm644 /usr/local/share/seatloom/seatloomd.env.example \
     /etc/seatloom/seatloomd.env
 # Write /etc/seatloom/deployment.json with the release's protected values,
 # owned by root or the service account and mode 0600.
-sudo install -Dm644 /usr/local/share/seatloom/seatloomd.service \
-    /etc/systemd/system/seatloomd.service
-sudo install -Dm644 /usr/local/share/seatloom/seatloom-session-anchor@.service \
-    /etc/systemd/system/seatloom-session-anchor@.service
 sudo install -Dm644 /usr/local/share/seatloom/tmpfiles.d/seatloom.conf \
     /etc/tmpfiles.d/seatloom.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/seatloom.conf
@@ -430,7 +467,55 @@ sudo install -Dm644 /usr/local/share/seatloom/pam.d/seatloom /etc/pam.d/<user_pa
 sudo install -Dm644 /usr/local/share/seatloom/pam.d/seatloom-greeter /etc/pam.d/<greeter_pam_service>
 sudo systemctl daemon-reload
 sudo systemctl enable --now seatloomd
+sudo systemctl enable --now seatloom-logind.socket
 ```
+
+The packaged unit files are installed by `install.sh` from the archive's
+`share/seatloom/*.service` and `*.socket` files (or `<root>/etc/systemd/system`
+for staged roots). A rollback performed with this installer against an older
+  archive removes obsolete logind units, enablement links and helper links
+  before the old daemon starts. On a live host the obsolete socket units'
+  `ExecStopPost` revoke and `RemoveOnStop` cleanup remove the listener
+  endpoints; on a staged root any endpoint still present is preserved and the
+  install exits with code 5 until the operator removes it explicitly. After
+  the rollback run `systemctl daemon-reload` and enable only the units present
+  in the older package; the packaging gate also runs `systemd-analyze verify`
+  (or `systemd-analyze verify --root=<root>`) on the resulting legacy
+  `seatloomd.service` to prove it loads without the removed logind socket. Do
+  not keep manual copies of the head logind units in `/etc/systemd/system`
+  across a rollback.
+
+`seatloom-logind.service` is the fixed, narrow login delegation proxy
+(`Type=exec`, `Restart=no`, `User=seatloom`, `ExecStart=/usr/libexec/seatloom/seatloom-logind`,
+no capabilities and no PAM, device or proof endpoints). It listens through
+`seatloom-logind.socket` on `/run/seatloom/seatloom-logind.sock` (`AF_UNIX`
+`SOCK_SEQPACKET`, `seatloom:seatloom`, mode `0600`) and forwards one version 1
+delegation request to the `seatloomd` start entry at
+`/run/seatloom/seatloomd-logind.sock` after adding the manager-verified
+`proxy_invocation_id`. Both receivers verify the kernel sender credentials,
+pin the sender with a pidfd and ask the system manager that the sender PID is
+the peer unit's current `InvocationID`; a mismatch, a stale socket activation
+generation or a same-UID non-`seatloomd` caller closes the connection without
+a response. The proxy never sees challenge secrets, authentication results or
+PAM session handles. `seatloomd --display-manager` no longer starts PAM
+in-process: without a verified delegation path the human login authority is
+unavailable and the managed entry fails closed.
+
+`seatloomd-logind.socket` is the system-manager-owned start entry: it binds
+`/run/seatloom/seatloomd-logind.sock` (`root:seatloom`, mode `0660`,
+`Accept=no`, associated only with `seatloomd.service`) and `seatloomd.service`
+receives that single listening descriptor. `seatloom-listener-proof` runs from
+the socket unit's `ExecStartPost` to publish
+`/run/seatloom/seatloomd-logind.listener` (`root:root`, mode `0644`) only after
+correlating the bound node with the kernel listening socket, and from
+`ExecStopPost` to revoke it and reclaim the socket node only when the node is
+still the object named by that proof; a replacement object at the same path
+is left intact rather than unlinked by path alone. The proof records the boot ID, socket unit
+`InvocationID`, node device/inode and kernel socket cookie. The proxy checks
+the current manager generation and proof before forwarding and connects to the
+verified node object; the acceptor refuses to serve without its inherited
+descriptor matching that proof and rechecks the current listener generation
+before accepting and consuming a request.
 
 `packaging/pam.d/seatloom` is the human login stack (pam_unix + paired
 `pam_systemd`); `packaging/pam.d/seatloom-greeter` is the machine-session
@@ -1175,3 +1260,10 @@ not claimed:
 - the deferred cooperative pause/resume and per-Seat trusted-input production
   paths, which this narrowed entry does not enable; there is no managed input
   worker in this build, so the Greeter surface is not reported ready.
+- the real-systemd `seatloom-logind.service`/`seatloom-logind.socket` and
+  `seatloomd-logind.socket` deployment (effective unit properties, socket
+  activation, single MainPID and InvocationID, stop without auto-restart,
+  `seatloom-listener-proof` publication/revocation, and the `seatloomd`
+  start-entry listener). The proxy, acceptor and listener proof are covered at
+  T level against a fake system manager and real `SOCK_SEQPACKET` sockets; the
+  real systemd socket unit and real PAM/logind acceptance remain unverified.

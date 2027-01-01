@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/seatloom-protocol",
     "crates/seatloom-core",
+    "crates/seatloom-logind",
     "crates/seatloom-domain-host",
     "crates/seatloom-plugin-host",
     "crates/seatloom-sdk",
@@ -21,6 +22,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 seatloom-protocol = { path = "crates/seatloom-protocol" }
 seatloom-core = { path = "crates/seatloom-core" }
+seatloom-logind = { path = "crates/seatloom-logind" }
 seatloom-sdk = { path = "crates/seatloom-sdk" }
 seatloom-domain-host = { path = "crates/seatloom-domain-host" }
 seatloom-plugin-host = { path = "crates/seatloom-plugin-host" }

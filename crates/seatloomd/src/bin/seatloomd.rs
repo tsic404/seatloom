@@ -135,6 +135,14 @@ struct Args {
     /// Full systemd unit instance name passed by the template (`%N`).
     #[arg(long)]
     unit_instance: Option<String>,
+
+    /// Narrow per-attempt execution entry spawned by the login authority.
+    #[arg(long)]
+    login_executor: bool,
+
+    /// Private socket descriptor inherited from the login authority.
+    #[arg(long, default_value_t = 3)]
+    login_executor_fd: i32,
 }
 
 fn parse_outputs(specs: &[String]) -> Vec<OutputConfig> {
@@ -301,8 +309,58 @@ fn resolve_outputs(args: &Args) -> Result<Vec<OutputConfig>, &'static str> {
     apply_composition_mode(&mut outputs, &args.composition_mode)?;
     Ok(outputs)
 }
+
+fn build_login_authority(
+    pam_service: &str,
+) -> Result<
+    (
+        Arc<dyn seatloom_core::Authenticator>,
+        Arc<seatloomd::login_authority::LoginDelegationHost>,
+    ),
+    String,
+> {
+    let manager: Arc<dyn seatloom_logind::trust::ServiceManager> = Arc::new(
+        seatloom_logind::systemd::DbusServiceManager::connect_system(
+            std::time::Duration::from_secs(2),
+        )?,
+    );
+    let uid = seatloom_logind::trust::resolve_account_uid("seatloom")?;
+    let gid = seatloom_logind::trust::resolve_account_gid("seatloom")?;
+    let listener = seatloom_logind::listener::systemd_listen_fd_named("logind-delegate")?;
+    let diagnostics = Arc::new(seatloom_logind::diagnostics::Diagnostics::new());
+    let factory = Arc::new(seatloomd::login_authority::ProcessExecutorFactory::current(
+        uid, gid,
+    )?);
+    let delegation_config = seatloomd::logind_delegation::DelegationConfig {
+        uid,
+        gid,
+        proxy_executable: None,
+        delegate_policy: seatloom_logind::listener::DelegateEndpointPolicy::frozen(uid, gid),
+        request_read_timeout: std::time::Duration::from_secs(5),
+    };
+    let client_config = seatloom_logind::client::ClientConfig::frozen(uid, gid);
+    let (_acceptor, authenticator, host) = seatloomd::login_authority::assemble_login_authority(
+        manager,
+        listener,
+        delegation_config,
+        client_config,
+        factory,
+        diagnostics,
+        pam_service.to_string(),
+    )?;
+    Ok((authenticator, host))
+}
 fn main() {
     let args = Args::parse();
+    if args.login_executor {
+        if let Err(reason) =
+            seatloomd::login_authority::run_executor(args.login_executor_fd, &args.pam_service)
+        {
+            eprintln!("seatloomd: login executor failed: {reason}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let outputs = match resolve_outputs(&args) {
         Ok(outputs) => outputs,
         Err(err) => {
@@ -393,27 +451,30 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let config = match DeploymentConfig::load(&config_path) {
-            Ok(config) => config,
-            Err(err) => {
-                eprintln!("seatloomd: {err}");
-                std::process::exit(2);
+        if let Err(err) = DeploymentConfig::load(&config_path) {
+            eprintln!("seatloomd: {err}");
+            std::process::exit(2);
+        }
+        // Human login authority is delegated through the manager-delivered
+        // start listener, the seatloom-logind proxy and a unique per-attempt
+        // execution instance. Any missing proof keeps the display manager
+        // fail-closed; there is no in-process PAM fallback.
+        let (auth, login_host) = match build_login_authority(&args.pam_service) {
+            Ok(authority) => authority,
+            Err(reason) => {
+                eprintln!("seatloomd: human login authority is unavailable: {reason}");
+                std::process::exit(1);
             }
         };
-        let auth = match seatloom_core::PamAuthenticator::new(&config.user_pam_service) {
-            Ok(auth) => Arc::new(auth),
-            Err(err) => {
-                eprintln!("seatloomd: unconfigured: human login PAM service: {err}");
-                std::process::exit(2);
-            }
-        };
+        let auth = Some(auth);
         let result = seatloomd::managed::run_managed_daemon(
             &config_path,
             outputs,
             args.producer_socket.clone(),
             args.control_socket.clone(),
             args.authority_uid,
-            Some(auth),
+            auth,
+            Some(login_host),
             None,
             session_command,
             args.session_args.clone(),

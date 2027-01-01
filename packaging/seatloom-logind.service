@@ -1,0 +1,19 @@
+[Unit]
+Description=Seatloom login delegation proxy
+Documentation=file:/usr/local/share/doc/seatloom/README.md
+After=seatloomd.service
+
+[Service]
+Type=exec
+Restart=no
+User=seatloom
+Group=seatloom
+# The proxy forwards delegation requests only; it never receives PAM,
+# proof or managed-session endpoints and must not read trusted records.
+InaccessiblePaths=/run/seatloom/managed-sessions
+AmbientCapabilities=
+CapabilityBoundingSet=
+ExecStart=/usr/libexec/seatloom/seatloom-logind
+
+[Install]
+WantedBy=multi-user.target

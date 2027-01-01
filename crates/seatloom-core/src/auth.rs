@@ -48,6 +48,12 @@ pub struct Secret {
 }
 
 impl Secret {
+    /// Move the secret bytes out of a pending request that is being consumed
+    /// exactly once by the private per-attempt executor channel.
+    pub fn take_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -80,6 +86,12 @@ impl Secret {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+
+    /// Move the credential bytes out of the wrapper when the secret must
+    /// cross the private delegation boundary to the execution instance.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
 }
 
 impl Drop for Secret {
@@ -107,6 +119,11 @@ pub struct AuthRequest {
     /// PAM service declared by the accepted protected deployment config.
     /// Empty falls back to the service the authenticator was created with.
     pub pam_service: String,
+    /// Absolute CLOCK_MONOTONIC deadline carried across the delegation hop.
+    pub deadline_monotonic_ns: u64,
+    pub config_generation: String,
+    pub attempt_id: u64,
+    pub view_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,29 +328,63 @@ impl LibPam {
     }
 }
 
+enum PamSessionBacking {
+    Local {
+        lib: Arc<LibPam>,
+        handle: *mut c_void,
+        open: bool,
+        // PAM may invoke the conversation callback during close_session or
+        // setcred, so the appdata must outlive the handle until pam_end.
+        _conversation: Box<ConversationData>,
+    },
+    Delegated {
+        close: Option<Box<dyn FnOnce() + Send>>,
+    },
+}
+
 pub struct PamSession {
-    lib: Arc<LibPam>,
-    handle: *mut c_void,
-    open: bool,
-    // PAM may invoke the conversation callback during close_session or
-    // setcred, so the appdata must outlive the handle until pam_end.
-    _conversation: Box<ConversationData>,
+    backing: PamSessionBacking,
 }
 
 unsafe impl Send for PamSession {}
 
 impl PamSession {
-    pub fn close(&mut self) {
-        if !self.open {
-            return;
+    /// Wrap a session owned by the out-of-process execution instance. The
+    /// closure must pair-close that instance exactly once.
+    pub fn delegated(close: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            backing: PamSessionBacking::Delegated {
+                close: Some(Box::new(close)),
+            },
         }
-        self.open = false;
-        // SAFETY: the handle is live until `pam_end` below; close the session
-        // before deleting credentials and ending the PAM transaction.
-        unsafe {
-            let _ = (self.lib.close_session)(self.handle, 0);
-            let _ = (self.lib.setcred)(self.handle, PAM_DELETE_CRED);
-            let _ = (self.lib.end)(self.handle, PAM_SUCCESS);
+    }
+
+    pub fn close(&mut self) {
+        match &mut self.backing {
+            PamSessionBacking::Delegated { close } => {
+                if let Some(close) = close.take() {
+                    close();
+                }
+            }
+            PamSessionBacking::Local {
+                lib,
+                handle,
+                open,
+                _conversation,
+            } => {
+                if !*open {
+                    return;
+                }
+                *open = false;
+                let handle = *handle;
+                // SAFETY: the handle is live until `pam_end` below; close the session
+                // before deleting credentials and ending the PAM transaction.
+                unsafe {
+                    let _ = (lib.close_session)(handle, 0);
+                    let _ = (lib.setcred)(handle, PAM_DELETE_CRED);
+                    let _ = (lib.end)(handle, PAM_SUCCESS);
+                }
+            }
         }
     }
 }
@@ -397,6 +448,12 @@ impl PamAuthenticator {
 
     pub fn service_name(&self) -> &str {
         self.service.to_str().unwrap_or_default()
+    }
+
+    /// Verify that the configured PAM library and its entry points can be
+    /// loaded without starting a PAM transaction or opening a session.
+    pub fn verify_runtime_view(&self) -> Result<(), String> {
+        self.library().map(|_| ())
     }
 }
 
@@ -514,10 +571,12 @@ impl PendingAuthentication for PamPending {
                 ..identity
             },
             session: Some(PamSession {
-                lib: self.lib.clone(),
-                handle,
-                open: true,
-                _conversation: self.data.take().expect("conversation data"),
+                backing: PamSessionBacking::Local {
+                    lib: self.lib.clone(),
+                    handle,
+                    open: true,
+                    _conversation: self.data.take().expect("conversation data"),
+                },
             }),
         }
     }
@@ -1019,6 +1078,10 @@ mod tests {
                 challenge_generation: 1,
                 purpose: AuthPurpose::Login,
                 pam_service: String::new(),
+                deadline_monotonic_ns: u64::MAX,
+                config_generation: "test".to_string(),
+                attempt_id: 1,
+                view_generation: 1,
             });
             assert!(started.is_err());
         }
