@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
-    AuthDecision, AuthPermit, AuthStage, Authenticator, Engine, GreeterChallenge, GreeterPurpose,
-    LoginSession, PendingSession, SessionLaunch, SessionLauncher,
+    AuthDecision, AuthPermit, AuthStage, Authenticator, AuthorityBinding, Engine, GreeterChallenge,
+    GreeterPurpose, LoginSession, PendingSession, SessionLaunch, SessionLauncher,
 };
 
 use crate::cleanup::{AuthResultOutcome, CleanupExecutor, SessionLease};
@@ -239,6 +239,9 @@ pub struct StartBinding {
     /// Live human-login authority and fixed-entry probe evaluated inside the
     /// PAM handoff critical section after the final config readback.
     pub probe: Option<Arc<dyn Fn() -> AcceptanceProbeResult + Send + Sync>>,
+    /// Attempt-bound C-71-B1 authority proof, re-checked before the secret is
+    /// handed to the live execution instance.
+    pub authority_binding: Option<AuthorityBinding>,
 }
 
 impl std::fmt::Debug for StartBinding {
@@ -253,6 +256,7 @@ impl std::fmt::Debug for StartBinding {
             .field("attempt_id", &self.attempt_id)
             .field("account", &self.account)
             .field("probe", &self.probe.as_ref().map(|_| "<probe>"))
+            .field("authority_binding", &self.authority_binding)
             .finish()
     }
 }
@@ -539,6 +543,16 @@ fn run_auth_request(
         deps.fail(job_id, handle);
         return;
     }
+    if let Some(authority_binding) = &binding.authority_binding {
+        let live = deps
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.verify_authority(authority_binding));
+        if !live || deps.authority.now() >= binding.deadline {
+            deps.fail(job_id, handle);
+            return;
+        }
+    }
     // The final readback happens after the probe so a configuration swap
     // while the probe ran still refuses the PAM entry.
     if !config_current(&binding)
@@ -594,6 +608,7 @@ fn run_auth_request(
         attempt_id: binding.attempt_id,
         account: binding.account,
         config: binding.config,
+        authority_binding: binding.authority_binding.clone(),
     };
     let Some(auth) = deps.auth.clone() else {
         drop(gate);
@@ -984,6 +999,9 @@ mod tests {
             challenge_generation: 1,
             purpose: seatloom_core::AuthPurpose::Login,
             pam_service: "seatloom".to_string(),
+            view_generation: 1,
+            attempt_id: 1,
+            config_generation: "gen-1".to_string(),
         }
     }
 
@@ -1014,6 +1032,7 @@ mod tests {
             attempt_id: 1,
             account: "alice".to_string(),
             probe: None,
+            authority_binding: None,
         }
     }
 

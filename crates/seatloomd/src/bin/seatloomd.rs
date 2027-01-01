@@ -135,6 +135,10 @@ struct Args {
     /// Full systemd unit instance name passed by the template (`%N`).
     #[arg(long)]
     unit_instance: Option<String>,
+
+    /// Private fd of a C-71-B1 PAM execution instance handed over at startup.
+    #[arg(long, hide = true)]
+    authority_instance: Option<i32>,
 }
 
 fn parse_outputs(specs: &[String]) -> Vec<OutputConfig> {
@@ -303,6 +307,22 @@ fn resolve_outputs(args: &Args) -> Result<Vec<OutputConfig>, &'static str> {
 }
 fn main() {
     let args = Args::parse();
+    if let Some(fd) = args.authority_instance {
+        let config_path = match args.deployment_config.as_deref() {
+            Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
+            _ => {
+                eprintln!(
+                    "seatloomd: unconfigured: --authority-instance requires --deployment-config from the release"
+                );
+                std::process::exit(2);
+            }
+        };
+        if let Err(err) = seatloomd::authority::run_authority_instance(fd, &config_path) {
+            eprintln!("seatloomd: authority execution instance failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let outputs = match resolve_outputs(&args) {
         Ok(outputs) => outputs,
         Err(err) => {
@@ -400,13 +420,19 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let auth = match seatloom_core::PamAuthenticator::new(&config.user_pam_service) {
-            Ok(auth) => Arc::new(auth),
+        let authority_executable = match seatloomd::authority::AuthorityExecutable::current_binary()
+        {
+            Ok(executable) => executable,
             Err(err) => {
-                eprintln!("seatloomd: unconfigured: human login PAM service: {err}");
+                eprintln!("seatloomd: unconfigured: authority executable: {err}");
                 std::process::exit(2);
             }
         };
+        let auth = Arc::new(seatloomd::authority::ManagedAuthorityAuthenticator::new(
+            config_path.clone(),
+            authority_executable,
+            &config,
+        )) as Arc<dyn seatloom_core::Authenticator>;
         let result = seatloomd::managed::run_managed_daemon(
             &config_path,
             outputs,

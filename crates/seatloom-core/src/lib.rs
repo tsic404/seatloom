@@ -1,6 +1,7 @@
 //! Seatloom control plane and producer protocol state.
 
 pub mod auth;
+pub mod authority;
 pub mod backend;
 pub mod capability;
 pub mod credential;
@@ -27,9 +28,10 @@ pub mod write_gate;
 pub use auth::{
     apply_greeter_session_environment, greeter_session_environment, AuthDecision, AuthPermit,
     AuthPurpose, AuthRequest, AuthStage, Authenticator, GreeterDeviceSession, GreeterSessionClose,
-    GreeterSessionOpenError, PamAuthenticator, PamSession, PendingAuthentication, Secret,
-    UnsettledGreeterSession, UserIdentity, GREETER_SESSION_CLASS,
+    GreeterSessionOpenError, PamAuthenticator, PamPending, PamSession, PendingAuthentication,
+    Secret, UnsettledGreeterSession, UserIdentity, GREETER_SESSION_CLASS,
 };
+pub use authority::{AuthorityBinding, AuthorityProofOutcome, PamRuntimeView, RuntimeViewFile};
 pub use backend::{
     BackendDecision, BackendError, BackendFrame, EvidenceBackend, FlipCompletion, FlipEvidence,
     HeadlessBackend, PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend,

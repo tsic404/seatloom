@@ -26,7 +26,8 @@ use seatloom_core::greeter::{
 use seatloom_core::greeter::{GreeterNotice, GreeterStep, GreeterSubmission};
 use seatloom_core::render::OwnedSurface;
 use seatloom_core::{
-    AuthPurpose, AuthRequest, Engine, GreeterChallenge, GreeterPurpose, ResumeTarget, SeatState,
+    AuthPurpose, AuthRequest, AuthorityBinding, Engine, GreeterChallenge, GreeterPurpose,
+    ResumeTarget, SeatState,
 };
 
 use crate::cleanup::SessionLeaseObserver;
@@ -112,6 +113,7 @@ pub(crate) struct PamBinding {
     pub attempt_id: u64,
     pub account: String,
     pub config: SubmissionConfig,
+    pub authority_binding: Option<AuthorityBinding>,
 }
 
 /// Snapshot of an attempt as seen by the display manager or a replacement.
@@ -123,6 +125,7 @@ pub(crate) struct AttemptSnapshot {
     pub seat_generation: Option<u32>,
     pub accepted: bool,
     pub config: Option<SubmissionConfig>,
+    pub authority_binding: Option<AuthorityBinding>,
     pub purpose: GreeterPurpose,
     pub binding: Option<AuthResultBinding>,
     pub worker_active: bool,
@@ -146,6 +149,7 @@ struct AttemptRecord {
     form_handle: FormHandle,
     seat_generation: Option<u32>,
     config: Option<SubmissionConfig>,
+    authority_binding: Option<AuthorityBinding>,
     accepted: bool,
     request: Option<AuthRequest>,
     binding: Option<AuthResultBinding>,
@@ -164,6 +168,7 @@ impl AttemptRecord {
             seat_generation: self.seat_generation,
             accepted: self.accepted,
             config: self.config.clone(),
+            authority_binding: self.authority_binding.clone(),
             purpose: self.purpose,
             binding: self.binding,
             worker_active: self.worker_active,
@@ -2075,6 +2080,7 @@ impl RevocationAuthority {
             form_handle: spec.form_handle,
             seat_generation: spec.seat_generation,
             config: Some(spec.initial_config),
+            authority_binding: None,
             accepted: false,
             request: None,
             binding: None,
@@ -2332,6 +2338,33 @@ impl RevocationAuthority {
         accepted
     }
 
+    /// Bind the attempt's C-71-B1 authority fields so every later challenge,
+    /// secret and result handoff reuses the same binding.
+    pub(crate) fn attach_authority_binding(
+        &self,
+        handle: AttemptHandle,
+        binding: AuthorityBinding,
+    ) -> bool {
+        let mut ledger = self.shared.ledger.lock().expect("revocation ledger");
+        let Some(record) = ledger.attempt_mut(handle) else {
+            return false;
+        };
+        if !record.live() || record.disposition.is_some() {
+            return false;
+        }
+        record.authority_binding = Some(binding);
+        true
+    }
+
+    pub(crate) fn authority_binding(&self, handle: AttemptHandle) -> Option<AuthorityBinding> {
+        self.shared
+            .ledger
+            .lock()
+            .expect("revocation ledger")
+            .attempt(handle)
+            .and_then(|record| record.authority_binding.clone())
+    }
+
     /// The single linearized begin-authentication transaction. It is called
     /// with the Engine and JobRegistry guards already held (the caller acquires
     /// them outside the ledger in the established `engine -> jobs -> ledger`
@@ -2524,6 +2557,9 @@ impl RevocationAuthority {
                 AuthPurpose::Login
             },
             pam_service: binding.config.pam_service.clone(),
+            view_generation: binding.view_generation,
+            attempt_id: binding.attempt_id,
+            config_generation: binding.config.generation.clone(),
         };
         if let Some(form) = ledger
             .form
@@ -2610,6 +2646,7 @@ impl RevocationAuthority {
                     && binding.attempt_id == record.form_attempt_id
                     && form_account.as_deref() == Some(binding.account.as_str())
                     && record.config.as_ref() == Some(&binding.config)
+                    && record.authority_binding.as_ref() == binding.authority_binding.as_ref()
                     && record.request.is_some()
             }
             None => false,
@@ -3024,6 +3061,9 @@ mod tests {
             challenge_generation: challenge.generation,
             purpose: AuthPurpose::Login,
             pam_service: "seatloom".to_string(),
+            view_generation: 0,
+            attempt_id: view.attempt_id(),
+            config_generation: "deployment".to_string(),
         }
     }
 
