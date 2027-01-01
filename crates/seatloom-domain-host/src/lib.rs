@@ -17,6 +17,7 @@
 pub mod bridge;
 pub mod domain;
 pub mod endpoint;
+pub mod entry;
 pub mod generation;
 pub mod geometry;
 pub mod host;
@@ -35,6 +36,13 @@ pub use bridge::{
     X07_REQUIRED_PROFILE_MASK,
 };
 pub use endpoint::{Endpoint, EndpointError, EndpointSet, EndpointState, Protocol, PublicEndpoint};
+pub use entry::{
+    host_entry_socket_path, EntryOutcome, EntryServer, EntrySession, HostEntryRequest,
+    HostEntryResponse, ProtocolFocusConfirmation, ShellRoleAuthority, ShellRoleCheck,
+    UnavailableShellRoleAuthority, ENTRY_INTENT_CONFIRM_TIMEOUT, MAX_ENTRY_CONNECTIONS,
+    MAX_ENTRY_FRAME_BYTES, MAX_ENTRY_OUTPUT_BYTES, MAX_ENTRY_REQUESTS_PER_CONNECTION_PER_ROUND,
+    MAX_ENTRY_REQUESTS_PER_ROUND, MAX_ENTRY_WRITE_BYTES_PER_ROUND,
+};
 pub use generation::{EndpointRef, HostGeneration, LaunchId, LaunchSlot};
 pub use geometry::{logical_size, Point, Rect, Region, Size, Transform};
 pub use host::{
@@ -53,7 +61,7 @@ pub use libxserver::{
     probe_library, InstanceFactory, LinkedLibrary, SymbolTable, XserverError, XserverInstance,
     ABI_V2_SYMBOLS, HOST_INPUT_SYMBOL, HOST_KEYMAP_SYMBOL,
 };
-pub use runtime::DomainHostRuntime;
+pub use runtime::{DomainHostRuntime, ProtocolFocus};
 pub use service::{
     DomainHostService, EndpointReport, HostClock, LaunchQuery, ManualHostClock, ProcessProbe,
     StaticProcessProbe, SupervisedLaunchTarget, SystemHostClock,

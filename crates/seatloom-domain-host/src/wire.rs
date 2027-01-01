@@ -493,6 +493,7 @@ struct SurfaceState {
     /// Toplevel role attached through `xdg_wm_base`, with the current
     /// configure serial and the serial the client has acknowledged.
     toplevel: bool,
+    activated: bool,
     configure_serial: Option<u32>,
     acked_configure: Option<u32>,
 }
@@ -563,6 +564,39 @@ impl WaylandClient {
         self.output.drain(..written);
         true
     }
+
+    fn xdg_surface_of(&self, wl_surface: u32) -> Option<u32> {
+        self.xdg_surfaces
+            .iter()
+            .find_map(|(xdg_surface, surface)| (*surface == wl_surface).then_some(*xdg_surface))
+    }
+
+    fn send_focus_configure(
+        &mut self,
+        xdg_surface: u32,
+        toplevel: Option<u32>,
+        serial: u32,
+        activated: bool,
+    ) {
+        let mut surface_configure = Vec::new();
+        surface_configure.extend_from_slice(&serial.to_ne_bytes());
+        surface_configure.extend_from_slice(&0i32.to_ne_bytes());
+        surface_configure.extend_from_slice(&0i32.to_ne_bytes());
+        surface_configure.extend_from_slice(&0u32.to_ne_bytes());
+        self.send(xdg_surface, 0, &surface_configure);
+        if let Some(toplevel) = toplevel {
+            let mut configure = Vec::new();
+            configure.extend_from_slice(&0i32.to_ne_bytes());
+            configure.extend_from_slice(&0i32.to_ne_bytes());
+            if activated {
+                configure.extend_from_slice(&1u32.to_ne_bytes());
+                configure.extend_from_slice(&4u32.to_ne_bytes());
+            } else {
+                configure.extend_from_slice(&0u32.to_ne_bytes());
+            }
+            self.send(toplevel, 0, &configure);
+        }
+    }
 }
 
 fn wl_string(value: &str) -> Vec<u8> {
@@ -605,6 +639,11 @@ fn process_start_time(pid: u32) -> Option<u64> {
     let close = text.rfind(')')?;
     let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
     fields.get(19)?.parse().ok()
+}
+
+/// Whether a recorded kernel identity still names the same live process.
+pub fn process_identity_current(identity: &ProcessIdentity) -> bool {
+    identity.pid != 0 && process_start_time(identity.pid) == Some(identity.start_time)
 }
 
 /// Kernel peer identity of a real protocol connection, including the process
@@ -666,6 +705,7 @@ pub struct WaylandEndpoint {
     probe_process: Option<ProcessIdentity>,
     window_facts: Vec<WaylandWindowObservation>,
     window_removals: Vec<WaylandWindowRemoval>,
+    focused_window: Option<u64>,
     next_view: u64,
 }
 
@@ -681,6 +721,7 @@ impl Default for WaylandEndpoint {
             probe_process: None,
             window_facts: Vec::new(),
             window_removals: Vec::new(),
+            focused_window: None,
             next_view: 0,
         }
     }
@@ -820,6 +861,79 @@ impl WaylandEndpoint {
 
     pub fn close_all(&mut self) {
         self.clients.clear();
+        self.focused_window = None;
+    }
+
+    pub fn focused_window(&self) -> Option<u64> {
+        self.focused_window
+    }
+
+    /// Terminal confirmation for the currently dispatched Wayland focus:
+    /// every window surface matches the requested activation and has
+    /// acknowledged its latest configure serial, and the target exists.
+    pub fn focus_confirmed(&self, focused: Option<u64>) -> bool {
+        if self.focused_window != focused {
+            return false;
+        }
+        let mut saw_target = focused.is_none();
+        for client in &self.clients {
+            for state in client.surfaces.values() {
+                if !state.toplevel {
+                    continue;
+                }
+                let Some((window, _)) = state.window else {
+                    continue;
+                };
+                let activated = focused == Some(window);
+                if activated {
+                    saw_target = true;
+                }
+                if state.activated != activated
+                    || state.configure_serial.is_none()
+                    || state.acked_configure != state.configure_serial
+                {
+                    return false;
+                }
+            }
+        }
+        saw_target
+    }
+
+    pub fn apply_focus(&mut self, focused: Option<u64>) -> usize {
+        if self.focused_window == focused {
+            return 0;
+        }
+        let mut pending = Vec::new();
+        for (index, client) in self.clients.iter().enumerate() {
+            for (surface, state) in &client.surfaces {
+                let Some((window, _)) = state.window else {
+                    continue;
+                };
+                let activated = focused == Some(window);
+                if state.activated == activated {
+                    continue;
+                }
+                let Some(xdg_surface) = client.xdg_surface_of(*surface) else {
+                    continue;
+                };
+                let toplevel = client.toplevel_of.get(&xdg_surface).copied();
+                pending.push((index, *surface, xdg_surface, toplevel, activated));
+            }
+        }
+        for (index, surface, xdg_surface, toplevel, activated) in &pending {
+            self.next_serial = self.next_serial.wrapping_add(1).max(1);
+            let serial = self.next_serial;
+            let client = &mut self.clients[*index];
+            if let Some(state) = client.surfaces.get_mut(surface) {
+                state.activated = *activated;
+                state.configure_serial = Some(serial);
+                state.acked_configure = None;
+            }
+            client.send_focus_configure(*xdg_surface, *toplevel, serial, *activated);
+            client.flush();
+        }
+        self.focused_window = focused;
+        pending.len()
     }
 
     fn record_window_removal(&mut self, index: usize, window: u64) {

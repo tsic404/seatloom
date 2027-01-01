@@ -899,12 +899,20 @@ sink stays fail-closed.
 
 `luwe-session` migration (formal first version consuming C-R8/Q without
 starting the old compositor, creating application sockets or issuing producer
-grants) and the Shell output/panel-host wire transport (Shell C-218–220/C-222)
-remain outside this branch. The host executable already constructs its single
-`DomainHostRuntime` from the authenticated binding: confirmed Wayland and X11
-lifecycle observations and removals update the same `DomainDesktop`, which
-exposes the input routing and restricted C-R10 consumer entry for that live
-model.
+grants) and the full Shell output/panel-host login-input schema (Shell
+C-218–220/C-222) remain outside this branch. The host executable already
+constructs its single `DomainHostRuntime` from the authenticated binding:
+confirmed Wayland and X11 lifecycle observations and removals update the same
+`DomainDesktop`, and the restricted C-R10 Shell entry surface (`Context`,
+`Bind`, `Project`, `Subscribe`, `Intent`) is wired on the 0600 entry socket
+beside the Wayland listener. Every entry message is checked against the kernel
+credentials of its real sender, and the production entry authority stays
+fail-closed because `check_input_role` / `publish_input_host` are not available
+on this branch: no peer is admitted as the supervised Shell, no trusted
+interaction or lock state is self-issued, and no intent takes effect until the
+system input-authority surface lands. Focus confirmation still requires a
+fresh Wayland activation-configure acknowledgement and a fresh X11
+`SetInputFocus` readback before an intent can report `Applied`.
 Runtime acceptance is applicable and stays pending until the official runnable
 package and those prerequisites are available.
 
@@ -914,7 +922,7 @@ Traceability for maintenance:
 - C-PD3 old-generation refusal and C-R9 host loss: `crates/seatloom-domain-host/src/host.rs` (`host_lost`, `renderer_lost`) → `crates/seatloom-domain-host/tests/service.rs` → `crates/seatloomd/tests/domain_host.rs`.
 - X07 admission and task gate: `crates/seatloom-domain-host/src/bridge.rs`, `libxserver.rs` → their module unit tests.
 - Host executable and real listeners: `crates/seatloomd/src/bin/seatloom-domain-host.rs`, `crates/seatloom-domain-host/src/wire.rs` → `crates/seatloomd/tests/domain_host_runtime.rs`.
-- Domain window model, both protocol lifecycles and restricted consumers: `crates/seatloom-domain-host/src/domain/`, `crates/seatloom-domain-host/src/runtime.rs`, `crates/seatloom-domain-host/src/wire.rs`, `crates/seatloom-domain-host/src/x11_origin.rs` → their module unit tests (including the runtime projection/hit, removal and presentation tests) → `crates/seatloomd/tests/domain_host_runtime.rs`.
+- Domain window model, both protocol lifecycles and restricted consumers: `crates/seatloom-domain-host/src/domain/`, `crates/seatloom-domain-host/src/entry.rs`, `crates/seatloom-domain-host/src/runtime.rs`, `crates/seatloom-domain-host/src/wire.rs`, `crates/seatloom-domain-host/src/x11_origin.rs` → their module unit tests (including the runtime projection/hit, removal and presentation tests) → `crates/seatloomd/tests/domain_host_runtime.rs`.
 - Control-channel peer identity and kernel group proof: `crates/seatloomd/src/server.rs`, `domain.rs`, `crates/seatloom-domain-host/src/service.rs` → `crates/seatloomd/tests/domain_host.rs`.
 - C-R9 supervised host launch and automatic rebuild: `crates/seatloomd/src/domain_supervision.rs`, `domain.rs`, `crates/seatloomd/src/deployment.rs`, `crates/seatloom-core/src/engine.rs` (`host_replacement_started`, `admit_host_recovery_frame`, `reopen_after_host_recovery`) → `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/tests/domain_host_runtime.rs`, `crates/seatloom-core/tests/presentation_recovery.rs`.
 - C-R9 recovery evidence and lock order: `crates/seatloom-core/src/engine.rs` (`prepare_host_recovery`, `HostRecoveryError`), `crates/seatloom-core/src/ledger.rs` (`isolate_frame`, `quarantine_scanout`), `crates/seatloomd/src/proc.rs` (`pidfd_observe`, `observe_process_instance`) → `crates/seatloom-core/tests/presentation_recovery.rs`, `crates/seatloomd/tests/domain_host_recovery.rs`, `crates/seatloomd/src/display_manager.rs` unit tests.

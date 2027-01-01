@@ -1062,3 +1062,480 @@ fn pointer_sequence_from_another_viewer_is_cancelled_instead_of_delivered() {
     );
     assert_eq!(desktop.system_state(), state_before);
 }
+
+#[test]
+fn workspace_rename_scope_and_delete_keep_window_identity_and_scope() {
+    let mut desktop = desktop();
+    let first = desktop.active_workspace();
+    let second = desktop.create_workspace();
+    let third = desktop.create_workspace();
+    let first_window = map_wayland_window(&mut desktop, "one", Rect::new(0, 0, 50, 50));
+    let second_window = map_wayland_window(&mut desktop, "two", Rect::new(60, 0, 50, 50));
+    desktop
+        .assign_window_workspace(second_window.window, second, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        desktop.rename_workspace(second, Some("Web".to_string()), Authority::Application),
+        Err(DomainError::NotAuthorized)
+    );
+    desktop
+        .rename_workspace(second, Some("Web".to_string()), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        desktop.set_workspace_scope(
+            second,
+            WorkspaceScope::PerScreen { output: 2 },
+            Authority::TrustedHost,
+        ),
+        Err(DomainError::UnprovenWorkspaceScope)
+    );
+    let subject = desktop.register_subject();
+    let scope = desktop
+        .grant_scope(
+            subject,
+            ScopeRange::new()
+                .with_window(first_window.window)
+                .with_window(second_window.window),
+        )
+        .unwrap();
+    let before = desktop.window(second_window.window).unwrap();
+    assert_eq!(before.id, second_window.window);
+    assert_eq!(before.workspace, second);
+    assert!(desktop.visible_to(Viewer::Subject(subject), second_window.window));
+
+    let moved = desktop
+        .delete_workspace(second, Some(first), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(moved, vec![second_window.window]);
+    let after = desktop.window(second_window.window).unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.workspace, first);
+    assert_eq!(after.source, before.source);
+    assert_eq!(after.mapped, before.mapped);
+    assert!(desktop.visible_to(Viewer::Subject(subject), second_window.window));
+    assert_eq!(desktop.workspaces().len(), 2);
+
+    let fourth = desktop.create_workspace();
+    desktop
+        .assign_window_workspace(second_window.window, fourth, Authority::TrustedHost)
+        .unwrap();
+    let unmapped = desktop
+        .delete_workspace(fourth, None, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(unmapped, vec![second_window.window]);
+    let after_unmap = desktop.window(second_window.window).unwrap();
+    assert_eq!(after_unmap.id, before.id);
+    assert_eq!(after_unmap.workspace, fourth);
+    assert!(!after_unmap.mapped);
+    assert!(desktop.visible_to(Viewer::Subject(subject), second_window.window));
+
+    assert_eq!(
+        desktop.delete_workspace(first, None, Authority::TrustedHost),
+        Err(DomainError::ActiveWorkspaceRequiresFallback(first))
+    );
+    assert_eq!(
+        desktop.delete_workspace(third, Some(third), Authority::TrustedHost),
+        Err(DomainError::InvalidFallbackWorkspace(third))
+    );
+    desktop
+        .set_keyboard_focus(Some(first_window.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(first_window.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(30));
+    assert!(desktop.touch_begin(4));
+    let fallback = desktop.create_workspace();
+    let active_deleted = desktop
+        .delete_workspace(first, Some(fallback), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(active_deleted, vec![first_window.window]);
+    assert_eq!(desktop.active_workspace(), fallback);
+    assert_eq!(
+        desktop.window(first_window.window).unwrap().workspace,
+        fallback
+    );
+    assert_eq!(
+        desktop.window(first_window.window).unwrap().id,
+        first_window.window
+    );
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+    assert!(desktop
+        .workspaces()
+        .iter()
+        .all(|workspace| workspace.id != first));
+    assert_eq!(
+        desktop.rename_workspace(third, Some("x".repeat(200)), Authority::TrustedHost),
+        Ok(())
+    );
+    let third_name = desktop
+        .workspaces()
+        .into_iter()
+        .find(|workspace| workspace.id == third)
+        .unwrap()
+        .name
+        .unwrap();
+    assert_eq!(third_name.len(), MAX_WORKSPACE_NAME_LEN);
+    let _ = scope;
+}
+
+#[test]
+fn window_presence_states_are_distinct_and_control_hit_and_focus() {
+    let mut desktop = desktop();
+    let hidden = map_wayland_window(&mut desktop, "hidden", Rect::new(0, 0, 50, 50));
+    let minimized = map_wayland_window(&mut desktop, "min", Rect::new(60, 0, 50, 50));
+    let occluded = map_wayland_window(&mut desktop, "occluded", Rect::new(120, 0, 50, 50));
+    let paused = map_wayland_window(&mut desktop, "paused", Rect::new(180, 0, 50, 50));
+
+    desktop
+        .set_window_hidden(hidden.window, true, Authority::TrustedHost)
+        .unwrap();
+    let hidden_state = desktop.window(hidden.window).unwrap();
+    assert!(
+        hidden_state.hidden
+            && !hidden_state.minimized
+            && !hidden_state.occluded
+            && !hidden_state.paused
+    );
+    assert!(!hidden_state.presented && !hidden_state.capturable);
+    assert!(desktop
+        .hit_test(Viewer::TrustedHost, Point::new(10, 10))
+        .is_none());
+    assert_eq!(
+        desktop.set_keyboard_focus(Some(hidden.window), Authority::TrustedHost),
+        Err(DomainError::WindowNotVisible(hidden.window))
+    );
+
+    desktop
+        .set_keyboard_focus(Some(minimized.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_window_minimized(minimized.window, true, Authority::TrustedHost)
+        .unwrap();
+    let minimized_state = desktop.window(minimized.window).unwrap();
+    assert!(minimized_state.minimized && !minimized_state.hidden);
+    assert!(!minimized_state.presented && !minimized_state.capturable);
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert!(desktop
+        .hit_test(Viewer::TrustedHost, Point::new(70, 10))
+        .is_none());
+    assert_eq!(
+        desktop.set_keyboard_focus(Some(minimized.window), Authority::TrustedHost),
+        Err(DomainError::WindowNotVisible(minimized.window))
+    );
+
+    desktop
+        .set_keyboard_focus(Some(occluded.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_window_occluded(occluded.window, true, Authority::TrustedHost)
+        .unwrap();
+    let occluded_state = desktop.window(occluded.window).unwrap();
+    assert!(occluded_state.occluded && !occluded_state.paused);
+    assert!(!occluded_state.presented && !occluded_state.capturable);
+    assert_eq!(desktop.keyboard_focus(), Some(occluded.window));
+    assert!(desktop
+        .hit_test(Viewer::TrustedHost, Point::new(130, 10))
+        .is_none());
+
+    desktop
+        .set_window_paused(paused.window, true, Authority::TrustedHost)
+        .unwrap();
+    let paused_state = desktop.window(paused.window).unwrap();
+    assert!(paused_state.paused && !paused_state.occluded);
+    assert!(paused_state.presented && !paused_state.capturable);
+    assert!(desktop
+        .hit_test(Viewer::TrustedHost, Point::new(190, 10))
+        .is_none());
+    desktop
+        .set_keyboard_focus(Some(paused.window), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.keyboard_target(), Some(paused.window));
+
+    desktop
+        .set_accepts_input(paused.window, false, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        desktop.set_keyboard_focus(Some(paused.window), Authority::TrustedHost),
+        Err(DomainError::WindowNotFocusable(paused.window))
+    );
+}
+
+#[test]
+fn focus_workspace_parent_destroy_lock_and_client_loss_clear_grabs_keys_and_touches() {
+    let mut desktop = desktop();
+    let first = map_wayland_window(&mut desktop, "first", Rect::new(0, 0, 50, 50));
+    let second = map_wayland_window(&mut desktop, "second", Rect::new(60, 0, 50, 50));
+    desktop
+        .set_keyboard_focus(Some(first.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(first.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(30));
+    assert!(desktop.touch_begin(4));
+    desktop
+        .set_keyboard_focus(Some(second.window), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+
+    desktop
+        .set_grab(Some(second.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(31));
+    assert!(desktop.touch_begin(5));
+    let other_workspace = desktop.create_workspace();
+    desktop
+        .set_active_workspace(other_workspace, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.grab(), None);
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+
+    let on_other = map_wayland_window(&mut desktop, "other", Rect::new(0, 0, 50, 50));
+    desktop
+        .set_keyboard_focus(Some(on_other.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(on_other.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(32));
+    assert!(desktop.touch_begin(6));
+    let serial_before_lock = desktop.interaction_serial();
+    desktop
+        .set_session_locked(true, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+    assert_eq!(
+        desktop.set_keyboard_focus(Some(on_other.window), Authority::TrustedHost),
+        Err(DomainError::SessionLocked)
+    );
+    assert!(desktop
+        .hit_test(Viewer::TrustedHost, Point::new(10, 10))
+        .is_none());
+    assert_eq!(
+        desktop.pointer_press(Viewer::TrustedHost, Point::new(10, 10)),
+        PointerResponse::None {
+            revision: desktop.scene_revision(),
+        }
+    );
+    let serial_while_locked = desktop.interaction_serial();
+    assert_ne!(serial_before_lock, serial_while_locked);
+    desktop
+        .set_session_locked(false, Authority::TrustedHost)
+        .unwrap();
+
+    let client = desktop.admit_wayland_client();
+    let parent_surface = desktop.create_surface(client).unwrap();
+    let parent = desktop
+        .create_window(
+            parent_surface,
+            WindowRole::Toplevel,
+            None,
+            Some("parent".to_string()),
+            Authority::TrustedHost,
+        )
+        .unwrap();
+    desktop.ack_window_configure(parent).unwrap();
+    desktop
+        .attach_buffer(
+            parent_surface,
+            Some(BufferInfo {
+                width: 100,
+                height: 100,
+            }),
+        )
+        .unwrap();
+    desktop.commit_surface(parent_surface).unwrap();
+    desktop
+        .place_window(parent, Rect::new(0, 0, 100, 100), Authority::TrustedHost)
+        .unwrap();
+    let popup_surface = desktop.create_surface(client).unwrap();
+    let popup = desktop
+        .create_window(
+            popup_surface,
+            WindowRole::Popup,
+            Some(parent),
+            Some("popup".to_string()),
+            Authority::TrustedHost,
+        )
+        .unwrap();
+    desktop.ack_window_configure(popup).unwrap();
+    desktop
+        .attach_buffer(
+            popup_surface,
+            Some(BufferInfo {
+                width: 50,
+                height: 50,
+            }),
+        )
+        .unwrap();
+    desktop.commit_surface(popup_surface).unwrap();
+    desktop
+        .place_window(popup, Rect::new(0, 0, 50, 50), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_keyboard_focus(Some(popup), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(popup), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(33));
+    assert!(desktop.touch_begin(7));
+    desktop.pointer_press(Viewer::TrustedHost, Point::new(10, 10));
+    desktop.destroy_window(parent).unwrap();
+    assert!(desktop.window(popup).is_none());
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+    assert_eq!(
+        desktop.pointer_release(Viewer::TrustedHost, Point::new(10, 10)),
+        PointerResponse::Cancelled {
+            reason: CancelReason::SceneRevisionChanged,
+        }
+    );
+
+    let client_loss_client = desktop.admit_wayland_client();
+    let client_loss_surface = desktop.create_surface(client_loss_client).unwrap();
+    let client_loss = desktop
+        .create_window(
+            client_loss_surface,
+            WindowRole::Toplevel,
+            None,
+            Some("lost".to_string()),
+            Authority::TrustedHost,
+        )
+        .unwrap();
+    desktop.ack_window_configure(client_loss).unwrap();
+    desktop
+        .attach_buffer(
+            client_loss_surface,
+            Some(BufferInfo {
+                width: 50,
+                height: 50,
+            }),
+        )
+        .unwrap();
+    desktop.commit_surface(client_loss_surface).unwrap();
+    desktop
+        .place_window(
+            client_loss,
+            Rect::new(300, 0, 50, 50),
+            Authority::TrustedHost,
+        )
+        .unwrap();
+    desktop
+        .set_keyboard_focus(Some(client_loss), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(client_loss), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(34));
+    assert!(desktop.touch_begin(8));
+    desktop.end_client(client_loss_client).unwrap();
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+
+    let current = map_wayland_window(&mut desktop, "current", Rect::new(400, 0, 50, 50));
+    let fresh = map_wayland_window(&mut desktop, "fresh", Rect::new(200, 0, 50, 50));
+    let hit = desktop
+        .hit_test(Viewer::TrustedHost, Point::new(410, 10))
+        .unwrap();
+    assert_eq!(hit.target, HitTarget::Window(current.window));
+    desktop.pointer_press(Viewer::TrustedHost, Point::new(410, 10));
+    desktop
+        .set_keyboard_focus(Some(fresh.window), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        desktop.pointer_release(Viewer::TrustedHost, Point::new(10, 10)),
+        PointerResponse::Cancelled {
+            reason: CancelReason::SceneRevisionChanged,
+        }
+    );
+    assert_eq!(desktop.keyboard_focus(), Some(fresh.window));
+}
+
+#[test]
+fn losing_focus_eligibility_clears_old_grab_keys_touches_and_keyboard_target() {
+    let mut desktop = desktop();
+    let focused = map_wayland_window(&mut desktop, "focused", Rect::new(0, 0, 50, 50));
+    let grabbed = map_wayland_window(&mut desktop, "grabbed", Rect::new(60, 0, 50, 50));
+    desktop
+        .set_keyboard_focus(Some(focused.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(grabbed.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(30));
+    assert!(desktop.touch_begin(4));
+    assert_eq!(desktop.keyboard_target(), Some(focused.window));
+    assert_eq!(desktop.grab(), Some(grabbed.window));
+
+    desktop
+        .set_accepts_input(focused.window, false, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.keyboard_target(), None);
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+    assert_eq!(
+        desktop.hit_test(Viewer::TrustedHost, Point::new(70, 10)),
+        Some(Hit {
+            target: HitTarget::Window(grabbed.window),
+            revision: desktop.scene_revision(),
+        })
+    );
+
+    desktop
+        .set_keyboard_focus(Some(focused.window), Authority::TrustedHost)
+        .unwrap_err();
+    desktop
+        .set_keyboard_focus(Some(grabbed.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(grabbed.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(31));
+    assert!(desktop.touch_begin(5));
+    desktop
+        .set_accepts_input(grabbed.window, false, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+    assert_eq!(
+        desktop.set_grab(Some(grabbed.window), Authority::TrustedHost),
+        Err(DomainError::WindowNotFocusable(grabbed.window))
+    );
+    desktop
+        .set_accepts_input(grabbed.window, true, Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_keyboard_focus(Some(grabbed.window), Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_grab(Some(grabbed.window), Authority::TrustedHost)
+        .unwrap();
+    assert!(desktop.key_press(32));
+    assert!(desktop.touch_begin(6));
+    desktop
+        .set_window_hidden(grabbed.window, true, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.grab(), None);
+    assert!(desktop.pressed_keys().is_empty());
+    assert!(desktop.active_touches().is_empty());
+}

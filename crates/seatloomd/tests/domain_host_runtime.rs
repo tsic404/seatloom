@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -16,14 +16,17 @@ use seatloom_core::{
     AuthDecision, AuthPermit, AuthRequest, AuthStage, Authenticator, GreeterPhase, OutputConfig,
     PendingAuthentication, SeatConfig, SeatState, UserIdentity, FOURCC_XR24,
 };
+use seatloom_domain_host::domain::{
+    IntentId, InteractionToken, SceneRevision, ShellIntent, ShellRequest, WorkspaceId,
+};
 use seatloom_domain_host::LaunchId;
 use seatloom_domain_host::{
     layout_generation_token, read_x11_query_extension_reply, read_x11_setup_reply,
     read_xauthority_cookie, restricted_xauthority_path, x11_query_extension_request,
     x11_setup_request, x11_socket_path, BridgeState, BridgeStatus, EndpointState, EndpointView,
-    HostGeneration, HostScope, HostStart, LaunchPhase, LaunchRequest, LaunchSlot, LaunchView,
-    PreparedLaunch, PresentationCommit, ProcessIdentity, Protocol, RendererLoss, SessionBinding,
-    SessionRole, SupervisorBinding, X11SetupReply,
+    HostEntryRequest, HostEntryResponse, HostGeneration, HostScope, HostStart, LaunchPhase,
+    LaunchRequest, LaunchSlot, LaunchView, PreparedLaunch, PresentationCommit, ProcessIdentity,
+    Protocol, RendererLoss, SessionBinding, SessionRole, SupervisorBinding, X11SetupReply,
 };
 use seatloom_protocol::{pixel_bytes_digest, BufferDescriptor, PlaneDesc, Rect, SubmitBuffer};
 use seatloom_sdk::{Client, ConnectOptions, EventKind};
@@ -4632,4 +4635,150 @@ fn unbound_launch_session_is_fail_closed_and_reclaims_the_login() {
         "not_available",
         "the retired domain scope must refuse the stale launch-session binding"
     );
+}
+
+fn entry_socket_for(host: &RunningHost) -> PathBuf {
+    PathBuf::from(format!("{}.entry", host.wayland_socket.display()))
+}
+
+fn entry_exchange_line(path: &Path, line: &str) -> Option<HostEntryResponse> {
+    let mut stream = UnixStream::connect(path).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("entry read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("entry write timeout");
+    if stream.write_all(line.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
+        return None;
+    }
+    let mut response = String::new();
+    let mut reader = io::BufReader::new(stream);
+    match reader.read_line(&mut response) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(serde_json::from_str(response.trim()).expect("entry response json")),
+    }
+}
+
+fn host_entry_call(path: &Path, request: &HostEntryRequest) -> Option<HostEntryResponse> {
+    let line = serde_json::to_string(request).expect("entry request json");
+    entry_exchange_line(path, &line)
+}
+
+#[test]
+fn entry_socket_refuses_same_uid_peers_without_a_verified_shell_role() {
+    let fixture = fixture();
+    let (domain, display_number) = unique_domain_and_display();
+    let mut host = start_running_host(&fixture, domain, display_number);
+    let view = wait_ready(&mut host);
+    let entry_socket = entry_socket_for(&host);
+    let intent = ShellRequest {
+        id: IntentId(1),
+        expected_scene_revision: SceneRevision(0),
+        interaction: InteractionToken { seat: 1, serial: 1 },
+        intent: ShellIntent::SwitchWorkspace {
+            workspace: WorkspaceId {
+                domain: host.domain,
+                host_generation: host.host_generation,
+                serial: 1,
+            },
+        },
+    };
+
+    for request in [
+        HostEntryRequest::Context,
+        HostEntryRequest::Bind,
+        HostEntryRequest::Project,
+        HostEntryRequest::Subscribe { cursor: None },
+        HostEntryRequest::Intent { request: intent },
+    ] {
+        let response = host_entry_call(&entry_socket, &request);
+        let response = response.unwrap_or_else(|| {
+            panic!("same-UID unbound entry peer must receive an explicit refusal: {request:?}")
+        });
+        assert!(
+            !response.ok,
+            "same-UID unbound entry peer must be refused: {request:?}: {response:?}"
+        );
+        assert_eq!(
+            response.error.as_deref(),
+            Some("unauthenticated"),
+            "missing check_input_role authority must fail closed: {request:?}"
+        );
+    }
+
+    assert!(host.child.try_wait().expect("host wait").is_none());
+    let view_after: EndpointView = json(endpoints_call_for(
+        &mut host.session,
+        host.login_instance,
+        host.session_instance,
+        host.domain,
+    ));
+    assert_eq!(view_after.host_generation, view.host_generation);
+}
+
+#[test]
+fn entry_connection_faults_leave_host_generation_and_protocol_clients_serving() {
+    let fixture = fixture();
+    let (domain, display_number) = unique_domain_and_display();
+    let mut host = start_running_host(&fixture, domain, display_number);
+    let view = wait_ready(&mut host);
+    let (mut app_peer, _launch_id, _process) = spawn_confirmed_app_peer(&mut host, &view, "hold");
+    let entry_socket = entry_socket_for(&host);
+
+    let malformed = entry_exchange_line(&entry_socket, "{not-json")
+        .expect("malformed frame must receive an explicit refusal");
+    assert!(!malformed.ok);
+
+    let oversized = "x".repeat(70_000);
+    assert!(
+        entry_exchange_line(&entry_socket, &oversized).is_none(),
+        "oversized frame must drop only its own connection"
+    );
+
+    let mut abrupt = UnixStream::connect(&entry_socket).expect("connect abrupt entry peer");
+    abrupt.write_all(b"{").expect("write partial frame");
+    drop(abrupt);
+
+    let mut slow = UnixStream::connect(&entry_socket).expect("connect slow entry peer");
+    slow.set_write_timeout(Some(Duration::from_millis(200)))
+        .expect("slow peer write timeout");
+    let flood = vec![b'x'; 4 * 1024];
+    for _ in 0..48 {
+        if slow.write_all(&flood).is_err() {
+            break;
+        }
+    }
+    drop(slow);
+
+    let response = host_entry_call(&entry_socket, &HostEntryRequest::Context)
+        .expect("entry listener must keep serving after peer faults");
+    assert!(!response.ok);
+    assert_eq!(response.error.as_deref(), Some("unauthenticated"));
+    assert!(
+        host.child.try_wait().expect("host wait").is_none(),
+        "host exited after entry connection faults"
+    );
+    assert!(
+        app_peer.try_wait().expect("peer wait").is_none(),
+        "protocol peer observed EOF after entry connection faults"
+    );
+    let view_after: EndpointView = json(endpoints_call_for(
+        &mut host.session,
+        host.login_instance,
+        host.session_instance,
+        host.domain,
+    ));
+    assert_eq!(view_after.host_generation, host.host_generation);
+    assert_eq!(view_after.host_generation, view.host_generation);
+    assert!(
+        view_after
+            .endpoints
+            .iter()
+            .all(|endpoint| endpoint.state == EndpointState::Ready),
+        "both protocol endpoints must stay ready after entry faults"
+    );
+
+    let _ = app_peer.kill();
+    let _ = app_peer.wait();
 }

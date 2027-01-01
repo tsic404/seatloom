@@ -1,7 +1,7 @@
 use super::*;
 use crate::domain::{
-    Authority, BufferInfo, DomainDesktop, HitTarget, PointerResponse, ScopeRange, Viewer, WindowId,
-    WindowRole, WorkspaceId,
+    Authority, BufferInfo, DomainDesktop, DomainError, HitTarget, InteractionToken,
+    PointerResponse, ScopeRange, Viewer, WindowId, WindowRole, WorkspaceId, WorkspaceScope,
 };
 use crate::generation::HostGeneration;
 use crate::geometry::{Point, Rect};
@@ -144,6 +144,7 @@ fn shell_request(desktop: &DomainDesktop, id: u64, intent: ShellIntent) -> Shell
     ShellRequest {
         id: IntentId(id),
         expected_scene_revision: desktop.scene_revision(),
+        interaction: desktop.interaction_token(1).expect("test login seat"),
         intent,
     }
 }
@@ -178,7 +179,7 @@ fn projection_is_scoped_ordered_and_reports_both_protocols() {
     assert_eq!(snapshot.active_workspace, desktop.active_workspace());
     assert_eq!(snapshot.workspaces.len(), 1);
     assert!(snapshot.workspaces[0].active);
-    assert_eq!(snapshot.workspaces[0].window_count, 2);
+    assert_eq!(snapshot.workspaces[0].window_count, Some(2));
     assert_eq!(snapshot.windows.len(), 2);
     assert_eq!(snapshot.windows[0].id, first);
     assert_eq!(snapshot.windows[0].protocol, Protocol::Wayland);
@@ -298,6 +299,7 @@ fn shell_activation_workspace_and_layout_intents_apply_with_receipts() {
     let stale = ShellRequest {
         id: IntentId(2),
         expected_scene_revision: SceneRevision(revision_after_activation.0 - 1),
+        interaction: desktop.interaction_token(1).expect("test login seat"),
         intent: ShellIntent::ActivateWindow { window: first },
     };
     let receipt = desktop.submit_shell_intent(&ctx, &stale).unwrap();
@@ -1177,6 +1179,7 @@ fn rejected_shell_and_rule_targets_leave_other_domain_state_alone() {
         &ShellRequest {
             id: IntentId(9),
             expected_scene_revision: SceneRevision(desktop.scene_revision().0 - 1),
+            interaction: desktop.interaction_token(1).expect("test login seat"),
             intent: ShellIntent::ActivateWindow { window },
         },
     );
@@ -1618,4 +1621,458 @@ fn presentation_changes_effective_geometry_hit_and_restores_stored_placement() {
     );
     let snapshot = desktop.project_windows(&shell).unwrap();
     assert_eq!(snapshot.windows[0].geometry, Rect::new(5, 5, 40, 40));
+}
+
+#[test]
+fn workspace_projection_publishes_metadata_and_omits_unknown_window_count() {
+    let mut desktop = desktop();
+    let active = desktop.active_workspace();
+    desktop
+        .rename_workspace(active, Some("Main".to_string()), Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(
+        desktop.set_workspace_scope(
+            active,
+            WorkspaceScope::PerScreen { output: 1 },
+            Authority::TrustedHost,
+        ),
+        Err(DomainError::UnprovenWorkspaceScope)
+    );
+    let other = desktop.create_workspace();
+    desktop
+        .rename_workspace(other, Some("Web".to_string()), Authority::TrustedHost)
+        .unwrap();
+    let empty = desktop.create_workspace();
+    let first = wayland_window(&mut desktop, "editor", Rect::new(0, 0, 50, 50));
+    let second = x11_window(&mut desktop, 10, Rect::new(10, 10, 50, 50));
+    desktop
+        .assign_window_workspace(second, other, Authority::TrustedHost)
+        .unwrap();
+    let subject = desktop.register_subject();
+    let scope = desktop
+        .grant_scope(
+            subject,
+            ScopeRange::new()
+                .with_workspace(active)
+                .with_workspace(other)
+                .with_workspace(empty),
+        )
+        .unwrap();
+    let ctx = context(&desktop, ConsumerRole::Shell, 1, subject, scope);
+    ready(&mut desktop);
+    desktop.bind_consumer(&ctx).unwrap();
+
+    let snapshot = desktop.project_windows(&ctx).unwrap();
+    assert_eq!(snapshot.workspaces.len(), 3);
+    assert_eq!(snapshot.workspaces[0].id, active);
+    assert_eq!(snapshot.workspaces[0].name.as_deref(), Some("Main"));
+    assert_eq!(snapshot.workspaces[0].order, 0);
+    assert_eq!(snapshot.workspaces[0].scope, WorkspaceScope::Global);
+    assert!(snapshot.workspaces[0].active);
+    assert_eq!(snapshot.workspaces[0].window_count, Some(1));
+    assert_eq!(snapshot.workspaces[1].id, other);
+    assert_eq!(snapshot.workspaces[1].name.as_deref(), Some("Web"));
+    assert_eq!(snapshot.workspaces[1].order, 1);
+    assert_eq!(snapshot.workspaces[1].scope, WorkspaceScope::Global);
+    assert!(!snapshot.workspaces[1].active);
+    assert_eq!(snapshot.workspaces[1].window_count, Some(1));
+    assert_eq!(snapshot.workspaces[2].id, empty);
+    assert_eq!(snapshot.workspaces[2].window_count, Some(0));
+    let first_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == first)
+        .unwrap();
+    assert!(first_projection.visible && first_projection.activatable);
+    let second_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == second)
+        .unwrap();
+    assert!(!second_projection.visible && !second_projection.activatable);
+
+    let partial_scope = desktop
+        .grant_scope(subject, ScopeRange::new().with_window(second))
+        .unwrap();
+    let partial_ctx = context(&desktop, ConsumerRole::Shell, 2, subject, partial_scope);
+    desktop.bind_consumer(&partial_ctx).unwrap();
+    let partial = desktop.project_windows(&partial_ctx).unwrap();
+    assert_eq!(partial.workspaces.len(), 1);
+    assert_eq!(partial.workspaces[0].id, other);
+    assert_eq!(partial.workspaces[0].window_count, None);
+    let value = serde_json::to_value(&partial).unwrap();
+    assert!(value["workspaces"][0].get("window_count").is_none());
+    assert_eq!(value["workspaces"][0]["name"], "Web");
+}
+
+#[test]
+fn shell_activation_requires_current_interaction_and_focusable_target() {
+    let mut desktop = desktop();
+    let first = wayland_window(&mut desktop, "first", Rect::new(0, 0, 50, 50));
+    let hidden = wayland_window(&mut desktop, "hidden", Rect::new(60, 0, 50, 50));
+    let minimized = wayland_window(&mut desktop, "min", Rect::new(120, 0, 50, 50));
+    let paused = wayland_window(&mut desktop, "paused", Rect::new(180, 0, 50, 50));
+    let subject = desktop.register_subject();
+    let scope = desktop
+        .grant_scope(
+            subject,
+            ScopeRange::new().with_workspace(desktop.active_workspace()),
+        )
+        .unwrap();
+    let ctx = context(&desktop, ConsumerRole::Shell, 1, subject, scope);
+    ready(&mut desktop);
+    desktop.bind_consumer(&ctx).unwrap();
+
+    let activation = desktop
+        .submit_shell_intent(
+            &ctx,
+            &shell_request(&desktop, 1, ShellIntent::ActivateWindow { window: first }),
+        )
+        .unwrap();
+    assert_eq!(activation.status, IntentStatus::Applied);
+    assert_eq!(desktop.keyboard_focus(), Some(first));
+    let stale_token = desktop.interaction_token(1).unwrap();
+    desktop
+        .set_accepts_input(first, false, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.keyboard_target(), None);
+    let stale = ShellRequest {
+        id: IntentId(2),
+        expected_scene_revision: desktop.scene_revision(),
+        interaction: stale_token,
+        intent: ShellIntent::ActivateWindow { window: first },
+    };
+    let rejected = desktop.submit_shell_intent(&ctx, &stale).unwrap();
+    assert_eq!(
+        rejected.status,
+        IntentStatus::Rejected(RejectReason::StaleInteraction)
+    );
+    assert_eq!(desktop.keyboard_focus(), None);
+
+    desktop
+        .set_accepts_input(first, true, Authority::TrustedHost)
+        .unwrap();
+    let foreign = ShellRequest {
+        id: IntentId(3),
+        expected_scene_revision: desktop.scene_revision(),
+        interaction: InteractionToken {
+            seat: 2,
+            serial: desktop.interaction_serial(),
+        },
+        intent: ShellIntent::ActivateWindow { window: first },
+    };
+    let rejected = desktop.submit_shell_intent(&ctx, &foreign).unwrap();
+    assert_eq!(
+        rejected.status,
+        IntentStatus::Rejected(RejectReason::ForeignSeat)
+    );
+    assert_eq!(desktop.keyboard_focus(), None);
+
+    desktop
+        .set_session_locked(true, Authority::TrustedHost)
+        .unwrap();
+    assert_eq!(desktop.keyboard_focus(), None);
+    let locked = ShellRequest {
+        id: IntentId(4),
+        expected_scene_revision: desktop.scene_revision(),
+        interaction: desktop.interaction_token(1).unwrap(),
+        intent: ShellIntent::ActivateWindow { window: first },
+    };
+    let before_locked_scene = desktop.scene_revision();
+    let rejected = desktop.submit_shell_intent(&ctx, &locked).unwrap();
+    assert_eq!(
+        rejected.status,
+        IntentStatus::Rejected(RejectReason::Locked)
+    );
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.scene_revision(), before_locked_scene);
+    desktop
+        .set_session_locked(false, Authority::TrustedHost)
+        .unwrap();
+
+    desktop
+        .set_window_hidden(hidden, true, Authority::TrustedHost)
+        .unwrap();
+    let rejected = desktop
+        .submit_shell_intent(
+            &ctx,
+            &shell_request(&desktop, 5, ShellIntent::ActivateWindow { window: hidden }),
+        )
+        .unwrap();
+    assert_eq!(
+        rejected.status,
+        IntentStatus::Rejected(RejectReason::WindowNotVisible)
+    );
+    assert_eq!(desktop.keyboard_focus(), None);
+
+    desktop
+        .set_accepts_input(first, false, Authority::TrustedHost)
+        .unwrap();
+    let rejected = desktop
+        .submit_shell_intent(
+            &ctx,
+            &shell_request(&desktop, 6, ShellIntent::ActivateWindow { window: first }),
+        )
+        .unwrap();
+    assert_eq!(
+        rejected.status,
+        IntentStatus::Rejected(RejectReason::WindowNotFocusable)
+    );
+    desktop
+        .set_accepts_input(first, true, Authority::TrustedHost)
+        .unwrap();
+
+    desktop
+        .set_window_minimized(minimized, true, Authority::TrustedHost)
+        .unwrap();
+    let minimized_activation = desktop
+        .submit_shell_intent(
+            &ctx,
+            &shell_request(
+                &desktop,
+                7,
+                ShellIntent::ActivateWindow { window: minimized },
+            ),
+        )
+        .unwrap();
+    assert_eq!(minimized_activation.status, IntentStatus::Applied);
+    assert_eq!(desktop.keyboard_focus(), Some(minimized));
+    assert!(!desktop.window(minimized).unwrap().minimized);
+
+    desktop
+        .set_window_paused(paused, true, Authority::TrustedHost)
+        .unwrap();
+    let paused_activation = desktop
+        .submit_shell_intent(
+            &ctx,
+            &shell_request(&desktop, 8, ShellIntent::ActivateWindow { window: paused }),
+        )
+        .unwrap();
+    assert_eq!(paused_activation.status, IntentStatus::Applied);
+    assert_eq!(desktop.keyboard_focus(), Some(paused));
+    assert!(desktop.window(paused).unwrap().paused);
+}
+
+#[test]
+fn replayed_shell_receipt_cannot_restore_newer_focus_or_workspace() {
+    let mut desktop = desktop();
+    let original_active = desktop.active_workspace();
+    let second_workspace = desktop.create_workspace();
+    let first = wayland_window(&mut desktop, "first", Rect::new(0, 0, 50, 50));
+    let second = wayland_window(&mut desktop, "second", Rect::new(60, 0, 50, 50));
+    desktop
+        .assign_window_workspace(second, second_workspace, Authority::TrustedHost)
+        .unwrap();
+    let subject = desktop.register_subject();
+    let scope = desktop
+        .grant_scope(
+            subject,
+            ScopeRange::new()
+                .with_workspace(original_active)
+                .with_workspace(second_workspace),
+        )
+        .unwrap();
+    let ctx = context(&desktop, ConsumerRole::Shell, 1, subject, scope);
+    ready(&mut desktop);
+    desktop.bind_consumer(&ctx).unwrap();
+
+    let switch_old = shell_request(
+        &desktop,
+        1,
+        ShellIntent::SwitchWorkspace {
+            workspace: second_workspace,
+        },
+    );
+    let old_receipt = desktop.submit_shell_intent(&ctx, &switch_old).unwrap();
+    assert_eq!(old_receipt.status, IntentStatus::Applied);
+    assert_eq!(desktop.active_workspace(), second_workspace);
+    let switch_back = shell_request(
+        &desktop,
+        2,
+        ShellIntent::SwitchWorkspace {
+            workspace: original_active,
+        },
+    );
+    desktop.submit_shell_intent(&ctx, &switch_back).unwrap();
+    assert_eq!(desktop.active_workspace(), original_active);
+    let scene_before_replay = desktop.scene_revision();
+    let replay = desktop.submit_shell_intent(&ctx, &switch_old).unwrap();
+    assert_eq!(replay, old_receipt);
+    assert_eq!(desktop.active_workspace(), original_active);
+    assert_eq!(desktop.scene_revision(), scene_before_replay);
+
+    let activate_old = shell_request(&desktop, 3, ShellIntent::ActivateWindow { window: first });
+    let activation_receipt = desktop.submit_shell_intent(&ctx, &activate_old).unwrap();
+    assert_eq!(activation_receipt.status, IntentStatus::Applied);
+    assert_eq!(desktop.keyboard_focus(), Some(first));
+    let switch_new = shell_request(
+        &desktop,
+        4,
+        ShellIntent::SwitchWorkspace {
+            workspace: second_workspace,
+        },
+    );
+    desktop.submit_shell_intent(&ctx, &switch_new).unwrap();
+    assert_eq!(desktop.active_workspace(), second_workspace);
+    assert_eq!(desktop.keyboard_focus(), None);
+    let scene_before_activation_replay = desktop.scene_revision();
+    let replay_activation = desktop.submit_shell_intent(&ctx, &activate_old).unwrap();
+    assert_eq!(replay_activation, activation_receipt);
+    assert_eq!(desktop.active_workspace(), second_workspace);
+    assert_eq!(desktop.keyboard_focus(), None);
+    assert_eq!(desktop.scene_revision(), scene_before_activation_replay);
+
+    let mut stale_new = shell_request(&desktop, 5, ShellIntent::ActivateWindow { window: first });
+    stale_new.expected_scene_revision = activate_old.expected_scene_revision;
+    let rejected = desktop.submit_shell_intent(&ctx, &stale_new).unwrap();
+    assert_eq!(
+        rejected.status,
+        IntentStatus::Rejected(RejectReason::StaleRevision)
+    );
+    assert_eq!(desktop.active_workspace(), second_workspace);
+    assert_eq!(desktop.keyboard_focus(), None);
+}
+
+#[test]
+fn shell_receipt_replay_requires_same_interaction_and_current_read_rights() {
+    let mut desktop = desktop();
+    let first = wayland_window(&mut desktop, "first", Rect::new(0, 0, 50, 50));
+    let second = wayland_window(&mut desktop, "second", Rect::new(60, 0, 50, 50));
+    let subject = desktop.register_subject();
+    let wide_scope = desktop
+        .grant_scope(
+            subject,
+            ScopeRange::new()
+                .with_workspace(desktop.active_workspace())
+                .with_window(first)
+                .with_window(second),
+        )
+        .unwrap();
+    let ctx = context(&desktop, ConsumerRole::Shell, 1, subject, wide_scope);
+    ready(&mut desktop);
+    desktop.bind_consumer(&ctx).unwrap();
+
+    let request = shell_request(&desktop, 1, ShellIntent::ActivateWindow { window: first });
+    let receipt = desktop.submit_shell_intent(&ctx, &request).unwrap();
+    assert_eq!(receipt.status, IntentStatus::Applied);
+    assert_eq!(desktop.keyboard_focus(), Some(first));
+    let scene = desktop.scene_revision();
+
+    let mut changed_interaction = request.clone();
+    changed_interaction.interaction.serial = request.interaction.serial.wrapping_add(1);
+    assert_eq!(
+        desktop.submit_shell_intent(&ctx, &changed_interaction),
+        Err(ControlError::Conflict)
+    );
+    assert_eq!(desktop.scene_revision(), scene);
+
+    let mut changed_seat = request.clone();
+    changed_seat.interaction.seat += 1;
+    assert_eq!(
+        desktop.submit_shell_intent(&ctx, &changed_seat),
+        Err(ControlError::Conflict)
+    );
+    assert_eq!(desktop.scene_revision(), scene);
+
+    assert_eq!(
+        desktop.submit_shell_intent(&ctx, &request).unwrap(),
+        receipt
+    );
+    assert_eq!(desktop.scene_revision(), scene);
+
+    desktop
+        .update_scope(wide_scope, ScopeRange::new().with_window(second))
+        .unwrap();
+    assert_eq!(
+        desktop.submit_shell_intent(&ctx, &request),
+        Err(ControlError::OutOfScope)
+    );
+    assert_eq!(desktop.scene_revision(), scene);
+}
+
+#[test]
+fn shell_projection_separates_window_presence_states() {
+    let mut desktop = desktop();
+    let hidden = wayland_window(&mut desktop, "hidden", Rect::new(0, 0, 50, 50));
+    let minimized = wayland_window(&mut desktop, "min", Rect::new(60, 0, 50, 50));
+    let occluded = wayland_window(&mut desktop, "occluded", Rect::new(120, 0, 50, 50));
+    let paused = wayland_window(&mut desktop, "paused", Rect::new(180, 0, 50, 50));
+    let visible = wayland_window(&mut desktop, "visible", Rect::new(240, 0, 50, 50));
+    desktop
+        .set_window_hidden(hidden, true, Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_window_minimized(minimized, true, Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_window_occluded(occluded, true, Authority::TrustedHost)
+        .unwrap();
+    desktop
+        .set_window_paused(paused, true, Authority::TrustedHost)
+        .unwrap();
+    let subject = desktop.register_subject();
+    let scope = desktop
+        .grant_scope(
+            subject,
+            ScopeRange::new().with_workspace(desktop.active_workspace()),
+        )
+        .unwrap();
+    let ctx = context(&desktop, ConsumerRole::Shell, 1, subject, scope);
+    ready(&mut desktop);
+    desktop.bind_consumer(&ctx).unwrap();
+    let snapshot = desktop.project_windows(&ctx).unwrap();
+
+    let hidden_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == hidden)
+        .unwrap();
+    assert!(hidden_projection.hidden);
+    assert!(!hidden_projection.minimized);
+    assert!(!hidden_projection.visible);
+    assert!(!hidden_projection.interactive);
+    assert!(!hidden_projection.capturable);
+    assert!(!hidden_projection.activatable);
+    let minimized_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == minimized)
+        .unwrap();
+    assert!(minimized_projection.minimized && !minimized_projection.hidden);
+    assert!(!minimized_projection.visible && !minimized_projection.interactive);
+    assert!(!minimized_projection.capturable && minimized_projection.activatable);
+    let occluded_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == occluded)
+        .unwrap();
+    assert!(occluded_projection.occluded && !occluded_projection.paused);
+    assert!(!occluded_projection.visible && !occluded_projection.interactive);
+    assert!(!occluded_projection.capturable && occluded_projection.activatable);
+    let paused_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == paused)
+        .unwrap();
+    assert!(paused_projection.paused && !paused_projection.occluded);
+    assert!(paused_projection.visible && !paused_projection.interactive);
+    assert!(!paused_projection.capturable && paused_projection.activatable);
+    let visible_projection = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == visible)
+        .unwrap();
+    assert!(
+        !visible_projection.hidden
+            && !visible_projection.minimized
+            && !visible_projection.occluded
+            && !visible_projection.paused
+    );
+    assert!(
+        visible_projection.visible
+            && visible_projection.interactive
+            && visible_projection.capturable
+            && visible_projection.activatable
+    );
 }

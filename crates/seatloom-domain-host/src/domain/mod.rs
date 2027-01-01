@@ -20,6 +20,7 @@ use crate::geometry::{logical_size, Point, Rect, Region, Size, Transform};
 
 pub const MAX_APP_ID_LEN: usize = 256;
 pub const MAX_TITLE_LEN: usize = 1024;
+pub const MAX_WORKSPACE_NAME_LEN: usize = 128;
 const PROVISIONAL_PLACEMENT_STEP: i32 = 32;
 
 macro_rules! domain_identifier {
@@ -111,10 +112,28 @@ pub struct WindowPresentation {
     pub fullscreen: bool,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceScope {
+    #[default]
+    Global,
+    PerScreen {
+        output: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionToken {
+    pub seat: u64,
+    pub serial: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeRange {
     pub windows: BTreeSet<WindowId>,
     pub workspaces: BTreeSet<WorkspaceId>,
+    #[serde(default)]
+    pub all: bool,
 }
 
 impl ScopeRange {
@@ -122,6 +141,17 @@ impl ScopeRange {
         ScopeRange {
             windows: BTreeSet::new(),
             workspaces: BTreeSet::new(),
+            all: false,
+        }
+    }
+
+    /// Server-derived scope for the domain shell: every window and workspace
+    /// of the authenticated domain, including ones created later.
+    pub fn domain_wide() -> Self {
+        ScopeRange {
+            windows: BTreeSet::new(),
+            workspaces: BTreeSet::new(),
+            all: true,
         }
     }
 
@@ -136,11 +166,11 @@ impl ScopeRange {
     }
 
     pub fn covers(&self, window: WindowId, workspace: WorkspaceId) -> bool {
-        self.windows.contains(&window) || self.workspaces.contains(&workspace)
+        self.all || self.windows.contains(&window) || self.workspaces.contains(&workspace)
     }
 
     pub fn covers_workspace(&self, workspace: WorkspaceId) -> bool {
-        self.workspaces.contains(&workspace)
+        self.all || self.workspaces.contains(&workspace)
     }
 }
 
@@ -208,6 +238,12 @@ pub struct WindowSnapshot {
     pub configured: bool,
     pub accepts_input: bool,
     pub presentation: WindowPresentation,
+    pub hidden: bool,
+    pub minimized: bool,
+    pub occluded: bool,
+    pub paused: bool,
+    pub presented: bool,
+    pub capturable: bool,
     pub keyboard_focus: bool,
     pub pointer_focus: bool,
     pub app_id: Option<String>,
@@ -220,6 +256,9 @@ pub struct WindowSnapshot {
 pub struct WorkspaceSnapshot {
     pub id: WorkspaceId,
     pub active: bool,
+    pub name: Option<String>,
+    pub order: u64,
+    pub scope: WorkspaceScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +317,16 @@ pub enum DomainError {
     WindowNotMapped(WindowId),
     #[error("window {0:?} is not on the active workspace")]
     WindowNotVisible(WindowId),
+    #[error("window {0:?} does not accept focus")]
+    WindowNotFocusable(WindowId),
+    #[error("the session is locked")]
+    SessionLocked,
+    #[error("workspace {0:?} is active and needs an explicit fallback workspace")]
+    ActiveWorkspaceRequiresFallback(WorkspaceId),
+    #[error("per-screen workspace scope has no proven output binding")]
+    UnprovenWorkspaceScope,
+    #[error("fallback workspace {0:?} is not a different live workspace")]
+    InvalidFallbackWorkspace(WorkspaceId),
     #[error("buffer scale must be at least 1")]
     InvalidScale,
     #[error("geometry must cover at least one logical pixel")]
@@ -346,11 +395,21 @@ struct WindowState {
     configured: bool,
     accepts_input: bool,
     presentation: WindowPresentation,
+    hidden: bool,
+    minimized: bool,
+    occluded: bool,
+    paused: bool,
     app_id: Option<String>,
     title: Option<String>,
     stack_rank: u64,
     input_region: Option<Region>,
     opaque_region: Option<Region>,
+}
+
+struct WorkspaceState {
+    name: Option<String>,
+    order: u64,
+    scope: WorkspaceScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,11 +432,12 @@ pub struct DomainDesktop {
     next_serial: u64,
     scene_revision: u64,
     projection_revision: u64,
+    next_workspace_order: u64,
     next_stack_rank: u64,
     next_placement_slot: i32,
     output_bounds: Rect,
     active_workspace: WorkspaceId,
-    workspaces: BTreeMap<WorkspaceId, ()>,
+    workspaces: BTreeMap<WorkspaceId, WorkspaceState>,
     clients: BTreeMap<ClientId, ClientState>,
     x11_instances: HashMap<X11InstanceId, X11InstanceRecord>,
     surfaces: HashMap<SurfaceId, SurfaceState>,
@@ -388,6 +448,10 @@ pub struct DomainDesktop {
     press_sequence: Option<PressSequence>,
     press_cancelled: Option<CancelReason>,
     grab: Option<WindowId>,
+    interaction_serial: u64,
+    session_locked: bool,
+    pressed_keys: BTreeSet<u32>,
+    active_touches: BTreeSet<u64>,
     blocker: Option<TrustedBlocker>,
     render_masks: HashMap<WindowId, Region>,
     subjects: BTreeSet<SubjectId>,
@@ -404,6 +468,7 @@ impl DomainDesktop {
             next_serial: 1,
             scene_revision: 0,
             projection_revision: 0,
+            next_workspace_order: 1,
             next_stack_rank: 1,
             next_placement_slot: 0,
             output_bounds: Rect::new(0, 0, 1024, 768),
@@ -423,6 +488,10 @@ impl DomainDesktop {
             press_sequence: None,
             press_cancelled: None,
             grab: None,
+            interaction_serial: 1,
+            session_locked: false,
+            pressed_keys: BTreeSet::new(),
+            active_touches: BTreeSet::new(),
             blocker: None,
             render_masks: HashMap::new(),
             subjects: BTreeSet::new(),
@@ -431,7 +500,14 @@ impl DomainDesktop {
             control: HostControlState::new(),
         };
         let workspace = desktop.allocate_workspace_id();
-        desktop.workspaces.insert(workspace, ());
+        desktop.workspaces.insert(
+            workspace,
+            WorkspaceState {
+                name: None,
+                order: 0,
+                scope: WorkspaceScope::Global,
+            },
+        );
         desktop.active_workspace = workspace;
         desktop
     }
@@ -515,6 +591,16 @@ impl DomainDesktop {
         self.reconcile_input();
     }
 
+    fn clear_interaction_contacts(&mut self) {
+        self.grab = None;
+        self.pressed_keys.clear();
+        self.active_touches.clear();
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        if self.press_sequence.take().is_some() {
+            self.press_cancelled = Some(CancelReason::SceneRevisionChanged);
+        }
+    }
+
     pub fn set_output_bounds(&mut self, bounds: Rect) -> Result<(), DomainError> {
         if bounds.is_empty() {
             return Err(DomainError::InvalidGeometry);
@@ -539,22 +625,53 @@ impl DomainDesktop {
     }
 
     fn is_legal_window(&self, window: WindowId) -> bool {
-        self.windows
-            .get(&window)
-            .is_some_and(|state| state.mapped && state.workspace == self.active_workspace)
-    }
-
-    fn accepts_pointer(&self, window: WindowId) -> bool {
         self.windows.get(&window).is_some_and(|state| {
-            state.mapped && state.workspace == self.active_workspace && state.accepts_input
+            state.mapped
+                && state.workspace == self.active_workspace
+                && !state.hidden
+                && !state.minimized
         })
     }
 
+    fn is_focusable_window(&self, window: WindowId) -> bool {
+        self.is_legal_window(window)
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|state| state.accepts_input)
+    }
+
+    fn is_presented_window(&self, window: WindowId) -> bool {
+        self.is_legal_window(window)
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|state| !state.occluded)
+    }
+
+    fn is_activatable_window(&self, window: WindowId) -> bool {
+        self.windows.get(&window).is_some_and(|state| {
+            state.mapped
+                && state.workspace == self.active_workspace
+                && !state.hidden
+                && state.accepts_input
+                && !self.session_locked
+        })
+    }
+
+    fn accepts_pointer(&self, window: WindowId) -> bool {
+        self.is_presented_window(window)
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|state| state.accepts_input && !state.paused)
+    }
+
     fn reconcile_input(&mut self) {
-        if self
+        let focus_invalid = self
             .keyboard_focus
-            .is_some_and(|window| !self.is_legal_window(window))
-        {
+            .is_some_and(|window| !self.is_focusable_window(window));
+        if focus_invalid {
             self.keyboard_focus = None;
         }
         if self
@@ -563,11 +680,14 @@ impl DomainDesktop {
         {
             self.set_pointer_focus(None);
         }
-        if self
+        let grab_invalid = self
             .grab
-            .is_some_and(|window| !self.is_legal_window(window))
-        {
+            .is_some_and(|window| !self.is_focusable_window(window));
+        if grab_invalid {
             self.grab = None;
+        }
+        if focus_invalid || grab_invalid {
+            self.clear_interaction_contacts();
         }
     }
 
@@ -592,20 +712,132 @@ impl DomainDesktop {
     }
 
     pub fn workspaces(&self) -> Vec<WorkspaceSnapshot> {
-        self.workspaces
-            .keys()
-            .map(|id| WorkspaceSnapshot {
+        let mut entries: Vec<_> = self.workspaces.iter().collect();
+        entries.sort_by_key(|(id, state)| (state.order, id.serial));
+        entries
+            .into_iter()
+            .map(|(id, state)| WorkspaceSnapshot {
                 id: *id,
                 active: *id == self.active_workspace,
+                name: state.name.clone(),
+                order: state.order,
+                scope: state.scope,
             })
             .collect()
     }
 
     pub fn create_workspace(&mut self) -> WorkspaceId {
         let id = self.allocate_workspace_id();
-        self.workspaces.insert(id, ());
+        let order = self.next_workspace_order;
+        self.next_workspace_order += 1;
+        self.workspaces.insert(
+            id,
+            WorkspaceState {
+                name: None,
+                order,
+                scope: WorkspaceScope::Global,
+            },
+        );
         self.touch_projection();
         id
+    }
+
+    pub fn rename_workspace(
+        &mut self,
+        workspace: WorkspaceId,
+        name: Option<String>,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        let state = self
+            .workspaces
+            .get_mut(&workspace)
+            .ok_or(DomainError::UnknownWorkspace(workspace))?;
+        let name = name.map(|value| truncate(value, MAX_WORKSPACE_NAME_LEN));
+        if state.name != name {
+            state.name = name;
+            self.touch_projection();
+        }
+        Ok(())
+    }
+
+    pub fn set_workspace_scope(
+        &mut self,
+        workspace: WorkspaceId,
+        scope: WorkspaceScope,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        if matches!(scope, WorkspaceScope::PerScreen { .. }) {
+            return Err(DomainError::UnprovenWorkspaceScope);
+        }
+        let state = self
+            .workspaces
+            .get_mut(&workspace)
+            .ok_or(DomainError::UnknownWorkspace(workspace))?;
+        if state.scope != scope {
+            state.scope = scope;
+            self.touch_projection();
+        }
+        Ok(())
+    }
+
+    pub fn delete_workspace(
+        &mut self,
+        workspace: WorkspaceId,
+        fallback: Option<WorkspaceId>,
+        authority: Authority,
+    ) -> Result<Vec<WindowId>, DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        if !self.workspaces.contains_key(&workspace) {
+            return Err(DomainError::UnknownWorkspace(workspace));
+        }
+        if let Some(target) = fallback {
+            if target == workspace || !self.workspaces.contains_key(&target) {
+                return Err(DomainError::InvalidFallbackWorkspace(target));
+            }
+        }
+        let was_active = self.active_workspace == workspace;
+        if was_active && fallback.is_none() {
+            return Err(DomainError::ActiveWorkspaceRequiresFallback(workspace));
+        }
+        let affected: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, state)| state.workspace == workspace)
+            .map(|(id, _)| *id)
+            .collect();
+        let holds_interaction = self.keyboard_focus.is_some_and(|id| affected.contains(&id))
+            || self.grab.is_some_and(|id| affected.contains(&id))
+            || self.pointer_focus.is_some_and(|id| affected.contains(&id))
+            || self
+                .press_sequence
+                .is_some_and(|sequence| affected.contains(&sequence.window));
+        for window in &affected {
+            if let Some(state) = self.windows.get_mut(window) {
+                match fallback {
+                    Some(target) => state.workspace = target,
+                    None => state.mapped = false,
+                }
+            }
+        }
+        if was_active {
+            self.active_workspace = fallback.expect("active workspace has a fallback");
+            self.keyboard_focus = None;
+            self.pointer_focus = None;
+            self.clear_interaction_contacts();
+        } else if holds_interaction {
+            self.clear_interaction_contacts();
+        }
+        self.workspaces.remove(&workspace);
+        self.touch_scene();
+        Ok(affected)
     }
 
     pub fn set_active_workspace(
@@ -622,9 +854,87 @@ impl DomainDesktop {
         if self.active_workspace == workspace {
             return Ok(());
         }
+        self.switch_active_workspace(workspace);
+        Ok(())
+    }
+
+    fn switch_active_workspace(&mut self, workspace: WorkspaceId) {
         self.active_workspace = workspace;
+        self.keyboard_focus = None;
+        self.pointer_focus = None;
+        self.clear_interaction_contacts();
+        self.touch_scene();
+    }
+
+    pub fn interaction_token(&self, seat: u64) -> Option<InteractionToken> {
+        if self.control.login_seat()? != seat {
+            return None;
+        }
+        Some(InteractionToken {
+            seat,
+            serial: self.interaction_serial,
+        })
+    }
+
+    pub fn interaction_serial(&self) -> u64 {
+        self.interaction_serial
+    }
+
+    pub fn set_session_locked(
+        &mut self,
+        locked: bool,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        if self.session_locked == locked {
+            return Ok(());
+        }
+        self.session_locked = locked;
+        if locked {
+            self.keyboard_focus = None;
+            self.pointer_focus = None;
+            self.clear_interaction_contacts();
+        }
         self.touch_scene();
         Ok(())
+    }
+
+    pub fn session_locked(&self) -> bool {
+        self.session_locked
+    }
+
+    pub fn key_press(&mut self, key: u32) -> bool {
+        if !self.pressed_keys.insert(key) {
+            return false;
+        }
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        true
+    }
+
+    pub fn key_release(&mut self, key: u32) -> bool {
+        self.pressed_keys.remove(&key)
+    }
+
+    pub fn touch_begin(&mut self, touch: u64) -> bool {
+        if !self.active_touches.insert(touch) {
+            return false;
+        }
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        true
+    }
+
+    pub fn touch_end(&mut self, touch: u64) -> bool {
+        self.active_touches.remove(&touch)
+    }
+
+    pub fn pressed_keys(&self) -> &BTreeSet<u32> {
+        &self.pressed_keys
+    }
+
+    pub fn active_touches(&self) -> &BTreeSet<u64> {
+        &self.active_touches
     }
 
     pub fn assign_window_workspace(
@@ -873,7 +1183,8 @@ impl DomainDesktop {
         let Some(state) = self.windows.get(&window) else {
             return Ok(false);
         };
-        let should_map = state.configured && logical.is_some();
+        let workspace_live = self.workspaces.contains_key(&state.workspace);
+        let should_map = state.configured && logical.is_some() && workspace_live;
         let was_mapped = state.mapped;
         let mut offset = None;
         if should_map && !state.origin_placed {
@@ -987,6 +1298,10 @@ impl DomainDesktop {
                 configured: false,
                 accepts_input: true,
                 presentation: WindowPresentation::default(),
+                hidden: false,
+                minimized: false,
+                occluded: false,
+                paused: false,
                 app_id: app_id.map(|value| truncate(value, MAX_APP_ID_LEN)),
                 title: None,
                 stack_rank: 0,
@@ -1020,6 +1335,15 @@ impl DomainDesktop {
         let Some(state) = self.windows.remove(&window) else {
             return;
         };
+        let held_interaction = self.keyboard_focus == Some(window)
+            || self.pointer_focus == Some(window)
+            || self.grab == Some(window)
+            || self
+                .press_sequence
+                .is_some_and(|sequence| sequence.window == window);
+        if held_interaction {
+            self.clear_interaction_contacts();
+        }
         for child in state.children {
             self.remove_window_subtree(child, removed);
         }
@@ -1249,6 +1573,90 @@ impl DomainDesktop {
         Ok(())
     }
 
+    pub fn set_window_hidden(
+        &mut self,
+        window: WindowId,
+        hidden: bool,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(DomainError::UnknownWindow(window))?;
+        if state.hidden == hidden {
+            return Ok(());
+        }
+        state.hidden = hidden;
+        self.touch_scene();
+        Ok(())
+    }
+
+    pub fn set_window_minimized(
+        &mut self,
+        window: WindowId,
+        minimized: bool,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(DomainError::UnknownWindow(window))?;
+        if state.minimized == minimized {
+            return Ok(());
+        }
+        state.minimized = minimized;
+        self.touch_scene();
+        Ok(())
+    }
+
+    pub fn set_window_occluded(
+        &mut self,
+        window: WindowId,
+        occluded: bool,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(DomainError::UnknownWindow(window))?;
+        if state.occluded == occluded {
+            return Ok(());
+        }
+        state.occluded = occluded;
+        self.touch_scene();
+        Ok(())
+    }
+
+    pub fn set_window_paused(
+        &mut self,
+        window: WindowId,
+        paused: bool,
+        authority: Authority,
+    ) -> Result<(), DomainError> {
+        if authority != Authority::TrustedHost {
+            return Err(DomainError::NotAuthorized);
+        }
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(DomainError::UnknownWindow(window))?;
+        if state.paused == paused {
+            return Ok(());
+        }
+        state.paused = paused;
+        self.touch_scene();
+        Ok(())
+    }
+
     pub(super) fn apply_presentation(
         &mut self,
         window: WindowId,
@@ -1306,10 +1714,14 @@ impl DomainDesktop {
         match window {
             None => {
                 if self.keyboard_focus.take().is_some() {
+                    self.clear_interaction_contacts();
                     self.touch_scene();
                 }
             }
             Some(id) => {
+                if self.session_locked {
+                    return Err(DomainError::SessionLocked);
+                }
                 let state = self
                     .windows
                     .get(&id)
@@ -1317,13 +1729,17 @@ impl DomainDesktop {
                 if !state.mapped {
                     return Err(DomainError::WindowNotMapped(id));
                 }
-                if state.workspace != self.active_workspace {
+                if state.workspace != self.active_workspace || state.hidden || state.minimized {
                     return Err(DomainError::WindowNotVisible(id));
+                }
+                if !state.accepts_input {
+                    return Err(DomainError::WindowNotFocusable(id));
                 }
                 if self.keyboard_focus == Some(id) {
                     return Ok(());
                 }
                 self.keyboard_focus = Some(id);
+                self.clear_interaction_contacts();
                 self.touch_scene();
             }
         }
@@ -1342,7 +1758,7 @@ impl DomainDesktop {
     /// keyboard focus, never a previously rendered or pointed window.
     pub fn keyboard_target(&self) -> Option<WindowId> {
         self.keyboard_focus
-            .filter(|window| self.is_legal_window(*window))
+            .filter(|window| self.is_focusable_window(*window))
     }
 
     pub fn set_trusted_blocker(
@@ -1376,6 +1792,9 @@ impl DomainDesktop {
             if !self.is_legal_window(id) {
                 return Err(DomainError::WindowNotVisible(id));
             }
+            if !self.is_focusable_window(id) {
+                return Err(DomainError::WindowNotFocusable(id));
+            }
         }
         if self.grab == window {
             return Ok(());
@@ -1383,6 +1802,10 @@ impl DomainDesktop {
         self.grab = window;
         self.touch_scene();
         Ok(())
+    }
+
+    pub fn grab(&self) -> Option<WindowId> {
+        self.grab
     }
 
     /// Record a render-side mask. Hit testing never consults it; keeping the
@@ -1425,7 +1848,7 @@ impl DomainDesktop {
         let Some(state) = self.windows.get(&window) else {
             return false;
         };
-        if !state.mapped || state.workspace != self.active_workspace || !state.accepts_input {
+        if !self.accepts_pointer(window) {
             return false;
         }
         if !self.viewer_can_see(viewer, window) || !state.geometry.contains(point) {
@@ -1454,6 +1877,9 @@ impl DomainDesktop {
                     revision,
                 });
             }
+        }
+        if self.session_locked {
+            return None;
         }
         if let Some(grab) = self.grab {
             if self.is_legal_window(grab) && self.viewer_can_see(viewer, grab) {
@@ -1559,10 +1985,12 @@ impl DomainDesktop {
                 revision: hit.revision,
             };
         };
-        if self.keyboard_focus != Some(window) {
+        if !self.session_locked && self.keyboard_focus != Some(window) {
             self.keyboard_focus = Some(window);
+            self.clear_interaction_contacts();
             self.touch_scene();
         }
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
         self.set_pointer_focus(Some(window));
         self.press_sequence = Some(PressSequence {
             window,
@@ -1660,6 +2088,13 @@ impl DomainDesktop {
             configured: state.configured,
             accepts_input: state.accepts_input,
             presentation: state.presentation,
+            hidden: state.hidden,
+            minimized: state.minimized,
+            occluded: state.occluded,
+            paused: state.paused,
+            presented: self.is_presented_window(window),
+            capturable: self.is_presented_window(window)
+                && self.windows.get(&window).is_some_and(|state| !state.paused),
             keyboard_focus: self.keyboard_focus == Some(window),
             pointer_focus: self.pointer_focus == Some(window),
             app_id: state.app_id.clone(),
@@ -1792,6 +2227,10 @@ impl DomainDesktop {
                 configured: true,
                 accepts_input: true,
                 presentation: WindowPresentation::default(),
+                hidden: false,
+                minimized: false,
+                occluded: false,
+                paused: false,
                 app_id: app_id.map(|value| truncate(value, MAX_APP_ID_LEN)),
                 title: None,
                 stack_rank: rank,
@@ -1831,6 +2270,9 @@ impl DomainDesktop {
             .ok_or(DomainError::UnknownWindow(window))?;
         if state.mapped == mapped {
             return Ok(());
+        }
+        if mapped && !self.workspaces.contains_key(&state.workspace) {
+            return Err(DomainError::WindowNotVisible(window));
         }
         let rank = if mapped {
             let rank = self.next_stack_rank;

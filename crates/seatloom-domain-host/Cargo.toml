@@ -13,6 +13,7 @@ rand.workspace = true
 seatloom-protocol.workspace = true
 xserver.workspace = true
 nix.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
