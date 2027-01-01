@@ -6,6 +6,8 @@
 pub mod client;
 pub mod error;
 pub mod event;
+#[cfg(feature = "extension-author")]
+pub mod extension_author;
 pub mod transport;
 
 pub use client::{BufferHandle, Client, ConnectOptions, EventMode};

@@ -22,6 +22,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit and integration tests
         run: cargo test --workspace
+      - name: SDK extension-author regression tests
+        run: cargo test -p seatloom-sdk --features extension-author --test extension_author
       - name: Protocol conformance fixtures
         run: cargo run -p seatloom-protocol --bin seatloom-conformance -- conformance
       - name: End-to-end producer smoke test
