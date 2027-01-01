@@ -2418,6 +2418,7 @@ mod tests {
         next_fb: u32,
         present_calls: usize,
         audit: std::sync::Arc<std::sync::Mutex<MockAudit>>,
+        written: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     }
 
     impl MockKms {
@@ -2453,6 +2454,7 @@ mod tests {
                 destroyed: Vec::new(),
                 present_calls: 0,
                 audit: std::sync::Arc::new(std::sync::Mutex::new(MockAudit::default())),
+                written: std::sync::Arc::new(std::sync::Mutex::new(None)),
             }
         }
 
@@ -2525,11 +2527,12 @@ mod tests {
             Ok(self.allocate(format, Some(PlaneType::Overlay)))
         }
 
-        fn write_dumb(&mut self, _fb: FramebufferId, _pixels: &[u8]) -> Result<(), BackendError> {
+        fn write_dumb(&mut self, _fb: FramebufferId, pixels: &[u8]) -> Result<(), BackendError> {
             self.recorded.push("write".to_string());
             if self.fail_write {
                 return Err(BackendError::Unsupported("write failed".to_string()));
             }
+            *self.written.lock().expect("written") = Some(pixels.to_vec());
             Ok(())
         }
 
@@ -3094,6 +3097,54 @@ mod tests {
         let audit = audit.lock().expect("audit");
         assert_eq!(audit.present_calls, 0, "no implicit second commit");
         assert!(audit.destroyed.is_empty());
+    }
+
+    #[test]
+    fn full_composition_preserves_distinct_red_blue_product_pixels_and_direct_import_rejects_non_dma_buf(
+    ) {
+        use std::io::Write;
+
+        let mut mock = MockKms::new();
+        mock.fail_import = true;
+        let written = mock.written.clone();
+        let audit = mock.audit.clone();
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        let mut product = tempfile::tempfile().expect("product file");
+        product.set_len(64 * 4 * 48).expect("product size");
+        // XRGB8888 memory order is B,G,R,X: red then blue after product encoding.
+        product
+            .write_all(&[0, 0, 255, 255, 255, 0, 0, 255])
+            .expect("write product pixels");
+        let decision = backend.submit(
+            &frame(PresentationPath::FullSystemComposition, Vec::new()),
+            &[product.as_fd()],
+        );
+        assert!(matches!(
+            decision,
+            BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+                path: PresentationPath::FullSystemComposition,
+                copy_complete: true,
+                ..
+            })
+        ));
+        let pixels = written
+            .lock()
+            .expect("written")
+            .clone()
+            .expect("composed frame");
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&pixels[4..8], &[255, 0, 0, 255]);
+
+        // The same non-DMA-BUF product must never reach the PRIME import path.
+        let direct = backend.submit(
+            &frame(PresentationPath::DirectScanout, Vec::new()),
+            &[product.as_fd()],
+        );
+        assert!(matches!(
+            direct,
+            BackendDecision::Rejected(Reason::Unsupported)
+        ));
+        assert_eq!(audit.lock().expect("audit").present_calls, 1);
     }
 
     #[test]

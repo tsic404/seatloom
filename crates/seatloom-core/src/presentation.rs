@@ -116,6 +116,10 @@ pub struct FrameCandidate {
     pub transform: u16,
     pub authorization_valid: bool,
     pub acquire_sync_ready: bool,
+    /// True only when the storage handed to the terminal is a DMA-BUF the KMS
+    /// importer can consume. Worker products are memfd copies and stay on the
+    /// CPU full-composition route.
+    pub storage_scanout_importable: bool,
     pub trusted: TrustedRequirement,
 }
 
@@ -239,7 +243,10 @@ pub fn select_path(
         if candidate.trusted.blocking && !candidate.trusted.opaque_full_coverage {
             return Err(SelectionFailure::TrustedCoverageUnproven);
         }
-        if caps.plane_composition && candidate.trusted.plane_representable {
+        if caps.plane_composition
+            && candidate.storage_scanout_importable
+            && candidate.trusted.plane_representable
+        {
             return Ok(PresentationPath::PlaneComposition);
         }
         if caps.full_system_composition && candidate.trusted.composition_representable {
@@ -248,13 +255,13 @@ pub fn select_path(
         return Err(SelectionFailure::TrustedCoverageUnproven);
     }
 
-    if caps.direct_scanout {
+    if caps.direct_scanout && candidate.storage_scanout_importable {
         return Ok(PresentationPath::DirectScanout);
     }
     if caps.full_system_composition {
         return Ok(PresentationPath::FullSystemComposition);
     }
-    if caps.plane_composition {
+    if caps.plane_composition && candidate.storage_scanout_importable {
         return Ok(PresentationPath::PlaneComposition);
     }
     Err(SelectionFailure::PathUnavailable)
@@ -477,6 +484,7 @@ mod tests {
 
     fn candidate() -> FrameCandidate {
         FrameCandidate {
+            storage_scanout_importable: true,
             frame_id: 5,
             output_id: 1,
             output_generation: 7,
@@ -528,6 +536,27 @@ mod tests {
             composition_representable: composition,
             layer_ids: vec![1],
         }
+    }
+
+    #[test]
+    fn non_importable_product_storage_skips_direct_and_plane_scanout() {
+        let caps = OutputCapabilities {
+            plane_composition: true,
+            full_system_composition: true,
+            ..caps()
+        };
+        let mut product = candidate();
+        product.storage_scanout_importable = false;
+        assert_eq!(
+            select(&caps, &product),
+            Ok(PresentationPath::FullSystemComposition)
+        );
+        let mut direct_only = caps;
+        direct_only.full_system_composition = false;
+        assert_eq!(
+            select(&direct_only, &product),
+            Err(SelectionFailure::PathUnavailable)
+        );
     }
 
     #[test]

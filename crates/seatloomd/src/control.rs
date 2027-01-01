@@ -50,6 +50,8 @@ pub enum ControlRequest {
     /// Product support entry: announced tiers, closed tiers with unlift
     /// conditions, per-output paths and refusal counters.
     SupportInfo,
+    /// Restricted backend diagnostics for the configured authority UID only.
+    RenderDiagnostics,
     SeatLock {
         trusted_coverage_proven: bool,
         stop_scan_proven: bool,
@@ -334,6 +336,9 @@ pub enum ControlResponse {
         json: String,
     },
     Support {
+        json: String,
+    },
+    RenderDiagnostics {
         json: String,
     },
     Tier {

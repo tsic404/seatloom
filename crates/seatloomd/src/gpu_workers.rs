@@ -549,6 +549,33 @@ impl GpuPool {
             .collect()
     }
 
+    /// Replace the probe evidence for a live Worker without allocating a new
+    /// Worker or GPU generation. API-instance-only recovery keeps the same
+    /// process and `worker_generation`; only the API instance changes.
+    pub fn reprobe_worker_in_place(
+        &mut self,
+        gpu: GpuId,
+        worker_generation: u64,
+        result: ProbeResult,
+    ) -> bool {
+        let Some(record) = self.gpus.get(&gpu) else {
+            return false;
+        };
+        if record.current_worker != Some(worker_generation) {
+            return false;
+        }
+        let Some(worker) = self.workers.get_mut(&worker_generation) else {
+            return false;
+        };
+        if worker.gpu != Some(gpu) || worker.state != WorkerState::Ready {
+            return false;
+        }
+        worker.result = result;
+        self.probe_diagnostics.remove(&gpu);
+        self.refresh_capabilities();
+        true
+    }
+
     pub fn hardware_worker_count(&self) -> usize {
         self.hardware_worker_generations().len()
     }
@@ -1203,30 +1230,28 @@ impl GpuPool {
         };
         let mut last_failure: Option<RequirementFailure> = None;
         let mut saw_candidate = false;
-        for gpu in &binding.gpus {
-            let Some(record) = self.gpus.get(gpu) else {
-                continue;
-            };
-            let Some(worker) = record
-                .current_worker
-                .and_then(|generation| self.workers.get(&generation))
-                .filter(|worker| worker.state == WorkerState::Ready)
-            else {
-                continue;
-            };
-            let candidates: Vec<&ApiProof> = match preference {
-                ApiPreference::Explicit(api) => worker
-                    .result
-                    .proofs
-                    .iter()
-                    .filter(|proof| proof.api == api)
-                    .collect(),
-                ApiPreference::Auto => AUTO_ORDER
-                    .iter()
-                    .filter_map(|api| worker.result.proofs.iter().find(|proof| proof.api == *api))
-                    .collect(),
-            };
-            for proof in candidates {
+        let api_order: Vec<RenderApi> = match preference {
+            ApiPreference::Explicit(RenderApi::Software) => Vec::new(),
+            ApiPreference::Explicit(api) => vec![api],
+            ApiPreference::Auto => AUTO_ORDER.to_vec(),
+        };
+        // C-94 orders equally qualified hardware candidates by API priority
+        // across the whole bound GPU set, not by GPU enumeration order.
+        for api in api_order {
+            for gpu in &binding.gpus {
+                let Some(record) = self.gpus.get(gpu) else {
+                    continue;
+                };
+                let Some(worker) = record
+                    .current_worker
+                    .and_then(|generation| self.workers.get(&generation))
+                    .filter(|worker| worker.state == WorkerState::Ready)
+                else {
+                    continue;
+                };
+                let Some(proof) = worker.result.proofs.iter().find(|proof| proof.api == api) else {
+                    continue;
+                };
                 saw_candidate = true;
                 match proof.check(requirement) {
                     Ok(()) => {
@@ -1260,6 +1285,8 @@ impl GpuPool {
                 TargetSelection::Unavailable(last_failure.unwrap_or(RequirementFailure::NoReadyGpu))
             }
             ApiPreference::Auto => {
+                // C-94: software only when no qualified hardware candidate
+                // exists for this Domain/output target.
                 if software_proven {
                     return TargetSelection::Software {
                         api: RenderApi::Software,
@@ -1689,6 +1716,43 @@ mod tests {
         assert_eq!(
             pool.select_target(1, &req, ApiPreference::Auto),
             TargetSelection::Disabled
+        );
+    }
+
+    #[test]
+    fn auto_selection_orders_api_priority_before_gpu_enumeration() {
+        let mut pool = GpuPool::new(2, 1);
+        ready_gpu(&mut pool, 1, "A", &[10]);
+        pool.grant_device(grant(2, "B", 102, true, true, &["renderD130"], &[10]))
+            .expect("second grant");
+        probe_ready(
+            &mut pool,
+            2,
+            vec![api_proof(RenderApi::Vulkan), api_proof(RenderApi::Gl)],
+        );
+        pool.bind_domain(1, 1, &[1, 2]).expect("domain binds");
+        let req = requirement(format(), 1);
+        assert_eq!(
+            pool.select_target(1, &req, ApiPreference::Auto),
+            TargetSelection::Hardware {
+                gpu: 2,
+                api: RenderApi::Vulkan
+            }
+        );
+        assert_eq!(
+            pool.select_target(1, &req, ApiPreference::Explicit(RenderApi::Gl)),
+            TargetSelection::Hardware {
+                gpu: 1,
+                api: RenderApi::Gl
+            }
+        );
+        pool.set_software_evidence_at(1, api_proof(RenderApi::Software), 200);
+        assert_eq!(
+            pool.select_target(1, &req, ApiPreference::Auto),
+            TargetSelection::Hardware {
+                gpu: 2,
+                api: RenderApi::Vulkan
+            }
         );
     }
 

@@ -1,6 +1,8 @@
 //! Built-in restricted CPU pixel compositor. A software proof is only emitted
 //! after the compositor really produced and read back a frame within budget.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 pub const FOURCC_XR24: u32 = 0x3432_5258;
@@ -26,6 +28,31 @@ pub struct ApiProof {
     pub max_width: u32,
     pub max_height: u32,
     pub effects: Vec<String>,
+    /// API-level evidence measured by this probe. A key that is absent from
+    /// the map was not probed and stays `unknown` on the wire.
+    pub items: BTreeMap<String, ProofItem>,
+    /// Per-target evidence. A combination missing from this list is closed;
+    /// evidence for one format/sync/output combination never fills another.
+    pub combinations: Vec<CombinationEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CombinationEvidence {
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub sync_type: u16,
+    pub output: u64,
+    pub direction: String,
+    pub plane_constraint: String,
+    pub items: BTreeMap<String, ProofItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ProofItem {
+    Verified(String),
+    Unsupported(String),
+    Unknown(String),
+    NotApplicable(String),
 }
 
 #[derive(Debug, Clone)]
@@ -50,19 +77,87 @@ pub fn formats() -> Vec<FormatSupport> {
     ]
 }
 
-pub fn probe() -> ApiProof {
+pub fn probe(outputs: &[u64]) -> ApiProof {
     let frame = compose(64, 64).expect("bounded software probe frame composes");
     let fence_proven = frame.checksum != 0 && frame.sample_rgba.len() == 4;
+    let mut items = BTreeMap::new();
+    items.insert(
+        "api_version".to_string(),
+        ProofItem::Verified("software-compose-v1".to_string()),
+    );
+    items.insert(
+        "driver_version".to_string(),
+        ProofItem::NotApplicable("cpu_software_tier_has_no_driver".to_string()),
+    );
+    items.insert(
+        "egl_platform_base".to_string(),
+        ProofItem::NotApplicable("cpu_software_tier_has_no_egl".to_string()),
+    );
+    items.insert(
+        "gbm_platform".to_string(),
+        ProofItem::NotApplicable("cpu_software_tier_has_no_gbm".to_string()),
+    );
+    items.insert(
+        "surfaceless".to_string(),
+        ProofItem::NotApplicable("cpu_software_tier_has_no_gl_context".to_string()),
+    );
+    for key in ["dma_buf_import", "dma_buf_export", "native_fence_sync_file"] {
+        items.insert(
+            key.to_string(),
+            ProofItem::NotApplicable("cpu_software_tier_uses_file_handoff".to_string()),
+        );
+    }
+    items.insert(
+        "timeline".to_string(),
+        ProofItem::NotApplicable("cpu_software_tier_has_no_timeline".to_string()),
+    );
+    items.insert(
+        "color_conversion".to_string(),
+        ProofItem::Verified("rgba8-sdr-full-composition".to_string()),
+    );
+    items.insert(
+        "output_reachability".to_string(),
+        ProofItem::Verified("full_system_composition".to_string()),
+    );
+    items.insert(
+        "plane_constraints".to_string(),
+        ProofItem::NotApplicable("cpu_software_tier_has_no_scanout_planes".to_string()),
+    );
+    let formats = formats();
+    let mut combinations = Vec::new();
+    for format in &formats {
+        for sync_type in SYNC_TYPES {
+            for output in outputs {
+                let mut combo = items.clone();
+                combo.insert(
+                    seatloom_protocol::worker::format_probe_key(format.fourcc, format.modifier),
+                    ProofItem::Verified(format!("{:08x}:{:016x}", format.fourcc, format.modifier)),
+                );
+                combinations.push(CombinationEvidence {
+                    fourcc: format.fourcc,
+                    modifier: format.modifier,
+                    sync_type,
+                    output: *output,
+                    direction: seatloom_protocol::worker::PROBE_DIRECTION_IMPORT.to_string(),
+                    plane_constraint: seatloom_protocol::worker::PROBE_PLANE_FULL_COMPOSITION
+                        .to_string(),
+                    items: combo,
+                });
+            }
+        }
+    }
     ApiProof {
         api: "software".to_string(),
         fence_proven,
         acquire_proven: fence_proven,
         release_proven: fence_proven,
-        formats: formats(),
+        formats,
         sync_types: SYNC_TYPES.to_vec(),
         max_width: MAX_DIMENSION,
         max_height: MAX_DIMENSION,
         effects: Vec::new(),
+        items,
+        combinations,
     }
 }
 
@@ -194,8 +289,9 @@ mod tests {
 
     #[test]
     fn software_probe_composes_a_real_frame() {
-        let proof = probe();
+        let proof = probe(&[1]);
         assert!(proof.fence_proven);
+        assert_eq!(proof.combinations.len(), 2);
         assert_eq!(proof.api, "software");
         assert_eq!(proof.sync_types, vec![1]);
         assert!(proof

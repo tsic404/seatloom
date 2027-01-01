@@ -13,11 +13,13 @@
 //! specification before claiming public compatibility.
 
 pub mod error;
+pub mod fence;
 pub mod fixtures;
 pub mod header;
 pub mod message;
 pub mod pixel;
 pub mod tlv;
+pub mod worker;
 
 pub use error::WireError;
 pub use header::{
@@ -27,3 +29,4 @@ pub use header::{
 pub use message::*;
 pub use pixel::{pixel_bytes_digest, pixel_content_digest};
 pub use tlv::{Tlv, TlvReader, TlvWriter, Value};
+pub use worker::*;
