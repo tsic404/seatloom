@@ -16,6 +16,8 @@ use serde::Serialize;
 pub enum Tier {
     Buffer,
     Input,
+    Render,
+    Effect,
     Scene,
     Graph,
     Shader,
@@ -104,7 +106,7 @@ pub const TIERS: &[TierSpec] = &[
         status: SpecStatus::Frozen,
         evidence: Evidence::Proven,
         clause: "C-90, C-91, C-100",
-        note: "the only public capability",
+        note: "the baseline public presentation capability",
         unlift: "none; announced",
     },
     TierSpec {
@@ -115,6 +117,24 @@ pub const TIERS: &[TierSpec] = &[
         clause: "C-85-C-89",
         note: "authorized input routing to the active domain",
         unlift: "none; announced",
+    },
+    TierSpec {
+        tier: Tier::Render,
+        wire: "render.v1",
+        status: SpecStatus::Frozen,
+        evidence: Evidence::Proven,
+        clause: "C-R10-B, C-PD3-PD6",
+        note: "managed render control plane with the proven software fallback; hardware GL/GLES/Vulkan stay closed",
+        unlift: "none; announced",
+    },
+    TierSpec {
+        tier: Tier::Effect,
+        wire: "effect.v1",
+        status: SpecStatus::Frozen,
+        evidence: Evidence::Pending,
+        clause: "C-R10-E, M-R3-EFX, C-R10-P1-P6",
+        note: "effect catalog and Settings entry are wired; no same-version deployment proof of built-in effect execution or package distribution",
+        unlift: "pass same-version D/U effect evidence (built-in effect execution and package registration on a managed deployment) with Settings read-back",
     },
     TierSpec {
         tier: Tier::Scene,
@@ -296,7 +316,7 @@ pub fn refresh_announced(mhz: u32) -> bool {
 /// Stable detail for a refused tier; carries no device, path or credential.
 pub fn refusal_detail(spec: &TierSpec) -> String {
     format!(
-        "{} is {} and not announced; only buffer.v1 is available",
+        "{} is {} and not announced; request an announced tier from the support matrix",
         spec.wire,
         spec.status.label()
     )

@@ -80,6 +80,7 @@ fn table_marks_only_frozen_and_proven_tiers() {
     let table: Vec<&str> = capability::announced().map(|spec| spec.wire).collect();
     assert!(table.contains(&"buffer.v1"));
     assert!(table.contains(&"input.v1"));
+    assert!(table.contains(&"render.v1"));
 
     for spec in capability::TIERS {
         if spec.announced() {
@@ -88,7 +89,6 @@ fn table_marks_only_frozen_and_proven_tiers() {
             continue;
         }
         assert_eq!(spec.evidence, Evidence::Pending, "{}", spec.wire);
-        assert_ne!(spec.status, SpecStatus::Frozen, "{}", spec.wire);
         assert!(
             !spec.unlift.is_empty() && spec.unlift != "none; announced",
             "{} must record its unlift condition",
@@ -98,10 +98,11 @@ fn table_marks_only_frozen_and_proven_tiers() {
 }
 
 #[test]
-fn announced_set_follows_the_effective_input_state() {
+fn announced_set_follows_effective_tier_availability() {
     let mut engine = engine();
-    // The table marks input.v1 as frozen and proven, but this deployment has
-    // no effective input routing, so it must not be announced.
+    // The table marks input.v1 and render.v1 as frozen and proven, but this
+    // deployment has neither effective input routing nor a managed render
+    // path, so only buffer.v1 is announced.
     assert_eq!(engine.announced_capabilities(), vec!["buffer.v1"]);
     assert_eq!(engine.support_report().announced, vec!["buffer.v1"]);
 
@@ -120,17 +121,55 @@ fn announced_set_follows_the_effective_input_state() {
             .expect("input row")
             .announced
     );
+    assert!(
+        !report
+            .tiers
+            .iter()
+            .find(|tier| tier.wire == "render.v1")
+            .expect("render row")
+            .announced,
+        "render.v1 needs a verified managed render path"
+    );
+
+    // A verified managed render path becomes effective independently and is
+    // announced only while it stays proven.
+    engine.set_render_available(true);
+    assert_eq!(
+        engine.announced_capabilities(),
+        vec!["buffer.v1", "input.v1", "render.v1"]
+    );
+    let report = engine.support_report();
+    assert_eq!(report.announced, vec!["buffer.v1", "input.v1", "render.v1"]);
+    assert!(
+        report
+            .tiers
+            .iter()
+            .find(|tier| tier.wire == "render.v1")
+            .expect("render row")
+            .announced
+    );
+    engine.set_render_available(false);
 
     // Withdrawing routing withdraws the announcement again.
     engine.set_input_enabled(false);
     assert_eq!(engine.announced_capabilities(), vec!["buffer.v1"]);
     assert_eq!(
-        seatloom_core::support::announced_wires(false),
+        seatloom_core::support::announced_wires(seatloom_core::support::TierAvailability::new(
+            false, false
+        )),
         vec!["buffer.v1"]
     );
     assert_eq!(
-        seatloom_core::support::announced_wires(true),
+        seatloom_core::support::announced_wires(seatloom_core::support::TierAvailability::new(
+            true, false
+        )),
         vec!["buffer.v1", "input.v1"]
+    );
+    assert_eq!(
+        seatloom_core::support::announced_wires(seatloom_core::support::TierAvailability::new(
+            true, true
+        )),
+        vec!["buffer.v1", "input.v1", "render.v1"]
     );
 }
 
@@ -333,6 +372,18 @@ fn support_report_exposes_announced_set_and_unlift_conditions() {
     assert_eq!(input_tier.status, SpecStatus::Frozen);
     assert_eq!(input_tier.evidence, Evidence::Proven);
     assert_eq!(input_tier.unlift, seatloom_core::support::INPUT_UNLIFT);
+    let render_tier = report
+        .tiers
+        .iter()
+        .find(|tier| tier.wire == "render.v1")
+        .expect("render row");
+    assert!(
+        !render_tier.announced,
+        "the detail row must use the same effective state as the top-level set"
+    );
+    assert_eq!(render_tier.status, SpecStatus::Frozen);
+    assert_eq!(render_tier.evidence, Evidence::Proven);
+    assert_eq!(render_tier.unlift, seatloom_core::support::RENDER_UNLIFT);
     let buffer_tier = report
         .tiers
         .iter()

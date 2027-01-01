@@ -69,6 +69,7 @@ fn fixture() -> Fixture {
         },
         DomainHostLaunch {
             executable: PathBuf::from(env!("CARGO_BIN_EXE_seatloom-domain-host")),
+            settings_entry: None,
             display_min,
             display_max,
             attach_timeout: Duration::from_secs(5),
@@ -518,6 +519,7 @@ fn missing_host_executable_leaves_the_domain_in_trusted_recovery() {
         },
         DomainHostLaunch {
             executable: dir.path().join("no-such-seatloom-domain-host"),
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(2),
@@ -717,6 +719,7 @@ fn foreign_uid_supervised_host_entry() {
         },
         DomainHostLaunch {
             executable: host_bin,
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(5),
@@ -1095,6 +1098,7 @@ fn foreign_uid_invisible_procfs_entry() {
         },
         DomainHostLaunch {
             executable: candidate,
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(5),
@@ -1249,6 +1253,7 @@ fn unknown_proc_stat_external_host_entry() {
         },
         DomainHostLaunch {
             executable: staged_dir.join("unused-managed-host"),
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(5),
@@ -1748,6 +1753,7 @@ fn foreign_uid_formal_logout_entry() {
         },
         DomainHostLaunch {
             executable: host_bin,
+            settings_entry: None,
             display_min,
             display_max: display_min + 20,
             attach_timeout: Duration::from_secs(5),

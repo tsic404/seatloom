@@ -1906,6 +1906,10 @@ pub fn run_managed_daemon(
     let shared = shared_control_domains(&shared_inputs);
 
     let mut supervisor = SeatSupervisor::new(control_socket.clone(), authority_uid);
+    supervisor.set_control_roles(Arc::new(crate::ops_access::SystemdControlRoles::new(
+        config.control_roles.clone(),
+        systemd.clone(),
+    )));
     let context = ManagedRuntimeContext {
         config: &config,
         config_path,

@@ -44,6 +44,7 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainHostLaunch {
     pub executable: PathBuf,
+    pub settings_entry: Option<PathBuf>,
     pub display_min: u32,
     pub display_max: u32,
     pub attach_timeout: Duration,
@@ -54,6 +55,7 @@ impl DomainHostLaunch {
     pub fn from_deployment(config: &crate::deployment::DeploymentConfig) -> Self {
         DomainHostLaunch {
             executable: config.domain_host_executable.clone(),
+            settings_entry: config.settings_entry.clone(),
             display_min: config.domain_host_display_min,
             display_max: config.domain_host_display_max,
             attach_timeout: Duration::from_millis(config.domain_host_attach_timeout_ms),
@@ -884,24 +886,25 @@ pub(crate) struct SpawnedApp {
 /// identity variables, dynamic-loader controls and the session's own
 /// credential/control descriptors are set by the supervisor, never by the
 /// requester.
+const RESERVED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "XDG_RUNTIME_DIR",
+    "SEATLOOM_CREDENTIAL_FD",
+    "SEATLOOM_SEAT",
+    "SEATLOOM_SEAT_GENERATION",
+    "SEATLOOM_LOGIN_INSTANCE",
+    "SEATLOOM_LOGIN_GENERATION",
+    "SEATLOOM_DOMAIN",
+    "SEATLOOM_PAM_SERVICE",
+    "SEATLOOM_SESSION_INSTANCE",
+    "SEATLOOM_SESSION_CONTROL_SOCKET",
+];
+
 fn sanitized_app_env(environment: &[(String, String)]) -> io::Result<Vec<(String, String)>> {
-    const RESERVED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "XDG_RUNTIME_DIR",
-        "SEATLOOM_CREDENTIAL_FD",
-        "SEATLOOM_SEAT",
-        "SEATLOOM_SEAT_GENERATION",
-        "SEATLOOM_LOGIN_INSTANCE",
-        "SEATLOOM_LOGIN_GENERATION",
-        "SEATLOOM_DOMAIN",
-        "SEATLOOM_PAM_SERVICE",
-        "SEATLOOM_SESSION_INSTANCE",
-        "SEATLOOM_SESSION_CONTROL_SOCKET",
-    ];
     let mut cleaned = Vec::new();
     for (key, value) in environment {
         if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
@@ -910,7 +913,7 @@ fn sanitized_app_env(environment: &[(String, String)]) -> io::Result<Vec<(String
                 "invalid launch environment entry",
             ));
         }
-        if key.starts_with("LD_") || RESERVED.contains(&key.as_str()) {
+        if key.starts_with("LD_") || RESERVED_ENV.contains(&key.as_str()) {
             continue;
         }
         cleaned.push((key.clone(), value.clone()));
@@ -923,6 +926,37 @@ fn sanitized_app_env(environment: &[(String, String)]) -> io::Result<Vec<(String
 /// to that session. The caller receives the kernel identity read back after
 /// creation; the session never supplies a PID.
 pub(crate) fn spawn_supervised_app(
+    program: &str,
+    args: &[String],
+    environment: &[(String, String)],
+    uid: u32,
+    supervised_instance: u64,
+) -> io::Result<SpawnedApp> {
+    let environment = sanitized_app_env(environment)?;
+    spawn_supervised_process(program, args, &environment, uid, supervised_instance)
+}
+
+/// Spawn the fixed Settings process with supervisor-owned reserved variables
+/// (session control socket, login and domain identity). The requester never
+/// contributes these keys; only the named reserved set is accepted here.
+pub(crate) fn spawn_supervised_settings(
+    program: &str,
+    environment: &[(String, String)],
+    uid: u32,
+    supervised_instance: u64,
+) -> io::Result<SpawnedApp> {
+    for (key, value) in environment {
+        if !RESERVED_ENV.contains(&key.as_str()) || value.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid supervisor environment entry",
+            ));
+        }
+    }
+    spawn_supervised_process(program, &[], environment, uid, supervised_instance)
+}
+
+fn spawn_supervised_process(
     program: &str,
     args: &[String],
     environment: &[(String, String)],
@@ -942,7 +976,6 @@ pub(crate) fn spawn_supervised_app(
             "launch target has no supervised process group",
         ));
     }
-    let environment = sanitized_app_env(environment)?;
     let current_uid = Uid::effective().as_raw();
     let (gid, account_name, login_name, home, shell) = if uid != current_uid {
         let user = User::from_uid(Uid::from_raw(uid))
@@ -996,7 +1029,7 @@ pub(crate) fn spawn_supervised_app(
             "XDG_RUNTIME_DIR",
             runtime_root.to_string_lossy().into_owned(),
         )
-        .envs(environment)
+        .envs(environment.iter().cloned())
         .current_dir(if home.is_dir() {
             home.clone()
         } else {
@@ -1223,6 +1256,7 @@ mod tests {
         let mut worker = Worker {
             launch: DomainHostLaunch {
                 executable: script,
+                settings_entry: None,
                 display_min: 63_000,
                 display_max: 63_010,
                 attach_timeout: Duration::from_millis(200),

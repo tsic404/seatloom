@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::ops_access::ControlRoleDeclaration;
+
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,9 @@ pub struct DeploymentConfig {
     /// deployment value, not an application ABI, and is re-read at
     /// submission/PAM handoff instead of trusting the startup CLI.
     pub user_session_entry: PathBuf,
+    /// Fixed Settings entry the daemon launches for an explicit session
+    /// dispatch. Absent keeps the Settings role and entry closed.
+    pub settings_entry: Option<PathBuf>,
     /// Release-owned executable path for the managed LUWE domain host.
     pub domain_host_executable: PathBuf,
     /// Inclusive X11 display-number range allocated to managed domain hosts.
@@ -86,6 +91,8 @@ pub struct DeploymentConfig {
     pub avatar_max_bytes: u64,
     pub avatar_max_pixels: u64,
     pub release_tier: String,
+    /// Release-declared operations roles allowed to read C-111 snapshots.
+    pub control_roles: Vec<ControlRoleDeclaration>,
     pub seats: Vec<DeploymentSeat>,
 }
 
@@ -273,6 +280,7 @@ impl DeploymentConfig {
             "domain_host_executable",
             "managed LUWE domain host executable path",
         )?;
+        let settings_entry = optional_path("settings_entry", "managed Settings fixed entry path")?;
         let domain_host_display_min =
             positive_u32("domain_host_display_min", "domain host X11 display minimum")?;
         let domain_host_display_max =
@@ -374,6 +382,33 @@ impl DeploymentConfig {
         let avatar_max_bytes = positive_u64("avatar_max_bytes", "avatar maximum bytes")?;
         let avatar_max_pixels = positive_u64("avatar_max_pixels", "avatar maximum pixels")?;
         let release_tier = string("release_tier", "release tier")?;
+        let control_roles = match object.get("control_roles") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => {
+                let entries = value.as_array().ok_or_else(|| {
+                    DeploymentError::Invalid("control_roles must be an array".to_string())
+                })?;
+                let mut roles = Vec::with_capacity(entries.len());
+                let mut seen = std::collections::BTreeSet::new();
+                for entry in entries {
+                    let declaration: ControlRoleDeclaration = serde_json::from_value(entry.clone())
+                        .map_err(|err| {
+                            DeploymentError::Invalid(format!(
+                                "control_roles entry is invalid: {err}"
+                            ))
+                        })?;
+                    declaration.validate().map_err(DeploymentError::Invalid)?;
+                    if !seen.insert(declaration.role.clone()) {
+                        return Err(DeploymentError::Invalid(format!(
+                            "duplicate control role {}",
+                            declaration.role
+                        )));
+                    }
+                    roles.push(declaration);
+                }
+                roles
+            }
+        };
 
         let seats_value = require("seats", "deployment seat assignments")?;
         let seats_array = seats_value
@@ -433,6 +468,7 @@ impl DeploymentConfig {
             anchor_executable,
             anchor_entry,
             user_session_entry,
+            settings_entry,
             domain_host_executable,
             domain_host_display_min,
             domain_host_display_max,
@@ -458,6 +494,7 @@ impl DeploymentConfig {
             avatar_max_bytes,
             avatar_max_pixels,
             release_tier,
+            control_roles,
             seats,
         })
     }

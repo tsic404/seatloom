@@ -12,7 +12,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -28,6 +28,7 @@ use crate::control::{self, ControlResponse, SeatRecord, SeatStatusItem, SeatTarg
 use crate::display_manager::{
     DisplayCommandQueue, DisplayManager, DisplayManagerConfig, DisplayOutput,
 };
+use crate::ops_access::{is_operations_role, ControlRoleProof, DenyAllRoles, RoleCheck};
 use crate::proc::ProcVerifier;
 use crate::render_plane::{RenderDeviceProvider, SystemRenderDeviceProvider};
 use crate::server::{self, DaemonConfig, DaemonHandle, TrustedInputQueue};
@@ -273,7 +274,8 @@ impl SeatRuntime {
                 );
             }
         }
-        let handle = server::start_with_engine_producer_only(
+        let system_seat = spec.name.clone();
+        let handle = server::start_with_engine_producer_only_named(
             DaemonConfig {
                 producer_socket,
                 control_socket,
@@ -286,6 +288,7 @@ impl SeatRuntime {
             vt_proof.clone(),
             domain_host_launch,
             render_plane.clone(),
+            Some(system_seat),
         )?;
         let engine = handle.engine();
         let authority = handle.revocation_authority();
@@ -320,12 +323,18 @@ impl SeatRuntime {
                 if auto_poll {
                     let worker = manager.clone();
                     let worker_shutdown = shutdown.clone();
+                    let render_sink = handle.device_input();
+                    let render_plane_for_poll = render_plane.clone();
                     display_thread = Some(
                         thread::Builder::new()
                             .name(format!("seatloom-display-{}", spec.seat_id))
                             .spawn(move || {
                                 while !worker_shutdown.load(Ordering::SeqCst) {
                                     worker.lock().expect("display manager").poll();
+                                    sync_render_availability(
+                                        &render_sink,
+                                        render_plane_for_poll.as_ref(),
+                                    );
                                     thread::sleep(Duration::from_millis(50));
                                 }
                             })?,
@@ -433,6 +442,7 @@ impl SeatRuntime {
             target,
             request,
             crate::domain::self_peer(),
+            None,
         )
     }
 
@@ -465,12 +475,22 @@ impl SeatRuntime {
         node: &crate::managed_session::DeviceNode,
         outputs: &[u64],
     ) -> Result<(), String> {
-        self.render_plane
+        let result = self
+            .render_plane
             .as_ref()
             .ok_or_else(|| "managed render plane is not enabled".to_string())?
             .lock()
             .expect("render plane lock")
-            .configure_managed_device(node, outputs)
+            .configure_managed_device(node, outputs);
+        // A display-only managed node still installs the software proof even
+        // when hardware configuration reports NotReady, so the effective path
+        // comes from the plane state rather than from this result.
+        self.sync_render_availability();
+        result
+    }
+
+    pub fn sync_render_availability(&self) {
+        sync_render_availability(&self.handle.device_input(), self.render_plane.as_ref());
     }
 
     pub fn set_input_enabled(&self, enabled: bool) {
@@ -491,6 +511,7 @@ impl SeatRuntime {
         if let Some(manager) = &self.display {
             manager.lock().expect("display manager").poll();
         }
+        self.sync_render_availability();
     }
 
     pub fn stop(&mut self) {
@@ -517,6 +538,7 @@ pub fn isolate_runtime(
         let mut engine = engine.lock().expect("engine lock");
         engine.seal_effects();
         engine.system_mut().quarantine();
+        engine.set_render_available(false);
         for output_id in engine.output_ids() {
             engine.quarantine_output(output_id, seatloom_core::QuarantineReason::StopScanUnproven);
         }
@@ -539,6 +561,19 @@ impl Drop for SeatRuntime {
     }
 }
 
+fn sync_render_availability(
+    sink: &crate::server::DeviceInputSink,
+    render_plane: Option<&Arc<Mutex<crate::render_plane::RenderPlane>>>,
+) {
+    let available = render_plane.is_some_and(|plane| {
+        plane
+            .lock()
+            .expect("render plane lock")
+            .render_path_available()
+    });
+    sink.set_render_available(available);
+}
+
 /// Supervisor state. It deliberately has no shared Engine lock: only map
 /// lookup and routing live here.
 pub struct SeatSupervisor {
@@ -546,6 +581,7 @@ pub struct SeatSupervisor {
     routes: SeatRoutes,
     public_control: PathBuf,
     authority_uid: u32,
+    roles: Arc<dyn ControlRoleProof>,
     shutdown: Arc<AtomicBool>,
     listener_thread: Option<JoinHandle<()>>,
 }
@@ -557,9 +593,14 @@ impl SeatSupervisor {
             routes: Arc::new(Mutex::new(BTreeMap::new())),
             public_control,
             authority_uid,
+            roles: Arc::new(DenyAllRoles),
             shutdown: Arc::new(AtomicBool::new(false)),
             listener_thread: None,
         }
+    }
+
+    pub fn set_control_roles(&mut self, roles: Arc<dyn ControlRoleProof>) {
+        self.roles = roles;
     }
 
     pub fn add(&mut self, runtime: SeatRuntime) {
@@ -599,26 +640,56 @@ impl SeatSupervisor {
         let _ = std::fs::remove_file(&self.public_control);
         let listener = UnixListener::bind(&self.public_control)?;
         listener.set_nonblocking(true)?;
-        std::fs::set_permissions(&self.public_control, std::fs::Permissions::from_mode(0o600))?;
+        // Callers are authenticated by the control-role proof and kernel peer
+        // credentials; the socket mode itself must allow a declared
+        // non-privileged role running under a different UID to connect.
+        std::fs::set_permissions(&self.public_control, std::fs::Permissions::from_mode(0o666))?;
         let seats = self.routes.clone();
         let shutdown = self.shutdown.clone();
         let authority_uid = self.authority_uid;
+        let roles = self.roles.clone();
         self.listener_thread = Some(
             thread::Builder::new()
                 .name("seatloom-supervisor-control".to_string())
                 .spawn(move || {
+                    let active = Arc::new(AtomicUsize::new(0));
                     while !shutdown.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _)) => {
+                                let Some(slot) =
+                                    control::ControlConnectionSlot::acquire(active.clone())
+                                else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                if stream
+                                    .set_read_timeout(Some(control::SUPERVISOR_FRAME_TIMEOUT))
+                                    .is_err()
+                                    || stream
+                                        .set_write_timeout(Some(control::SUPERVISOR_FRAME_TIMEOUT))
+                                        .is_err()
+                                {
+                                    drop(slot);
+                                    continue;
+                                }
                                 let seats = seats.clone();
-                                thread::spawn(move || {
-                                    let _ = serve_control_client(stream, &seats, authority_uid);
-                                });
+                                let roles = roles.clone();
+                                let _ = thread::Builder::new()
+                                    .name("seatloom-public-control-client".to_string())
+                                    .spawn(move || {
+                                        let _slot = slot;
+                                        let _ = serve_control_client(
+                                            stream,
+                                            &seats,
+                                            authority_uid,
+                                            roles.as_ref(),
+                                        );
+                                    });
                             }
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(20));
                             }
-                            Err(_) => break,
+                            Err(_) => thread::sleep(Duration::from_millis(20)),
                         }
                     }
                 })?,
@@ -629,7 +700,13 @@ impl SeatSupervisor {
     /// Route one control frame in-process. The public listener authenticates
     /// the original peer once; no second internal socket exists to bypass it.
     pub fn route_control(&self, value: serde_json::Value) -> ControlResponse {
-        route_value(&self.routes, value, crate::domain::self_peer())
+        route_value(
+            &self.routes,
+            value,
+            crate::domain::self_peer(),
+            self.authority_uid,
+            self.roles.as_ref(),
+        )
     }
 
     pub fn stop(&mut self) {
@@ -656,14 +733,57 @@ fn unavailable() -> ControlResponse {
     }
 }
 
-fn route_value(seats: &SeatRoutes, value: serde_json::Value, peer: ControlPeer) -> ControlResponse {
+fn route_value(
+    seats: &SeatRoutes,
+    value: serde_json::Value,
+    peer: ControlPeer,
+    authority_uid: u32,
+    roles: &dyn ControlRoleProof,
+) -> ControlResponse {
+    let unauthorized = || ControlResponse::Err {
+        error: "unauthorized".to_string(),
+    };
     match control::parse_supervisor_request(value) {
         Err(()) => unavailable(),
-        Ok(control::SupervisorRequest::SeatStatusBatch(items)) => batch_status(seats, &items),
+        Ok(control::SupervisorRequest::SeatStatusBatch(items)) => {
+            if peer.uid != authority_uid {
+                return unauthorized();
+            }
+            batch_status(seats, &items)
+        }
         Ok(control::SupervisorRequest::Untargeted(request)) => {
-            dispatch_untargeted(seats, request, peer)
+            if is_snapshot_request(&request) {
+                let role = match roles.verify(&peer) {
+                    RoleCheck::Allowed(role) if is_operations_role(Some(role.as_str())) => role,
+                    RoleCheck::Unavailable(stage) => {
+                        return server::unavailable_authority_response(&request, &stage)
+                    }
+                    _ => return unauthorized(),
+                };
+                return dispatch_untargeted(seats, request, peer, Some(role.as_str()));
+            }
+            if peer.uid != authority_uid {
+                return unauthorized();
+            }
+            dispatch_untargeted(seats, request, peer, None)
         }
         Ok(control::SupervisorRequest::Targeted { target, request }) => {
+            let role = if is_snapshot_request(&request) {
+                match roles.verify(&peer) {
+                    RoleCheck::Allowed(role) if is_operations_role(Some(role.as_str())) => {
+                        Some(role)
+                    }
+                    RoleCheck::Unavailable(stage) => {
+                        return server::unavailable_authority_response(&request, &stage)
+                    }
+                    _ => return unauthorized(),
+                }
+            } else {
+                if peer.uid != authority_uid {
+                    return unauthorized();
+                }
+                None
+            };
             let target_runtime = seats
                 .lock()
                 .expect("seat routes")
@@ -672,24 +792,71 @@ fn route_value(seats: &SeatRoutes, value: serde_json::Value, peer: ControlPeer) 
             let Some((engine, handle, flags)) = target_runtime else {
                 return unavailable();
             };
-            dispatch_targeted(&handle, &engine, &flags, target, request, peer)
+            dispatch_targeted(
+                &handle,
+                &engine,
+                &flags,
+                target,
+                request,
+                peer,
+                role.as_deref(),
+            )
         }
     }
+}
+
+fn is_snapshot_request(request: &crate::control::ControlRequest) -> bool {
+    matches!(
+        request,
+        crate::control::ControlRequest::SupportInfo
+            | crate::control::ControlRequest::GetCapabilitySnapshot
+    )
 }
 
 fn dispatch_untargeted(
     seats: &SeatRoutes,
     request: crate::control::ControlRequest,
     peer: ControlPeer,
+    ops_role: Option<&str>,
 ) -> ControlResponse {
     match request {
         crate::control::ControlRequest::SeatStatus => legacy_seat_status(seats),
         crate::control::ControlRequest::SupportInfo
-        | crate::control::ControlRequest::EnableTier { .. }
+        | crate::control::ControlRequest::GetCapabilitySnapshot => {
+            if !is_operations_role(ops_role) {
+                return ControlResponse::Err {
+                    error: "unauthorized".to_string(),
+                };
+            }
+            let Some((primary, snapshot)) = aggregate_snapshot_sources(seats) else {
+                return match request {
+                    crate::control::ControlRequest::SupportInfo => ControlResponse::Support {
+                        json: crate::support_info::zero_seat_report(),
+                    },
+                    _ => ControlResponse::CapabilitySnapshot {
+                        json: crate::support_info::zero_seat_snapshot_json(),
+                    },
+                };
+            };
+            match request {
+                crate::control::ControlRequest::SupportInfo => {
+                    let engine = primary.lock().expect("engine lock");
+                    ControlResponse::Support {
+                        json: crate::support_info::runtime_report_with_snapshot(&engine, snapshot),
+                    }
+                }
+                _ => ControlResponse::CapabilitySnapshot {
+                    json: crate::support_info::capability_snapshot_json_from(&snapshot),
+                },
+            }
+        }
+        crate::control::ControlRequest::EnableTier { .. }
         | crate::control::ControlRequest::TraceDump => {
             let target = seats.lock().expect("seat routes").values().next().cloned();
             match target {
-                Some((_, handle, _)) => handle.control_request_with_peer(request, peer),
+                Some((_, handle, _)) => {
+                    handle.control_request_with_peer_role(request, peer, ops_role)
+                }
                 None => unavailable(),
             }
         }
@@ -712,6 +879,40 @@ fn dispatch_untargeted(
         }
         _ => unavailable(),
     }
+}
+
+fn aggregate_snapshot_sources(
+    seats: &SeatRoutes,
+) -> Option<(
+    Arc<Mutex<Engine>>,
+    seatloom_core::support::CapabilitySnapshot,
+)> {
+    let routes: Vec<_> = seats
+        .lock()
+        .expect("seat routes")
+        .iter()
+        .map(|(id, (engine, handle, _))| (*id, engine.clone(), handle.clone()))
+        .collect();
+    let (_, primary, _) = routes.first()?.clone();
+    let mut sources = Vec::with_capacity(routes.len());
+    let mut backend_index_offset = 0;
+    for (_, engine, handle) in &routes {
+        let engine = engine.lock().expect("engine lock");
+        let plane = handle.render_plane();
+        let plane = plane
+            .as_ref()
+            .map(|plane| plane.lock().expect("render plane lock"));
+        let source = crate::support_info::snapshot_source(
+            &engine,
+            plane.as_deref(),
+            handle.system_seat(),
+            backend_index_offset,
+        );
+        backend_index_offset += source.backend_count();
+        sources.push(source);
+    }
+    let snapshot = crate::support_info::aggregate_snapshot(sources);
+    Some((primary, snapshot))
 }
 
 fn legacy_seat_status(seats: &SeatRoutes) -> ControlResponse {
@@ -803,6 +1004,7 @@ fn dispatch_targeted(
     target: SeatTarget,
     request: crate::control::ControlRequest,
     peer: ControlPeer,
+    ops_role: Option<&str>,
 ) -> ControlResponse {
     {
         let engine = engine.lock().expect("engine lock");
@@ -824,20 +1026,21 @@ fn dispatch_targeted(
     if flags.quarantined.load(Ordering::SeqCst) {
         return unavailable();
     }
-    handle.control_request_targeted_with_peer(target, request, peer)
+    handle.control_request_targeted_with_peer_role(target, request, peer, ops_role)
 }
 
 fn serve_control_client(
     mut stream: UnixStream,
     seats: &SeatRoutes,
     authority_uid: u32,
+    roles: &dyn ControlRoleProof,
 ) -> io::Result<()> {
     let peer = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
         .ok()
         .and_then(|credentials| {
             let uid = credentials.uid();
             let pid = credentials.pid() as u32;
-            if uid != authority_uid || pid == 0 {
+            if pid == 0 {
                 return None;
             }
             Some(ControlPeer {
@@ -856,7 +1059,9 @@ fn serve_control_client(
         return Ok(());
     };
     loop {
-        let Some(body) = control::read_frame(&mut stream)? else {
+        let mut reader =
+            control::DeadlineReader::new(&mut stream, control::SUPERVISOR_FRAME_TIMEOUT);
+        let Some(body) = control::read_frame(&mut reader)? else {
             return Ok(());
         };
         let value: serde_json::Value = match serde_json::from_slice(&body) {
@@ -871,7 +1076,7 @@ fn serve_control_client(
                 continue;
             }
         };
-        let response = route_value(seats, value, peer);
+        let response = route_value(seats, value, peer, authority_uid, roles);
         control::write_frame(
             &mut stream,
             &serde_json::to_vec(&response)
@@ -942,6 +1147,7 @@ pub(crate) mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
+    use std::time::Instant;
 
     use seatloom_core::auth::{AuthPermit, PendingAuthentication};
     use seatloom_core::{
@@ -2372,6 +2578,68 @@ pub(crate) mod tests {
         let response: ControlResponse = serde_json::from_slice(&body).unwrap();
         assert!(matches!(response, ControlResponse::Seats { seats } if seats.len() == 1));
         allowed.stop();
+    }
+
+    #[test]
+    fn public_control_bounds_connections_and_recovers_idle_waiters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let (backend, _) = stub_backend();
+        let mut supervisor = SeatSupervisor::new(dir.path().join("bounded.sock"), uid);
+        supervisor.add(start_runtime(
+            dir.path(),
+            1,
+            "seat-a",
+            backend,
+            false,
+            false,
+        ));
+        supervisor.start_public_control().expect("listener");
+        let socket = dir.path().join("bounded.sock");
+
+        let mut idle = Vec::new();
+        for _ in 0..control::MAX_SUPERVISOR_CONNECTIONS {
+            idle.push(UnixStream::connect(&socket).expect("idle connect"));
+        }
+        let mut over_limit = UnixStream::connect(&socket).expect("over-limit connect");
+        over_limit
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        let mut byte = [0u8; 1];
+        let read = std::io::Read::read(&mut over_limit, &mut byte);
+        assert!(
+            matches!(read, Ok(0)),
+            "over-limit connection was not closed promptly: {read:?}"
+        );
+
+        std::thread::sleep(control::SUPERVISOR_FRAME_TIMEOUT + Duration::from_millis(400));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let request = serde_json::to_vec(&serde_json::json!({"op": "seat_status"})).unwrap();
+        loop {
+            let mut stream = UnixStream::connect(&socket).expect("legitimate connect");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("read timeout");
+            if control::write_frame(&mut stream, &request).is_ok() {
+                if let Ok(Some(body)) = control::read_frame(&mut stream) {
+                    let response: ControlResponse = serde_json::from_slice(&body).unwrap();
+                    match response {
+                        ControlResponse::Seats { seats } => {
+                            assert_eq!(seats.len(), 1);
+                            break;
+                        }
+                        other => panic!("expected seat list, got {other:?}"),
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bounded control did not reclaim idle connections"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(idle);
+        supervisor.stop();
     }
 
     fn targeted_effect_requests() -> Vec<crate::control::ControlRequest> {

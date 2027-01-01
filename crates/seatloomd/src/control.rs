@@ -1,10 +1,19 @@
 use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use seatloom_domain_host::{
     Endpoint, HostGeneration, HostWindowFact, LaunchId, LaunchRequest, LaunchSlot,
     PresentationCommit, SessionBinding, X07,
+};
+
+use crate::host_render::{
+    CapabilitySnapshotWire, DeviceLossWire, FrameDescriptorWire, HostWindowStateReportWire,
+    SettingsRequestWire,
 };
 
 /// Control-plane requests are local, length-prefixed JSON on a protected
@@ -44,6 +53,8 @@ pub enum ControlRequest {
     /// Product support entry: announced tiers, closed tiers with unlift
     /// conditions, per-output paths and refusal counters.
     SupportInfo,
+    /// Operations readback of the current managed capability projection.
+    GetCapabilitySnapshot,
     SeatLock {
         trusted_coverage_proven: bool,
         stop_scan_proven: bool,
@@ -150,6 +161,50 @@ pub enum ControlRequest {
     },
     ReportWindowFact {
         fact: HostWindowFact,
+    },
+    /// Current host reports the window state it observed for a dispatched
+    /// launch; the host ledger validates the window fact identity itself.
+    ReportHostWindowState {
+        report: HostWindowStateReportWire,
+    },
+    /// System probe publishes the internal render capability snapshot for a
+    /// domain; the host projects the effective capability, not the raw probe.
+    PublishCapabilitySnapshot {
+        domain: u64,
+        snapshot: CapabilitySnapshotWire,
+    },
+    SubmitHostFrame {
+        domain: u64,
+        host_generation: HostGeneration,
+        descriptor: FrameDescriptorWire,
+        expected_fd_generation: u64,
+    },
+    CompleteHostFrame {
+        domain: u64,
+        host_generation: HostGeneration,
+    },
+    HostDeviceLost {
+        domain: u64,
+        host_generation: HostGeneration,
+        loss: DeviceLossWire,
+    },
+    HostBeginDeviceRecovery {
+        domain: u64,
+        host_generation: HostGeneration,
+    },
+    /// Restricted Settings entry: only the login's supervised Settings
+    /// process can pass the host ledger's role check for this request.
+    SettingsRequest {
+        request: SettingsRequestWire,
+    },
+    /// The login's session explicitly dispatches the fixed Settings entry.
+    /// The daemon launches it in the session's supervised process group and
+    /// binds the real process identity as the single Settings role.
+    OpenSettingsEntry {
+        session_instance: u64,
+        login_instance: u64,
+        login_generation: u32,
+        domain: u64,
     },
     DomainRendererLost {
         domain: u64,
@@ -278,6 +333,9 @@ pub enum ControlResponse {
     Support {
         json: String,
     },
+    CapabilitySnapshot {
+        json: String,
+    },
     Tier {
         wire: String,
         announced: bool,
@@ -325,7 +383,61 @@ pub struct TrustedInputEvent {
     pub phase: String,
 }
 
-const MAX_FRAME: usize = 64 * 1024;
+// Settings policy and effect package payloads travel as hex inside JSON; the
+// design caps them at 128 KiB and 256 KiB, so the envelope needs more than the
+// old 64 KiB frame limit.
+const MAX_FRAME: usize = 1024 * 1024;
+pub(crate) const MAX_SUPERVISOR_CONNECTIONS: usize = 16;
+pub(crate) const SUPERVISOR_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) struct ControlConnectionSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl ControlConnectionSlot {
+    pub(crate) fn acquire(active: Arc<AtomicUsize>) -> Option<Self> {
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_SUPERVISOR_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            None
+        } else {
+            Some(Self { active })
+        }
+    }
+}
+
+impl Drop for ControlConnectionSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct DeadlineReader<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineReader<'a> {
+    pub(crate) fn new(stream: &'a mut UnixStream, timeout: Duration) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + timeout,
+        }
+    }
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "supervisor control read deadline",
+            ));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
 
 /// Read one length-prefixed JSON frame. `Ok(None)` means the peer closed the
 /// stream between frames.

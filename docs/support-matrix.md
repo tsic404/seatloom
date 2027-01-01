@@ -24,8 +24,9 @@ Status vocabulary:
 |---|---|---|---|
 | `buffer.v1` | announced | C-90, C-91, C-100 | Stage 0 protocol contract fixtures, daemon/SDK tests, example producer end to end |
 | `input.v1` | announced while effective | C-85–C-89 | Authorized input routing tests (producer delivery and trusted challenge); withdrawn from the announced set when no input device opened |
+| `render.v1` | announced while effective | C-R10-B, C-PD3-PD6 | Managed render control plane with the TSI-5673 software Worker proof and a validated device profile row; headless deployments without a managed render path announce `buffer.v1` alone. Hardware GL/GLES/Vulkan stay closed |
 
-`buffer.v1` is the only public presentation capability. A third-party producer
+`buffer.v1` is the baseline public presentation capability. A third-party producer
 needs nothing else to connect, import a buffer, submit a frame and settle
 `PRESENTED` / `BUFFER_REUSABLE`. `input.v1` is announced only while input
 routing is effective: a deployment that opened no input device announces
@@ -42,6 +43,7 @@ are unaffected. A required `input.v1` that becomes ineffective between
 
 | Tier | Spec status | Evidence | Clause | Unlift condition |
 |---|---|---|---|---|
+| `effect.v1` | frozen | 待证 | C-R10-E, M-R3-EFX, C-R10-P1–P6 | Pass same-version D/U effect evidence (built-in effect execution and package registration on a managed deployment) with Settings read-back |
 | `scene.v1` | candidate | 待证 | C-101–C-106 | Freeze C-101–C-106 and pass the per-tier AC/TC-231/232 contract and hardware evidence for the announced tier |
 | `graph.v1` | candidate | 待证 | C-101–C-106 | Freeze the graph rules and pass AC/TC-233/234 (authorization, budget, fallback) on the announced device combination |
 | `shader.v1` | candidate | 待证 | C-104 | Freeze C-104 and pass AC/TC-234 isolated compile, revocation and budget evidence on the announced backend |
@@ -108,7 +110,7 @@ seatloom-support
 seatloomd --support-info --backend drm --composition-mode full --output primary=4096x2160
 
 # Runtime view of a running daemon (authoritative for announced + effective)
-seatloom-support --control-socket /run/seatloom/runtime/control.sock --json
+seatloom-support --json
 
 # Attempt to enable a closed tier: refused with the unlift condition
 seatloom-support --tier refresh.120

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use seatloom_core::{Clock, OutputConfig, SystemClock, WireMessage};
+use seatloom_core::{Clock, OutputConfig, SystemClock, WireMessage, FOURCC_AR24, SYNC_TYPE_FILE};
 use seatloom_protocol::{BufferDescriptor, Message, Reason, SubmitBuffer};
 
 use crate::frame_scheduling::{
@@ -22,7 +22,11 @@ use crate::frame_scheduling::{
 use crate::gpu_workers::{
     ApiPreference, ApiProof, DeviceGrant, DomainId, FormatSupport, GpuId, GpuPool, OutputId,
     ProbeOutcome, ProbeResult, ProbeToken, RenderApi, RenderNode, SeatId, TargetRequirement,
-    TargetSelection,
+    TargetSelection, WorkerState,
+};
+use crate::host_render::{
+    BackendFamilyWire, CandidateCapabilitiesWire, CapabilityStateWire, CapabilityValueWire,
+    FormatSupportWire, SyncSupportWire, SystemCandidateWire,
 };
 use crate::managed_session::DeviceNode;
 
@@ -215,6 +219,31 @@ struct PendingFrame {
     path: PresentationPath,
 }
 
+struct SoftwareAttempt {
+    worker_generation: u64,
+    proof: Option<ApiProof>,
+}
+
+/// One current render candidate for the operations capability snapshot.
+/// Unlike the Host projection this includes unknown and unsupported
+/// candidates so their failure stage can be inspected.
+pub struct RenderSnapshotCandidate {
+    pub kind: &'static str,
+    pub domain_ownership: &'static str,
+    pub domain_count: u64,
+    pub generation: u64,
+    pub gpu_generation: Option<u64>,
+    pub topology_generation: Option<u64>,
+    pub worker_generation: Option<u64>,
+    pub api: RenderApi,
+    pub proof: Option<ApiProof>,
+    pub worker_state: Option<WorkerState>,
+    pub profile_count: u64,
+    pub profile_selected: Option<String>,
+    pub profile_source: Option<&'static str>,
+    pub outputs: Vec<OutputId>,
+}
+
 pub struct RenderPlane {
     provider: Arc<dyn RenderDeviceProvider>,
     pool: GpuPool,
@@ -230,7 +259,9 @@ pub struct RenderPlane {
     profile_rejections: BTreeMap<GpuId, String>,
     logged_domains: BTreeMap<DomainId, SeatId>,
     software: Option<ApiProof>,
+    software_attempt: Option<SoftwareAttempt>,
     software_worker_generation: Option<u64>,
+    software_selected_profiles: BTreeMap<DomainId, ProfileKey>,
     pending: BTreeMap<(u64, u64), PendingFrame>,
     quarantined_outputs: BTreeSet<OutputId>,
     issued_tickets: Vec<u64>,
@@ -276,7 +307,9 @@ impl RenderPlane {
             profile_rejections: BTreeMap::new(),
             logged_domains: BTreeMap::new(),
             software: None,
+            software_attempt: None,
             software_worker_generation: None,
+            software_selected_profiles: BTreeMap::new(),
             pending: BTreeMap::new(),
             quarantined_outputs: BTreeSet::new(),
             issued_tickets: Vec::new(),
@@ -316,6 +349,14 @@ impl RenderPlane {
             format: format!("{:08x}:{}", descriptor.fourcc, descriptor.modifier),
             sync: descriptor.sync_type.to_string(),
         }
+    }
+
+    fn software_profile_id(key: &ProfileKey) -> String {
+        format!(
+            "software-profile-{}-{}",
+            key.format.replace(':', "-"),
+            key.sync
+        )
     }
 
     /// Register the real managed device grant and start a worker probe. The
@@ -366,6 +407,7 @@ impl RenderPlane {
     }
 
     fn probe_software(&mut self) {
+        self.software_selected_profiles.clear();
         let Some(device) = self
             .device_nodes
             .values()
@@ -384,6 +426,10 @@ impl RenderPlane {
         outputs.sort_unstable();
         outputs.dedup();
         let worker_generation = self.pool.allocate_software_generation();
+        self.software_attempt = Some(SoftwareAttempt {
+            worker_generation,
+            proof: None,
+        });
         let topology_generation = self.pool.topology_generation();
         let request = SoftwareProbeRequest {
             worker_generation,
@@ -395,6 +441,10 @@ impl RenderPlane {
         let Some(mut evidence) = self.provider.probe_software(&request) else {
             return;
         };
+        self.software_attempt = Some(SoftwareAttempt {
+            worker_generation,
+            proof: evidence.result.software.clone(),
+        });
         evidence.profiles.retain(|row| {
             row.profile.key.gpu == 0 && row.profile.key.api == RenderApi::Software.label()
         });
@@ -477,7 +527,9 @@ impl RenderPlane {
 
     fn clear_software(&mut self) {
         self.software = None;
+        self.software_attempt = None;
         self.software_worker_generation = None;
+        self.software_selected_profiles.clear();
         for domain in self.logged_domains.keys().copied().collect::<Vec<_>>() {
             self.pool.clear_software_evidence(domain);
         }
@@ -495,7 +547,9 @@ impl RenderPlane {
             self.queue.revoke(*domain, worker_generation, 0);
         }
         self.software = None;
+        self.software_attempt = None;
         self.software_worker_generation = None;
+        self.software_selected_profiles.clear();
         self.profiles.remove_gpu(0);
         self.profile_rejections.remove(&0);
         Some((worker_generation, affected))
@@ -635,6 +689,7 @@ impl RenderPlane {
         self.queue.revoke(domain, worker_generation, gpu_generation);
         self.pool.revoke_domain(domain);
         self.logged_domains.remove(&domain);
+        self.software_selected_profiles.remove(&domain);
     }
 
     pub fn reset_gpus(&mut self) {
@@ -955,6 +1010,9 @@ impl RenderPlane {
                 path,
             },
         );
+        if software {
+            self.software_selected_profiles.insert(domain, key);
+        }
         self.admitted_count += 1;
         Ok(())
     }
@@ -1445,6 +1503,10 @@ impl RenderPlane {
         self.outputs.keys().copied().collect()
     }
 
+    pub fn output_reachable(&self, output_id: OutputId) -> bool {
+        !self.quarantined_outputs.contains(&output_id)
+    }
+
     pub fn profile_count(&self) -> usize {
         self.profiles.len()
     }
@@ -1459,6 +1521,211 @@ impl RenderPlane {
 
     pub fn software_proof(&self) -> Option<&ApiProof> {
         self.software.as_ref()
+    }
+
+    pub fn logged_domains(&self) -> Vec<DomainId> {
+        self.logged_domains.keys().copied().collect()
+    }
+
+    pub fn capability_revision(&self) -> u64 {
+        self.pool.capability_revision()
+    }
+
+    pub fn topology_generation(&self) -> u64 {
+        self.pool.topology_generation()
+    }
+
+    /// Stable capability projection for one Domain and output. Only proven
+    /// Workers with a matching validated profile row become candidates; a
+    /// missing path is represented by the candidate being absent so Host
+    /// selection disables rendering instead of trusting stale capability.
+    pub fn render_host_candidates(
+        &self,
+        domain: DomainId,
+        output_id: OutputId,
+    ) -> Vec<SystemCandidateWire> {
+        let output_state = if self.quarantined_outputs.contains(&output_id) {
+            CapabilityStateWire::Unsupported
+        } else {
+            CapabilityStateWire::Verified
+        };
+        let mut candidates = Vec::new();
+        if let (Some(proof), Some(worker_generation)) = (
+            self.software.as_ref(),
+            self.software_worker_generation(domain),
+        ) {
+            if let Some(profile) = host_profile(&self.profiles, 0, "software") {
+                candidates.push(host_candidate(
+                    domain,
+                    output_state,
+                    1,
+                    BackendFamilyWire::CpuSoftware,
+                    proof,
+                    profile,
+                    worker_generation,
+                    "software",
+                ));
+            }
+        }
+        for (gpu, worker_generation) in self.ready_worker_generations() {
+            let Some(worker) = self.pool.worker(worker_generation) else {
+                continue;
+            };
+            if worker.state != WorkerState::Ready {
+                continue;
+            }
+            for (index, proof) in worker.result.proofs.iter().enumerate() {
+                if proof.api == RenderApi::Software {
+                    continue;
+                }
+                let Some(profile) = host_profile(&self.profiles, gpu, proof.api.label()) else {
+                    continue;
+                };
+                candidates.push(host_candidate(
+                    domain,
+                    output_state,
+                    1000 + gpu * 10 + index as u64,
+                    backend_family(proof.api),
+                    proof,
+                    profile,
+                    worker_generation,
+                    &format!("gpu:{gpu}"),
+                ));
+            }
+        }
+        candidates
+    }
+
+    /// A render path is effective only when a proven Worker is bound to a
+    /// validated device profile row, so capability announcement matches the
+    /// path that can actually admit and settle a frame.
+    pub fn render_path_available(&self) -> bool {
+        let software_ready = self.software.is_some()
+            && self.software_worker_generation.is_some()
+            && self
+                .profiles
+                .iter()
+                .any(|profile| profile.key.gpu == 0 && profile.key.api == "software");
+        let hardware_ready = !self.ready_worker_generations().is_empty()
+            && self
+                .profiles
+                .iter()
+                .any(|profile| profile.key.gpu != 0 && profile.key.api != "software");
+        software_ready || hardware_ready
+    }
+
+    pub fn snapshot_candidates(&self) -> Vec<RenderSnapshotCandidate> {
+        let mut candidates = Vec::new();
+        if let Some(attempt) = &self.software_attempt {
+            let profile_count = self
+                .profiles
+                .iter()
+                .filter(|profile| profile.key.gpu == 0 && profile.key.api == "software")
+                .count() as u64;
+            let profile_count = if self.software.is_some() {
+                profile_count
+            } else {
+                0
+            };
+            let source = if profile_count > 0 {
+                Some("package-profile")
+            } else if attempt.proof.is_some() {
+                Some("runtime-probe")
+            } else {
+                None
+            };
+            for domain in self.logged_domains.keys().copied() {
+                let worker_generation = self
+                    .pool
+                    .software_worker_generation(domain)
+                    .or(Some(attempt.worker_generation));
+                let selected = if profile_count > 0 {
+                    self.software_selected_profiles
+                        .get(&domain)
+                        .filter(|key| self.profiles.iter().any(|profile| &profile.key == *key))
+                        .map(Self::software_profile_id)
+                } else {
+                    None
+                };
+                candidates.push(RenderSnapshotCandidate {
+                    kind: "software",
+                    domain_ownership: "per_domain",
+                    domain_count: 1,
+                    generation: attempt.worker_generation,
+                    gpu_generation: None,
+                    topology_generation: None,
+                    worker_generation,
+                    api: RenderApi::Software,
+                    proof: attempt.proof.clone(),
+                    worker_state: None,
+                    profile_count,
+                    profile_selected: selected,
+                    profile_source: source,
+                    outputs: self.outputs.keys().copied().collect(),
+                });
+            }
+        }
+        for hardware in self.pool.hardware_candidates() {
+            let generation = hardware
+                .worker_generation
+                .or(hardware.gpu_generation)
+                .unwrap_or(1);
+            if hardware.proofs.is_empty() {
+                let profile_count = self
+                    .profiles
+                    .iter()
+                    .filter(|profile| {
+                        profile.key.gpu == hardware.gpu && profile.key.api != "software"
+                    })
+                    .count() as u64;
+                candidates.push(RenderSnapshotCandidate {
+                    kind: "gpu",
+                    domain_ownership: "system",
+                    domain_count: self.logged_domains.len() as u64,
+                    generation,
+                    gpu_generation: hardware.gpu_generation,
+                    topology_generation: Some(self.pool.topology_generation()),
+                    worker_generation: hardware.worker_generation,
+                    api: RenderApi::Vulkan,
+                    proof: None,
+                    worker_state: hardware.worker_state,
+                    profile_count,
+                    profile_selected: None,
+                    profile_source: (profile_count > 0).then_some("package-profile"),
+                    outputs: hardware.outputs.clone(),
+                });
+                continue;
+            }
+            for proof in &hardware.proofs {
+                if proof.api == RenderApi::Software {
+                    continue;
+                }
+                let profile_count = self
+                    .profiles
+                    .iter()
+                    .filter(|profile| {
+                        profile.key.gpu == hardware.gpu && profile.key.api == proof.api.label()
+                    })
+                    .count() as u64;
+                candidates.push(RenderSnapshotCandidate {
+                    kind: "gpu",
+                    domain_ownership: "system",
+                    domain_count: self.logged_domains.len() as u64,
+                    generation,
+                    gpu_generation: hardware.gpu_generation,
+                    topology_generation: Some(self.pool.topology_generation()),
+                    worker_generation: hardware.worker_generation,
+                    api: proof.api,
+                    proof: Some(proof.clone()),
+                    worker_state: hardware.worker_state,
+                    profile_count,
+                    profile_selected: None,
+                    profile_source: (profile_count > 0).then_some("package-profile"),
+                    outputs: hardware.outputs.clone(),
+                });
+            }
+        }
+        candidates
     }
 
     #[cfg(test)]
@@ -1477,6 +1744,147 @@ impl RenderPlane {
             max_height: 4096,
             effects: Vec::new(),
         }
+    }
+}
+
+fn backend_family(api: RenderApi) -> BackendFamilyWire {
+    match api {
+        RenderApi::Vulkan => BackendFamilyWire::Vulkan,
+        RenderApi::Gl => BackendFamilyWire::OpenGl,
+        RenderApi::Gles => BackendFamilyWire::OpenGlEs,
+        RenderApi::Software => BackendFamilyWire::CpuSoftware,
+    }
+}
+
+/// Pick the validated profile row for the format Host negotiates. Host
+/// requires rgba8/linear with an explicit fence, which corresponds to the
+/// AR24 linear proof format and file sync type; a row for another format
+/// cannot admit the advertised capability.
+fn host_profile<'a>(
+    profiles: &'a DeviceProfileTable,
+    gpu: GpuId,
+    api: &str,
+) -> Option<&'a DeviceProfile> {
+    let format = format!("{:08x}:0", FOURCC_AR24);
+    profiles.iter().find(|profile| {
+        profile.key.gpu == gpu
+            && profile.key.api == api
+            && profile.key.format == format
+            && profile.key.sync == SYNC_TYPE_FILE.to_string()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_candidate(
+    domain: DomainId,
+    output_state: CapabilityStateWire,
+    capability_id: u64,
+    api: BackendFamilyWire,
+    proof: &ApiProof,
+    profile: &DeviceProfile,
+    worker_generation: u64,
+    device: &str,
+) -> SystemCandidateWire {
+    let handoff_proven = proof.fence_proven && proof.acquire_proven && proof.release_proven;
+    let io_state = if handoff_proven {
+        CapabilityStateWire::Verified
+    } else {
+        CapabilityStateWire::Unknown
+    };
+    let rgba_proven = proof
+        .formats
+        .iter()
+        .any(|format| format.fourcc == FOURCC_AR24 && format.modifier == 0)
+        && handoff_proven;
+    let formats = if rgba_proven {
+        vec![FormatSupportWire {
+            format: "rgba8".to_string(),
+            modifier: "linear".to_string(),
+            import: io_state,
+            export: io_state,
+        }]
+    } else {
+        Vec::new()
+    };
+    let sync = if proof.sync_types.contains(&SYNC_TYPE_FILE) && handoff_proven {
+        vec![SyncSupportWire {
+            acquire: "explicit".to_string(),
+            release: "explicit".to_string(),
+            state: CapabilityStateWire::Verified,
+        }]
+    } else {
+        Vec::new()
+    };
+    let max_texture_size = if proof.max_width > 0 && proof.max_height > 0 {
+        CapabilityValueWire::Verified {
+            value: [proof.max_width, proof.max_height],
+        }
+    } else {
+        CapabilityValueWire::Unknown
+    };
+    let storage_bytes = u64::from(proof.max_width)
+        .saturating_mul(u64::from(proof.max_height))
+        .saturating_mul(4);
+    SystemCandidateWire {
+        capability_id,
+        api,
+        reachable: true,
+        capabilities: CandidateCapabilitiesWire {
+            queue: CapabilityStateWire::Verified,
+            output_reachable: output_state,
+            formats,
+            sync,
+            color: if rgba_proven {
+                CapabilityStateWire::Verified
+            } else {
+                CapabilityStateWire::Unknown
+            },
+            alpha: if rgba_proven {
+                CapabilityStateWire::Verified
+            } else {
+                CapabilityStateWire::Unknown
+            },
+            max_texture_size,
+            max_inflight: if profile.max_queue_depth > 0 {
+                CapabilityValueWire::Verified {
+                    value: profile.max_queue_depth,
+                }
+            } else {
+                CapabilityValueWire::Unknown
+            },
+            time_budget_ns: if profile.target_ns > 0 {
+                CapabilityValueWire::Verified {
+                    value: profile.target_ns,
+                }
+            } else {
+                CapabilityValueWire::Unknown
+            },
+            storage_budget_bytes: if storage_bytes > 0 {
+                CapabilityValueWire::Verified {
+                    value: storage_bytes,
+                }
+            } else {
+                CapabilityValueWire::Unknown
+            },
+            // The validated profile's verified cost bound is the only
+            // execution ceiling recorded at this layer; Host compares it
+            // against its required execution units.
+            execution_budget: if profile.verified_cost_bound_ns > 0 {
+                CapabilityValueWire::Verified {
+                    value: profile.verified_cost_bound_ns,
+                }
+            } else {
+                CapabilityValueWire::Unknown
+            },
+            effect_nodes: BTreeSet::new(),
+        },
+        failure: None,
+        driver_version: String::new(),
+        device_id: device.to_string(),
+        device_name: device.to_string(),
+        worker_generation,
+        domain_bindings: BTreeSet::from([domain]),
+        probe_stage: None,
     }
 }
 

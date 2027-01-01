@@ -241,6 +241,16 @@ pub struct WorkerRecord {
     pub state: WorkerState,
 }
 
+/// Current hardware device candidate including a failed or sealed Worker.
+pub struct HardwareCandidate {
+    pub gpu: GpuId,
+    pub gpu_generation: Option<u64>,
+    pub worker_generation: Option<u64>,
+    pub worker_state: Option<WorkerState>,
+    pub proofs: Vec<ApiProof>,
+    pub outputs: Vec<OutputId>,
+}
+
 /// Opaque probe handle. A probe exists for a specific Worker generation and
 /// GPU generation; a late completion from an older handle is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -551,6 +561,31 @@ impl GpuPool {
 
     pub fn hardware_worker_count(&self) -> usize {
         self.hardware_worker_generations().len()
+    }
+
+    /// Every granted GPU candidate, including one whose Worker has not proven
+    /// a capability yet. The operations snapshot lists these as unknown or
+    /// unsupported instead of hiding them.
+    pub fn hardware_candidates(&self) -> Vec<HardwareCandidate> {
+        self.gpus
+            .iter()
+            .filter(|(_, record)| record.grant.render_capable)
+            .map(|(gpu, record)| {
+                let worker = record
+                    .current_worker
+                    .and_then(|generation| self.workers.get(&generation));
+                HardwareCandidate {
+                    gpu: *gpu,
+                    gpu_generation: Some(record.gpu_generation),
+                    worker_generation: record.current_worker,
+                    worker_state: worker.map(|worker| worker.state),
+                    proofs: worker
+                        .map(|worker| worker.result.proofs.clone())
+                        .unwrap_or_default(),
+                    outputs: record.grant.outputs.iter().copied().collect(),
+                }
+            })
+            .collect()
     }
 
     pub fn schedulable_gpus(&self) -> BTreeSet<GpuId> {
