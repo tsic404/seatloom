@@ -40,6 +40,10 @@ const STARTUP_RECORD_VERSION: u32 = 1;
 const STARTUP_RECORD_MAGIC: &str = "seatloom-managed-startup-record-v1\n";
 const RUN_DIR: &str = "/run/seatloom";
 const MANAGED_SESSIONS_DIR: &str = "/run/seatloom/managed-sessions";
+const RESCUE_CONSUMED_DIR: &str = "/run/seatloom/rescue-consumed";
+/// CAP_SETUID is the only capability the anchor may hold, solely for the
+/// design-authorized elevated PAM machine-session lifecycle.
+const CAP_SETUID_MASK: u64 = 1 << 7;
 const SYSTEMD_BUS_NAME: &str = "org.freedesktop.systemd1";
 const SYSTEMD_MANAGER_PATH: &str = "/org/freedesktop/systemd1";
 const SYSTEMD_MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
@@ -197,6 +201,8 @@ pub struct TrustedStartupRecord {
     pub seat_probe_generation: u64,
     pub logical_seat_id: u64,
     pub system_seat: String,
+    #[serde(default)]
+    pub vt: Option<u32>,
     pub expected_uid: u32,
     pub unit_instance: String,
     pub template_unit: String,
@@ -236,6 +242,13 @@ impl TrustedStartupRecord {
             return Err(RecordError::Invalid(
                 "record is missing boot, seat or expected UID".to_string(),
             ));
+        }
+        if let Some(vt) = self.vt {
+            if !(1..=63).contains(&vt) {
+                return Err(RecordError::Invalid(
+                    "record seat VT must be between 1 and 63".to_string(),
+                ));
+            }
         }
         if self.template_unit.is_empty()
             || !self.template_unit.ends_with("@.service")
@@ -1097,16 +1110,26 @@ pub struct InitialStateEvidence {
     pub device_shares_settled: bool,
     pub copies_settled: bool,
     pub scanout: ScanoutSettlement,
+    /// Bound independent rescue proof for the obligations that have no other production
+    /// readback source. It never replaces the live unit or Session facts.
+    pub rescue: Option<crate::rescue::EmptyInitialStateProof>,
 }
 
 pub fn no_record_initial_state_proven(evidence: &InitialStateEvidence) -> bool {
-    evidence.live_units.is_empty()
+    let live_clean = evidence.live_units.is_empty()
         && evidence.start_job_quiescent
-        && matches!(evidence.old_session, SessionLookup::Missing)
-        && evidence.control_request_absent == Some(true)
+        && matches!(evidence.old_session, SessionLookup::Missing);
+    let direct = evidence.control_request_absent == Some(true)
         && evidence.device_shares_settled
         && evidence.copies_settled
-        && evidence.scanout == ScanoutSettlement::Stopped
+        && evidence.scanout == ScanoutSettlement::Stopped;
+    let rescue = evidence
+        .rescue
+        .as_ref()
+        .is_some_and(crate::rescue::EmptyInitialStateProof::covers_missing_obligations)
+        && evidence.control_request_absent != Some(false)
+        && evidence.scanout != ScanoutSettlement::SafeReplacement;
+    live_clean && (direct || rescue)
 }
 
 /// Independently supplied current-authority facts for one reconciliation
@@ -1748,6 +1771,8 @@ pub struct EffectiveServiceSettings {
     pub group: String,
     pub dynamic_user: bool,
     pub supplementary_groups: Vec<String>,
+    pub ambient_capabilities: u64,
+    pub capability_bounding_set: u64,
     pub restart: String,
     pub kill_mode: String,
     pub collect_mode: String,
@@ -2003,6 +2028,18 @@ pub fn validate_effective_unit(
             services.supplementary_groups
         ));
     }
+    if services.ambient_capabilities != CAP_SETUID_MASK {
+        return Err(format!(
+            "effective unit {unit} AmbientCapabilities={:#x} must grant only CAP_SETUID ({CAP_SETUID_MASK:#x}) for the anchor PAM lifecycle",
+            services.ambient_capabilities
+        ));
+    }
+    if services.capability_bounding_set != CAP_SETUID_MASK {
+        return Err(format!(
+            "effective unit {unit} CapabilityBoundingSet={:#x} must be limited to CAP_SETUID ({CAP_SETUID_MASK:#x})",
+            services.capability_bounding_set
+        ));
+    }
     if services.restart != "no" {
         return Err(format!(
             "effective unit {unit} has Restart={} instead of no",
@@ -2021,14 +2058,16 @@ pub fn validate_effective_unit(
             services.collect_mode
         ));
     }
-    if !services
-        .inaccessible_paths
-        .iter()
-        .any(|path| path == "/run/seatloom/managed-sessions")
-    {
-        return Err(format!(
-            "effective unit {unit} does not hide /run/seatloom/managed-sessions from the anchor view"
-        ));
+    for hidden in [MANAGED_SESSIONS_DIR, RESCUE_CONSUMED_DIR] {
+        if !services
+            .inaccessible_paths
+            .iter()
+            .any(|path| path == hidden)
+        {
+            return Err(format!(
+                "effective unit {unit} does not hide {hidden} from the anchor view"
+            ));
+        }
     }
     if services.slice.is_empty() {
         return Err(format!("effective unit {unit} has no readable Slice"));
@@ -2513,14 +2552,15 @@ pub fn validate_anchor_unit_template_text(text: &str) -> Result<(), String> {
             "anchor template must run under the dedicated non-root service account".to_string(),
         );
     }
-    if !values("Service.InaccessiblePaths")
-        .iter()
-        .any(|path| path == "/run/seatloom/managed-sessions")
-    {
-        return Err(
-            "anchor template must hide /run/seatloom/managed-sessions from the anchor mount view"
-                .to_string(),
-        );
+    for hidden in [MANAGED_SESSIONS_DIR, RESCUE_CONSUMED_DIR] {
+        if !values("Service.InaccessiblePaths")
+            .iter()
+            .any(|path| path == hidden)
+        {
+            return Err(format!(
+                "anchor template must hide {hidden} from the anchor mount view"
+            ));
+        }
     }
     if values("Service.KillMode")
         .iter()
@@ -2544,6 +2584,17 @@ pub fn validate_anchor_unit_template_text(text: &str) -> Result<(), String> {
     }
     if !values("Service.SupplementaryGroups").is_empty() {
         return Err("anchor template must not add SupplementaryGroups".to_string());
+    }
+    for capability in [
+        "Service.AmbientCapabilities",
+        "Service.CapabilityBoundingSet",
+    ] {
+        let entries = values(capability);
+        if entries.len() != 1 || entries[0] != "CAP_SETUID" {
+            return Err(format!(
+                "anchor template must set {capability}=CAP_SETUID for its limited PAM lifecycle elevation"
+            ));
+        }
     }
     Ok(())
 }
@@ -2927,6 +2978,18 @@ impl SystemdManager for SystemdDbusClient {
                     format!("systemd unit {unit} property {key} is not a string array: {err}")
                 })
             };
+        let required_u64 =
+            |props: &HashMap<String, OwnedValue>, key: &str| -> Result<u64, String> {
+                let value = props.get(key).ok_or_else(|| {
+                    format!("systemd unit {unit} is missing required property {key}")
+                })?;
+                u64::try_from(
+                    value
+                        .try_clone()
+                        .map_err(|err| format!("systemd unit {unit} property {key}: {err}"))?,
+                )
+                .map_err(|err| format!("systemd unit {unit} property {key} is not a uint64: {err}"))
+            };
         // Missing manager properties are authority failures, never an
         // implicit empty value: every field used to prove identity or job
         // state must be present with its real D-Bus type.
@@ -3011,6 +3074,8 @@ impl SystemdManager for SystemdDbusClient {
             group: required_string(&service_props, "Group")?,
             dynamic_user: required_bool(&service_props, "DynamicUser")?,
             supplementary_groups: required_strings(&service_props, "SupplementaryGroups")?,
+            ambient_capabilities: required_u64(&service_props, "AmbientCapabilities")?,
+            capability_bounding_set: required_u64(&service_props, "CapabilityBoundingSet")?,
             restart: required_string(&service_props, "Restart")?,
             kill_mode: required_string(&service_props, "KillMode")?,
             collect_mode: required_string(&unit_props, "CollectMode")?,
@@ -3073,26 +3138,26 @@ impl SystemdManager for SystemdDbusClient {
         if let Some(pid) = snapshot.main_pid {
             snapshot.main_pid_start_time = crate::proc::process_start_time(pid);
         }
-        // ListUnits supplies job state only. A readback failure is an error,
-        // and a state disagreement with the unit properties is refused rather
-        // than silently replacing identity or load state.
+        // ListUnits supplies job state only when the unit has a loaded row:
+        // systemd omits inactive template instances from ListUnits, while the
+        // unit properties still report LoadState=loaded/ActiveState=inactive
+        // and an empty Job. A state disagreement with an existing row is
+        // refused rather than silently replaced.
         let units = self.list_units(Some(&owner))?;
-        let unit_state = units
-            .into_iter()
-            .find(|state| state.unit == unit)
-            .ok_or_else(|| format!("systemd ListUnits has no row for {unit}"))?;
-        if unit_state.load_state != snapshot.load_state
-            || unit_state.active_state != snapshot.active_state
-            || unit_state.sub_state != snapshot.sub_state
-        {
-            return Err(format!(
-                "systemd ListUnits disagrees with properties for {unit}: {} / {} / {}",
-                unit_state.load_state, unit_state.active_state, unit_state.sub_state
-            ));
+        if let Some(unit_state) = units.into_iter().find(|state| state.unit == unit) {
+            if unit_state.load_state != snapshot.load_state
+                || unit_state.active_state != snapshot.active_state
+                || unit_state.sub_state != snapshot.sub_state
+            {
+                return Err(format!(
+                    "systemd ListUnits disagrees with properties for {unit}: {} / {} / {}",
+                    unit_state.load_state, unit_state.active_state, unit_state.sub_state
+                ));
+            }
+            snapshot.job_id = unit_state.job_id;
+            snapshot.job_type = unit_state.job_type;
+            snapshot.job_path = unit_state.job_path;
         }
-        snapshot.job_id = unit_state.job_id;
-        snapshot.job_type = unit_state.job_type;
-        snapshot.job_path = unit_state.job_path;
         Ok(Some(snapshot))
     }
 
@@ -3612,7 +3677,7 @@ impl StartupRegistry {
             record.system_seat.clone(),
             record.expected_uid,
             pending.service_account.clone(),
-            None,
+            record.vt,
         )
         .with_bootstrap(
             unit_instance.to_string(),
@@ -4916,12 +4981,22 @@ pub fn run_anchor(deployment_config_path: &Path, startup_instance: String) -> Re
     if vt == Some(0) {
         return Err("seat VT assignment is not permitted by deployment config".to_string());
     }
+    crate::install_config::verify_greeter_pam_stack(&config)
+        .map_err(|err| format!("greeter PAM stack: {err}"))?;
+    let verified_view = config
+        .greeter_pam_runtime_view
+        .verify_and_open(config.service_uid, &config.greeter_pam_service)
+        .map_err(|err| format!("greeter PAM runtime view: {err}"))?;
+    let policy_view = verified_view
+        .policy_view()
+        .ok_or_else(|| "greeter PAM runtime view has no sealed policy".to_string())?;
     seatloom_core::apply_greeter_session_environment(&system_seat, vt)?;
-    let mut session = seatloom_core::GreeterDeviceSession::open(
+    let mut session = open_greeter_session_with_elevation(
+        verified_view.library(),
         &config.greeter_pam_service,
+        policy_view,
         &config.service_account,
-    )
-    .map_err(|err| format!("greeter device session failed: {err}"))?;
+    )?;
     let session_id = session.session_id().to_string();
     match connection
         .created_session(&startup_instance, &session_id)
@@ -4955,6 +5030,76 @@ pub fn run_anchor(deployment_config_path: &Path, startup_instance: String) -> Re
     }
     wait_for_anchor_shutdown(&mut connection, &startup_instance, &mut session);
     Ok(())
+}
+
+/// The anchor unit carries only CAP_SETUID. The design authorizes elevated
+/// PAM only for the machine-session lifecycle (`managed-device-sessions.md`
+/// :33,:35). `pam_start_confdir` runs at the service UID; only the single
+/// `pam_open_session` dispatch runs under euid 0 and is immediately restored.
+/// The real UID stays the configured non-root account throughout.
+///
+/// Exiting euid 0 to the service UID clears the kernel dumpable flag, after
+/// which a sibling supervisor at the same UID cannot read
+/// `/proc/<anchor>/exe` for the registration executable check and rejects the
+/// anchor as ForeignExecutable. The original dumpable value is captured before
+/// elevation and restored after the effective UID returns.
+fn open_greeter_session_with_elevation(
+    library: std::sync::Arc<seatloom_core::dl::DynLib>,
+    service: &str,
+    policy_view: (&std::path::Path, &str),
+    account: &str,
+) -> Result<seatloom_core::GreeterDeviceSession, String> {
+    let original = nix::unistd::geteuid();
+    let dumpable = capture_dumpable();
+    let elevate = || {
+        if original.is_root() {
+            Ok(())
+        } else {
+            nix::unistd::seteuid(nix::unistd::Uid::from_raw(0))
+                .map_err(|err| format!("anchor PAM elevation failed: {err}"))
+        }
+    };
+    let restore = greeter_privilege_restore(original, dumpable);
+    seatloom_core::GreeterDeviceSession::open_verified_with_elevation(
+        library,
+        service,
+        policy_view,
+        account,
+        elevate,
+        restore,
+    )
+    .map_err(|err| format!("greeter device session failed: {err}"))
+}
+
+fn capture_dumpable() -> i32 {
+    // SAFETY: PR_GET_DUMPABLE takes no pointer arguments.
+    unsafe { nix::libc::prctl(nix::libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }
+}
+
+fn restore_dumpable(dumpable: i32) -> Result<(), String> {
+    // SAFETY: PR_SET_DUMPABLE takes no pointer arguments.
+    if unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, dumpable, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "anchor dumpable restore failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn greeter_privilege_restore(
+    original: nix::unistd::Uid,
+    dumpable: i32,
+) -> impl Fn() -> Result<(), String> {
+    move || {
+        if original.is_root() {
+            Ok(())
+        } else {
+            nix::unistd::seteuid(original)
+                .map_err(|err| format!("anchor PAM privilege restore failed: {err}"))?;
+            restore_dumpable(dumpable)
+        }
+    }
 }
 
 fn wait_for_anchor_shutdown(
@@ -5345,6 +5490,7 @@ mod tests {
             seat_probe_generation: 1,
             logical_seat_id: 1,
             system_seat: seat.to_string(),
+            vt: None,
             expected_uid: uid,
             unit_instance: unit.to_string(),
             template_unit: TEMPLATE_UNIT.to_string(),
@@ -5514,6 +5660,14 @@ mod tests {
                     {"path": "/usr/lib/security/pam_unix.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
                 ]
             },
+            "greeter_pam_runtime_view": {
+                "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+                "service_policy": {"path": "/etc/pam.d/seatloom-greeter", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+                "included_policies": [],
+                "modules": [
+                    {"path": "/usr/lib/security/pam_systemd.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+                ]
+            },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -5545,6 +5699,7 @@ mod tests {
                 device_shares_settled: true,
                 copies_settled: true,
                 scanout: ScanoutSettlement::Stopped,
+                rescue: None,
             }),
         }
     }
@@ -5562,8 +5717,10 @@ CollectMode=inactive-or-failed
 ExecStart=/usr/local/bin/seatloomd --session-bootstrap --deployment-config /etc/seatloom/deployment.json --unit-instance %N
 User=seatloom
 Group=seatloom
+AmbientCapabilities=CAP_SETUID
+CapabilityBoundingSet=CAP_SETUID
 KillMode=control-group
-InaccessiblePaths=/run/seatloom/managed-sessions
+InaccessiblePaths=/run/seatloom/managed-sessions /run/seatloom/rescue-consumed
 "
         .to_string()
     }
@@ -5608,10 +5765,15 @@ InaccessiblePaths=/run/seatloom/managed-sessions
                 group: "seatloom".to_string(),
                 dynamic_user: false,
                 supplementary_groups: Vec::new(),
+                ambient_capabilities: CAP_SETUID_MASK,
+                capability_bounding_set: CAP_SETUID_MASK,
                 restart: "no".to_string(),
                 kill_mode: "control-group".to_string(),
                 collect_mode: "inactive-or-failed".to_string(),
-                inaccessible_paths: vec!["/run/seatloom/managed-sessions".to_string()],
+                inaccessible_paths: vec![
+                    "/run/seatloom/managed-sessions".to_string(),
+                    "/run/seatloom/rescue-consumed".to_string(),
+                ],
                 slice: "system-seatloom\\x2dsession\\x2danchor.slice".to_string(),
                 standard_output: OutputTarget::Journal,
                 standard_error: OutputTarget::Other,
@@ -6882,6 +7044,7 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             device_shares_settled: true,
             copies_settled: true,
             scanout: ScanoutSettlement::Stopped,
+            rescue: None,
         };
         assert!(no_record_initial_state_proven(&evidence));
         for mutate in [
@@ -6913,6 +7076,59 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             test_uid(),
         )));
         assert!(!no_record_initial_state_proven(&evidence));
+    }
+
+    #[test]
+    fn empty_initial_state_rescue_fills_only_missing_obligations() {
+        let proof = crate::rescue::EmptyInitialStateProof {
+            version: 3,
+            nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            boot_id: "boot-1".to_string(),
+            unit_instance: UNIT_INSTANCE.to_string(),
+            template_unit: "seatloom-session-anchor@.service".to_string(),
+            logical_seat: "seat-a".to_string(),
+            system_seat: "seat-a".to_string(),
+            service_uid: test_uid(),
+            config_generation: "gen-1".to_string(),
+            card: PathBuf::from("/dev/dri/card0"),
+            card_rdev: 1,
+            systemd_owner: ":1.10".to_string(),
+            logind_owner: ":1.5".to_string(),
+            logind_bus_id: "bus-1".to_string(),
+            control_request_absent: true,
+            device_shares_settled: true,
+            copies_settled: true,
+            scanout_stopped: true,
+            readback: "systemd/logind/drm rescue readback".to_string(),
+        };
+        let evidence = InitialStateEvidence {
+            live_units: Vec::new(),
+            start_job_quiescent: true,
+            old_session: SessionLookup::Missing,
+            control_request_absent: None,
+            device_shares_settled: false,
+            copies_settled: false,
+            scanout: ScanoutSettlement::Unproven,
+            rescue: Some(proof),
+        };
+        assert!(no_record_initial_state_proven(&evidence));
+
+        let mut live = evidence.clone();
+        live.live_units.push(live_unit_for(&before_start_record(
+            UNIT_INSTANCE,
+            "seat-a",
+            test_uid(),
+        )));
+        assert!(!no_record_initial_state_proven(&live));
+        let mut unknown = evidence.clone();
+        unknown.old_session = SessionLookup::Unknown;
+        assert!(!no_record_initial_state_proven(&unknown));
+        let mut no_proof = evidence.clone();
+        no_proof.rescue = None;
+        assert!(!no_record_initial_state_proven(&no_proof));
+        let mut bad_proof = evidence.clone();
+        bad_proof.rescue.as_mut().expect("rescue").readback.clear();
+        assert!(!no_record_initial_state_proven(&bad_proof));
     }
 
     #[test]
@@ -7172,8 +7388,10 @@ CollectMode=inactive-or-failed
 ExecStart=/usr/local/bin/seatloomd --session-bootstrap --deployment-config /etc/seatloom/deployment.json --unit-instance %N
 User=seatloom
 Group=seatloom
+AmbientCapabilities=CAP_SETUID
+CapabilityBoundingSet=CAP_SETUID
 KillMode=control-group
-InaccessiblePaths=/run/seatloom/managed-sessions
+InaccessiblePaths=/run/seatloom/managed-sessions /run/seatloom/rescue-consumed
 "
         .to_string();
         validate_anchor_unit_template_text(&template).expect("valid template");
@@ -7272,7 +7490,9 @@ InaccessiblePaths=/run/seatloom/managed-sessions
             "StopPropagatedFrom=seatloomd.service",
             "User=seatloom",
             "Group=seatloom",
-            "InaccessiblePaths=/run/seatloom/managed-sessions",
+            "AmbientCapabilities=CAP_SETUID",
+            "CapabilityBoundingSet=CAP_SETUID",
+            "InaccessiblePaths=/run/seatloom/managed-sessions /run/seatloom/rescue-consumed",
         ] {
             let mutated = template.replace(required, "# removed");
             assert!(
@@ -7280,10 +7500,32 @@ InaccessiblePaths=/run/seatloom/managed-sessions
                 "template must require {required}"
             );
         }
+        let missing_rescue_ledger = template.replace(" /run/seatloom/rescue-consumed", "");
+        let error = validate_anchor_unit_template_text(&missing_rescue_ledger)
+            .expect_err("template must require the rescue consumption ledger isolation");
+        assert!(error.contains("/run/seatloom/rescue-consumed"), "{error}");
         let root_user = template.replace("User=seatloom", "User=root");
         assert!(
             validate_anchor_unit_template_text(&root_user).is_err(),
             "template must reject the root service identity"
         );
+    }
+
+    #[test]
+    fn greeter_privilege_restore_restores_dumpable_flag() {
+        let original = nix::unistd::geteuid();
+        if original.is_root() {
+            return;
+        }
+        let saved = capture_dumpable();
+        restore_dumpable(1).expect("set dumpable");
+        restore_dumpable(0).expect("clear dumpable");
+        assert_eq!(capture_dumpable(), 0);
+        let restore = greeter_privilege_restore(original, 1);
+        let result = restore();
+        let observed = capture_dumpable();
+        let _ = restore_dumpable(saved);
+        result.expect("privilege restore");
+        assert_eq!(observed, 1);
     }
 }

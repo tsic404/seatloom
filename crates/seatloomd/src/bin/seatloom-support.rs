@@ -15,6 +15,10 @@ use seatloom_core::{SupportTier, SUPPORT_SCHEMA_VERSION};
 use seatloomd::control::{
     read_response, write_request, write_request_with_seat, ControlRequest, ControlResponse,
 };
+use seatloomd::install_config::{
+    migrate_deployment_config, render_pam_policy, verify_deployment_config,
+    write_initial_deployment, DeploymentInitOptions, DeploymentSeatInit,
+};
 use seatloomd::support_info;
 
 #[derive(Debug, Parser)]
@@ -56,10 +60,245 @@ struct Args {
     /// Seat generation for --status/--lock/--logout.
     #[arg(long)]
     seat_generation: Option<u32>,
+
+    /// Write a protected initial deployment config from installed binaries and
+    /// the PAM stacks in --pam-dir.
+    #[arg(long)]
+    write_deployment_config: Option<PathBuf>,
+
+    /// Verify an existing protected deployment config and its PAM runtime view.
+    #[arg(long)]
+    verify_deployment_config: Option<PathBuf>,
+
+    /// Add a release-declared VT association to an existing protected config.
+    #[arg(long)]
+    migrate_deployment_config: Option<PathBuf>,
+
+    /// Print one protected deployment value after verification.
+    #[arg(long)]
+    print_deployment_field: Option<String>,
+
+    /// Prove an empty initial state for configured Seats with no final trusted
+    /// record and write the one-use rescue proof consumed by the next start.
+    #[arg(long)]
+    rescue_empty_seat: bool,
+
+    /// Logical or system Seat name for --rescue-empty-seat (repeatable).
+    #[arg(long = "rescue-seat", value_name = "NAME")]
+    rescue_seat: Vec<String>,
+
+    /// Protected deployment config for --rescue-empty-seat.
+    #[arg(long)]
+    deployment_config: Option<PathBuf>,
+
+    /// Render a packaged PAM stack to an installed policy with verified
+    /// absolute module paths.
+    #[arg(long)]
+    render_pam_policy: Option<PathBuf>,
+
+    /// Source packaged PAM stack for --render-pam-policy.
+    #[arg(long)]
+    pam_policy_source: Option<PathBuf>,
+
+    /// Allow replacing an existing invalid deployment config.
+    #[arg(long)]
+    overwrite_deployment_config: bool,
+
+    /// Deployment generation label for a generated config.
+    #[arg(long, default_value = "initial")]
+    generation: String,
+
+    /// Installed seatloomd binary used as the fixed session-anchor anchor.
+    #[arg(long, default_value = "/usr/local/bin/seatloomd")]
+    anchor_executable: PathBuf,
+
+    /// Installed managed LUWE domain host executable.
+    #[arg(long, default_value = "/usr/local/bin/seatloom-domain-host")]
+    domain_host_executable: PathBuf,
+
+    /// Inclusive managed domain X11 display-number range lower bound.
+    #[arg(long, default_value_t = 100)]
+    domain_host_display_min: u32,
+
+    /// Inclusive managed domain X11 display-number range upper bound.
+    #[arg(long, default_value_t = 999)]
+    domain_host_display_max: u32,
+
+    /// Managed domain host attach proof timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    domain_host_attach_timeout_ms: u64,
+
+    /// Managed domain host supervised stop proof timeout in milliseconds.
+    #[arg(long, default_value_t = 2000)]
+    domain_host_stop_timeout_ms: u64,
+
+    /// Fixed human-login session entry (required with --write-deployment-config).
+    #[arg(long)]
+    session_command: Option<PathBuf>,
+
+    /// Per-seat static unit template pattern.
+    #[arg(long, default_value = "seatloom-session-anchor@%i.service")]
+    seat_unit_template: String,
+
+    /// Dedicated non-root service account.
+    #[arg(long, default_value = "seatloom")]
+    service_account: String,
+
+    /// Numeric service UID; resolved from --service-account when omitted.
+    #[arg(long)]
+    service_uid: Option<u32>,
+
+    /// Device-session greeter PAM service name.
+    #[arg(long, default_value = "seatloom-greeter")]
+    greeter_pam_service: String,
+
+    /// Human-login PAM service name.
+    #[arg(long, default_value = "seatloom")]
+    user_pam_service: String,
+
+    /// Directory containing the installed PAM stacks for --write-deployment-config.
+    #[arg(long, default_value = "/etc/pam.d")]
+    pam_dir: PathBuf,
+
+    /// Protected anchor channel path.
+    #[arg(long, default_value = "/run/seatloom/runtime/anchor.sock")]
+    channel_path: PathBuf,
+
+    /// Deployment seat as LOGICAL=SYSTEM=CARD[@VT] (repeatable). At least one
+    /// explicit seat is required when generating a deployment config.
+    #[arg(long = "deployment-seat", value_name = "LOGICAL=SYSTEM=CARD[@VT]")]
+    deployment_seat: Vec<String>,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.rescue_empty_seat {
+        let Some(path) = args.deployment_config.as_deref() else {
+            eprintln!("seatloom-support: --rescue-empty-seat requires --deployment-config");
+            return ExitCode::from(2);
+        };
+        return match seatloomd::rescue::run_rescue_empty_seat(path, &args.rescue_seat, None, None) {
+            Ok(outcome) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "deployment_config": path.display().to_string(),
+                            "proofs": outcome.proofs,
+                        })
+                    );
+                } else {
+                    for proof in &outcome.proofs {
+                        println!(
+                            "rescue proof read back: {} {}",
+                            proof.unit_instance, proof.readback
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("seatloom-support: rescue empty seat failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(path) = args.verify_deployment_config.as_deref() {
+        return match verify_deployment_config(path) {
+            Ok(config) => {
+                println!(
+                    "deployment config ok: {} generation={} seats={}",
+                    path.display(),
+                    config.generation,
+                    config.seats.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("seatloom-support: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(path) = args.migrate_deployment_config.as_deref() {
+        let seats = if args.deployment_seat.is_empty() {
+            Vec::new()
+        } else {
+            match parse_deployment_seats(&args.deployment_seat) {
+                Ok(seats) => seats,
+                Err(err) => {
+                    eprintln!("seatloom-support: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        };
+        return match migrate_deployment_config(path, &seats) {
+            Ok(outcome) => {
+                println!(
+                    "deployment config {}: {} generation={} seats={}",
+                    if outcome.migrated {
+                        "migrated"
+                    } else {
+                        "preserved"
+                    },
+                    outcome.path.display(),
+                    outcome.generation,
+                    outcome.seats
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("seatloom-support: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(field) = args.print_deployment_field.as_deref() {
+        let Some(path) = args.deployment_config.as_deref() else {
+            eprintln!("seatloom-support: --print-deployment-field requires --deployment-config");
+            return ExitCode::from(2);
+        };
+        return match verify_deployment_config(path).and_then(|config| match field {
+            "user_session_entry" => Ok(config.user_session_entry.display().to_string()),
+            "service_account" => Ok(config.service_account),
+            "service_uid" => Ok(config.service_uid.to_string()),
+            "seat_unit_template" => Ok(config.seat_unit_template),
+            "channel_path" => Ok(config.channel_path.display().to_string()),
+            "generation" => Ok(config.generation),
+            "greeter_pam_service" => Ok(config.greeter_pam_service),
+            "user_pam_service" => Ok(config.user_pam_service),
+            other => Err(format!("unknown deployment field {other:?}")),
+        }) {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("seatloom-support: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(output) = args.render_pam_policy.as_deref() {
+        let Some(source) = args.pam_policy_source.as_deref() else {
+            eprintln!("seatloom-support: --render-pam-policy requires --pam-policy-source");
+            return ExitCode::from(2);
+        };
+        return match render_pam_policy(source, output, &args.pam_dir) {
+            Ok(()) => {
+                println!("PAM policy written: {}", output.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("seatloom-support: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(path) = args.write_deployment_config.as_deref() {
+        return write_deployment_config(path, &args);
+    }
     if args.lock || args.logout || args.status {
         let Some(path) = args.control_socket.as_deref() else {
             eprintln!("seatloom-support: --lock/--logout/--status need --control-socket");
@@ -100,6 +339,108 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn write_deployment_config(path: &Path, args: &Args) -> ExitCode {
+    let Some(session_command) = args.session_command.as_deref() else {
+        eprintln!(
+            "seatloom-support: --write-deployment-config requires --session-command pointing to the deployment session supervisor"
+        );
+        return ExitCode::from(2);
+    };
+    let seats = match parse_deployment_seats(&args.deployment_seat) {
+        Ok(seats) => seats,
+        Err(err) => {
+            eprintln!("seatloom-support: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let options = DeploymentInitOptions {
+        path: path.to_path_buf(),
+        overwrite: args.overwrite_deployment_config,
+        generation: args.generation.clone(),
+        anchor_executable: args.anchor_executable.clone(),
+        user_session_entry: session_command.to_path_buf(),
+        domain_host_executable: args.domain_host_executable.clone(),
+        domain_host_display_min: args.domain_host_display_min,
+        domain_host_display_max: args.domain_host_display_max,
+        domain_host_attach_timeout_ms: args.domain_host_attach_timeout_ms,
+        domain_host_stop_timeout_ms: args.domain_host_stop_timeout_ms,
+        seat_unit_template: args.seat_unit_template.clone(),
+        service_account: args.service_account.clone(),
+        service_uid: args.service_uid,
+        greeter_pam_service: args.greeter_pam_service.clone(),
+        user_pam_service: args.user_pam_service.clone(),
+        pam_dir: args.pam_dir.clone(),
+        channel_path: args.channel_path.clone(),
+        seats,
+    };
+    match write_initial_deployment(&options) {
+        Ok(outcome) => {
+            println!(
+                "deployment config {}: {} generation={} seats={}",
+                if outcome.created {
+                    "written"
+                } else if outcome.migrated {
+                    "migrated"
+                } else {
+                    "preserved"
+                },
+                outcome.path.display(),
+                outcome.generation,
+                outcome.seats
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("seatloom-support: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn parse_deployment_seats(specs: &[String]) -> Result<Vec<DeploymentSeatInit>, String> {
+    if specs.is_empty() {
+        return Err(
+            "--deployment-seat LOGICAL=SYSTEM=CARD[@VT] is required; no seat or card is guessed"
+                .to_string(),
+        );
+    }
+    let mut seats = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let parts: Vec<&str> = spec.split('=').collect();
+        if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
+            return Err(format!(
+                "deployment seat {spec:?} must be LOGICAL=SYSTEM=CARD[@VT]"
+            ));
+        }
+        let (card, vt) = match parts[2].rsplit_once('@') {
+            Some((card, vt_text)) => {
+                if card.is_empty() || vt_text.is_empty() {
+                    return Err(format!(
+                        "deployment seat {spec:?} must be LOGICAL=SYSTEM=CARD[@VT]"
+                    ));
+                }
+                let vt = vt_text
+                    .parse::<u32>()
+                    .map_err(|_| format!("deployment seat {spec:?} VT must be between 1 and 63"))?;
+                if !(1..=63).contains(&vt) {
+                    return Err(format!(
+                        "deployment seat {spec:?} VT must be between 1 and 63"
+                    ));
+                }
+                (card, Some(vt))
+            }
+            None => (parts[2], None),
+        };
+        seats.push(DeploymentSeatInit {
+            logical_seat: parts[0].to_string(),
+            system_seat: parts[1].to_string(),
+            card: PathBuf::from(card),
+            vt,
+        });
+    }
+    Ok(seats)
 }
 
 fn print_announced(value: &serde_json::Value) {

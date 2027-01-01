@@ -1,7 +1,8 @@
 [Unit]
 Description=Seatloom system compositor and display manager
 Documentation=file:/usr/local/share/doc/seatloom/README.md
-After=systemd-user-sessions.service
+After=systemd-user-sessions.service seatloom-anchor-start.socket
+Wants=seatloom-anchor-start.socket
 Conflicts=getty@tty1.service
 Before=graphical.target
 

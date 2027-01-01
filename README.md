@@ -142,8 +142,8 @@ without development headers still build:
   daemon proves logind's `TakeControl`/`TakeDevice` authority for that Seat's
   device instead of relying on a host-wide session; cooperative pause/resume
   runs through a per-Seat logind authority event worker, trusted input is
-  opened through `TakeDevice` by a per-Seat input worker, while VT allocation
-  and retirement isolation remain disabled.
+  opened through `TakeDevice` by a per-Seat input worker, while external VT
+  yield/resume handoff and retirement isolation remain disabled.
 - `--session auto|libseat|none` optionally loads one host-wide `libseat`
   device-access chain at runtime for the physical console (Logical Seats are
   owned by Seatloom and are not logind/libseat Seat identities). The session
@@ -216,9 +216,14 @@ naming, service account and UID, greeter and user PAM service literals,
 fixed human-login session entry, protected channel, supported systemd/logind
 versions and timeouts) are release-owned. `seatloomd` has no
 default for them: a missing, invalid or unprotected value fails closed as
-`unconfigured` and no Seat is exposed; the removed capability keys
-`vt_allocation`, `vt_timeout_ms`, `pause_timeout_ms` and per-seat `vt` are
-rejected as `unconfigured`. The session supervisor comes from
+`unconfigured` and no Seat is exposed; the VT-handoff keys `vt_allocation`,
+`vt_timeout_ms` and `pause_timeout_ms` are rejected as `unconfigured`. A
+release-declared per-seat `vt` (1..63) associates that Seat's greeter device
+Session with the real VT; a Seat without `vt` sets no `XDG_VTNR`/`XDG_TTY` and
+invents no VT. Legacy configs without `vt` are migrated on install to the
+real active console VT when readable; an absent sysfs entry keeps no VT, and
+unreadable, malformed or out-of-range sysfs content fails the migration
+closed. The session supervisor comes from
 `--session-command` and must match `user_session_entry` in the protected
 config; seatloom has no built-in session path and no default. Starting the
 display manager without either flag fails with a startup diagnostic (exit 2)
@@ -228,7 +233,9 @@ and never substitutes a path. A LUWE deployment configures its own
 ```sh
 export SEATLOOM_DEPLOYMENT_CONFIG=/etc/seatloom/deployment.json
 export SEATLOOM_SESSION_COMMAND=/path/to/deployment/session-agent
-sudo seatloomd --display-manager \
+sudo seatloomd --rescue-empty-seat \
+    --deployment-config "$SEATLOOM_DEPLOYMENT_CONFIG"
+sudo -u seatloom seatloomd --display-manager \
     --deployment-config "$SEATLOOM_DEPLOYMENT_CONFIG" \
     --session-command "$SEATLOOM_SESSION_COMMAND" \
     --producer-socket /run/seatloom/runtime/producer.sock \
@@ -245,10 +252,23 @@ compositor for its producer handshake. The credential never appears in argv,
 the environment, logs, diagnostics or trace.
 
 `packaging/seatloomd.service`, `packaging/seatloom-session-anchor@.service`,
-`packaging/tmpfiles.d/seatloom.conf`, `packaging/seatloomd.env.example` and
-both PAM stacks (`packaging/pam.d/seatloom` for human login,
-`packaging/pam.d/seatloom-greeter` for the anchor's device session) are
-included in the official artifact.
+`packaging/seatloom-anchor-start.service`, `packaging/seatloom-anchor-start.socket`,
+`packaging/tmpfiles.d/seatloom.conf`, `packaging/seatloomd.env.example`,
+`packaging/deployment.json.example`, the socket-activated privileged anchor-start
+broker and both PAM stacks
+(`packaging/pam.d/seatloom` for human login, `packaging/pam.d/seatloom-greeter`
+for the anchor's device session) are included in the official artifact. The
+installer generates the protected `/etc/seatloom/deployment.json` from the
+installed paths and PAM runtime view and installs the units and PAM stacks;
+`seatloom-support --verify-deployment-config` checks an existing config.
+`seatloomd --rescue-empty-seat` is the root-only first-boot proof entry: it
+verifies there is no old unit/job, Session, Seatloom process, open card
+descriptor or scanout and writes a boot-bound, nonce-keyed proof under
+`/run/seatloom/rescue/` bound to the current systemd/logind bus authority.
+The next managed start revalidates the current authority/device facts before
+recording its one-time use under `/run/seatloom/rescue-consumed/` without
+changing the root proof; the anchor template hides that ledger from its mount
+view. Without that proof, a first managed start still fails closed.
 `docs/operations.md` has the systemd install, the deployment-config schema, the
 managed device-session/anchor flow, expected Greeter outcomes, session contract
 and privileged `seatloom-support --status`, `--lock` and `--logout` recovery
@@ -283,8 +303,13 @@ Packaging, installation and version verification live in `packaging/`:
 
 ```sh
 bash packaging/build.sh          # reproducible artifact in dist/
-bash packaging/install.sh dist/seatloom-*.tar.gz --prefix /usr/local
+SEATLOOM_SESSION_COMMAND=/path/to/luwe-session \
+    bash packaging/install.sh dist/seatloom-*.tar.gz --prefix /usr/local \
+    --deployment-seat seat0=seat0=/dev/dri/card0@2
 seatloom-support                 # support matrix + package identity
+seatloom-support --verify-deployment-config /etc/seatloom/deployment.json
+sudo seatloomd --rescue-empty-seat \
+    --deployment-config /etc/seatloom/deployment.json
 ```
 
 `packaging/tests.sh` proves that two clean builds of the same commit and

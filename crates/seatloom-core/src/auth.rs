@@ -933,6 +933,127 @@ impl GreeterDeviceSession {
         Self::open_with_lib(lib, service, account)
     }
 
+    /// Open the dedicated greeter transaction from a verified, sealed PAM
+    /// view. `pam_start_confdir` runs with the caller's real identity; only
+    /// the single `pam_open_session` dispatch is bracketed by the caller's
+    /// elevation and immediate restore closures.
+    pub fn open_verified_with_elevation(
+        library: Arc<DynLib>,
+        service: &str,
+        policy_view: (&Path, &str),
+        account: &str,
+        elevate: impl FnOnce() -> Result<(), String>,
+        restore: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, GreeterSessionOpenError> {
+        let lib =
+            Arc::new(LibPam::from_loaded(library).map_err(GreeterSessionOpenError::Unavailable)?);
+        Self::open_verified_with_lib(lib, service, policy_view, account, elevate, restore)
+    }
+
+    fn open_verified_with_lib(
+        lib: Arc<LibPam>,
+        service: &str,
+        policy_view: (&Path, &str),
+        account: &str,
+        elevate: impl FnOnce() -> Result<(), String>,
+        restore: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, GreeterSessionOpenError> {
+        let (confdir, entry) = policy_view;
+        if entry != service {
+            return Err(GreeterSessionOpenError::Unavailable(
+                "PAM policy entry must match the declared greeter service".to_string(),
+            ));
+        }
+        let service_c = CString::new(service)
+            .map_err(|_| GreeterSessionOpenError::Unavailable("invalid PAM service".to_string()))?;
+        let account_c = CString::new(account)
+            .map_err(|_| GreeterSessionOpenError::Unavailable("invalid account".to_string()))?;
+        let confdir_c = CString::new(confdir.as_os_str().as_encoded_bytes())
+            .map_err(|_| GreeterSessionOpenError::Unavailable("invalid PAM confdir".to_string()))?;
+        if service.is_empty() || account.is_empty() {
+            return Err(GreeterSessionOpenError::Unavailable(
+                "greeter PAM service and account are required".to_string(),
+            ));
+        }
+        let start_confdir = lib.start_confdir.ok_or_else(|| {
+            GreeterSessionOpenError::Unavailable(
+                "PAM library lacks pam_start_confdir for the verified runtime view".to_string(),
+            )
+        })?;
+        let data = Box::new(GreeterConversationData {
+            account: account_c.clone(),
+        });
+        let conv = PamConv {
+            conv: Some(greeter_conversation),
+            appdata_ptr: (&*data as *const GreeterConversationData as *mut GreeterConversationData)
+                .cast(),
+        };
+        let mut handle: *mut c_void = ptr::null_mut();
+        // SAFETY: service, account and confdir are valid C strings; conv and
+        // its appdata outlive the handle below.
+        let started = unsafe {
+            start_confdir(
+                service_c.as_ptr(),
+                account_c.as_ptr(),
+                &conv,
+                confdir_c.as_ptr(),
+                &mut handle,
+            )
+        };
+        if started != PAM_SUCCESS || handle.is_null() {
+            if !handle.is_null() {
+                end(&lib, handle, started);
+            }
+            return Err(GreeterSessionOpenError::Unavailable(format!(
+                "pam_start_confdir status {started}"
+            )));
+        }
+        if let Err(err) = elevate() {
+            end(&lib, handle, PAM_ABORT);
+            return Err(GreeterSessionOpenError::Unavailable(err));
+        }
+        // SAFETY: the handle was started above and remains live.
+        let opened = unsafe { (lib.open_session)(handle, 0) };
+        if let Err(err) = restore() {
+            // SAFETY: the handle is still live. Best-effort teardown runs
+            // before reporting the failed privilege restore.
+            let _ = unsafe { (lib.close_session)(handle, 0) };
+            let _ = unsafe { (lib.setcred)(handle, PAM_DELETE_CRED) };
+            let _ = end(&lib, handle, PAM_ABORT);
+            return Err(GreeterSessionOpenError::Unavailable(err));
+        }
+        if opened != PAM_SUCCESS && opened != PAM_IGNORE {
+            end(&lib, handle, opened);
+            return Err(GreeterSessionOpenError::Unavailable(format!(
+                "pam_open_session status {opened}"
+            )));
+        }
+        let environment = read_environment(&lib, handle);
+        let Some(session_id) = environment
+            .iter()
+            .find(|(key, _)| key == "XDG_SESSION_ID")
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.is_empty())
+        else {
+            let close_session = unsafe { (lib.close_session)(handle, 0) };
+            let end_status = end(&lib, handle, PAM_ABORT);
+            return Err(GreeterSessionOpenError::Unsettled(
+                UnsettledGreeterSession {
+                    close_session,
+                    end: end_status,
+                },
+            ));
+        };
+        Ok(GreeterDeviceSession {
+            lib,
+            handle,
+            close: None,
+            session_id,
+            environment,
+            _conversation: data,
+        })
+    }
+
     fn open_with_lib(
         lib: Arc<LibPam>,
         service: &str,
@@ -1259,7 +1380,7 @@ mod tests {
         }
     }
 
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     static STUB_LOCK: Mutex<()> = Mutex::new(());
@@ -1269,6 +1390,12 @@ mod tests {
     static CLOSE_SESSION_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SETCRED_CALLS: AtomicUsize = AtomicUsize::new(0);
     static END_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static START_CONFDIR_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static OPEN_SESSION_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static START_CONFDIR_SAW_ELEVATED: AtomicBool = AtomicBool::new(false);
+    static OPEN_SESSION_SAW_ELEVATED: AtomicBool = AtomicBool::new(false);
+    static CLOSE_SESSION_SAW_ELEVATED: AtomicBool = AtomicBool::new(false);
+    static TEST_ELEVATED: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "C" fn stub_start(
         _service: *const c_char,
@@ -1276,6 +1403,19 @@ mod tests {
         _conv: *const PamConv,
         handle: *mut *mut c_void,
     ) -> c_int {
+        *handle = std::ptr::dangling_mut::<c_void>();
+        PAM_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_start_confdir(
+        _service: *const c_char,
+        _account: *const c_char,
+        _conv: *const PamConv,
+        _confdir: *const c_char,
+        handle: *mut *mut c_void,
+    ) -> c_int {
+        START_CONFDIR_CALLS.fetch_add(1, Ordering::SeqCst);
+        START_CONFDIR_SAW_ELEVATED.store(TEST_ELEVATED.load(Ordering::SeqCst), Ordering::SeqCst);
         *handle = std::ptr::dangling_mut::<c_void>();
         PAM_SUCCESS
     }
@@ -1295,11 +1435,14 @@ mod tests {
     }
 
     unsafe extern "C" fn stub_open_session(_handle: *mut c_void, _flags: c_int) -> c_int {
+        OPEN_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
+        OPEN_SESSION_SAW_ELEVATED.store(TEST_ELEVATED.load(Ordering::SeqCst), Ordering::SeqCst);
         PAM_SUCCESS
     }
 
     unsafe extern "C" fn stub_close_session(_handle: *mut c_void, _flags: c_int) -> c_int {
         CLOSE_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
+        CLOSE_SESSION_SAW_ELEVATED.store(TEST_ELEVATED.load(Ordering::SeqCst), Ordering::SeqCst);
         CLOSE_SESSION_STATUS.load(Ordering::SeqCst)
     }
 
@@ -1311,7 +1454,7 @@ mod tests {
         Arc::new(LibPam {
             _lib: Arc::new(library),
             start: stub_start,
-            start_confdir: None,
+            start_confdir: Some(stub_start_confdir),
             end: stub_end,
             authenticate: stub_auth,
             acct_mgmt: stub_auth,
@@ -1425,5 +1568,50 @@ mod tests {
             panic!("missing XDG_SESSION_ID must keep cleanup statuses, got {error:?}");
         };
         assert!(status.closed(), "both cleanup calls succeeded");
+    }
+
+    #[test]
+    fn verified_greeter_elevation_covers_only_pam_open_session() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        START_CONFDIR_CALLS.store(0, Ordering::SeqCst);
+        OPEN_SESSION_CALLS.store(0, Ordering::SeqCst);
+        START_CONFDIR_SAW_ELEVATED.store(true, Ordering::SeqCst);
+        OPEN_SESSION_SAW_ELEVATED.store(false, Ordering::SeqCst);
+        CLOSE_SESSION_SAW_ELEVATED.store(true, Ordering::SeqCst);
+        TEST_ELEVATED.store(false, Ordering::SeqCst);
+        CLOSE_SESSION_STATUS.store(PAM_SUCCESS, Ordering::SeqCst);
+        END_STATUS.store(PAM_SUCCESS, Ordering::SeqCst);
+        let error = GreeterDeviceSession::open_verified_with_lib(
+            stub_lib(),
+            "seatloom",
+            (Path::new("/run/seatloom/pam"), "seatloom"),
+            "seatloom",
+            || {
+                TEST_ELEVATED.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                TEST_ELEVATED.store(false, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .err()
+        .expect("a stub stack without XDG_SESSION_ID must fail open");
+        assert!(matches!(error, GreeterSessionOpenError::Unsettled(_)));
+        assert_eq!(START_CONFDIR_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(OPEN_SESSION_CALLS.load(Ordering::SeqCst), 1);
+        assert!(
+            !START_CONFDIR_SAW_ELEVATED.load(Ordering::SeqCst),
+            "pam_start_confdir must run before elevation"
+        );
+        assert!(
+            OPEN_SESSION_SAW_ELEVATED.load(Ordering::SeqCst),
+            "only pam_open_session runs elevated"
+        );
+        assert!(
+            !CLOSE_SESSION_SAW_ELEVATED.load(Ordering::SeqCst),
+            "cleanup must run after the service UID is restored"
+        );
+        assert!(!TEST_ELEVATED.load(Ordering::SeqCst));
     }
 }

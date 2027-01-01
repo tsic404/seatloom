@@ -10,10 +10,12 @@
 # verifies a user password and never allows an arbitrary account to log in.
 # pam_systemd registers the Session and paired close_class teardown runs on
 # session close. Replace "seatloom" below with the deployment's service
-# account name.
+# account name; packaging/install.sh substitutes the configured service account
+# when it renders this policy. Only auth/account pam_succeed_if, auth pam_permit,
+# account pam_unix and session pam_systemd are accepted by the verified greeter
+# allowlist; the elevated session phase runs only pam_systemd.
 auth required pam_succeed_if.so user = seatloom
 auth required pam_permit.so
 account required pam_succeed_if.so user = seatloom
 account required pam_unix.so
 session required pam_systemd.so
-session optional pam_unix.so

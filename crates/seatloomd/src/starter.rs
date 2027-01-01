@@ -8,15 +8,16 @@
 //! makes zero calls; if the start wins, it has crossed the real start boundary
 //! before the seal proceeds.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use seatloom_core::{
-    AuthDecision, AuthPermit, AuthStage, Authenticator, AuthorityBinding, Engine, GreeterChallenge,
-    GreeterPurpose, LoginSession, PendingSession, SessionLaunch, SessionLauncher,
+    AuthDecision, AuthPermit, AuthStage, Authenticator, AuthorityBinding, BackendError,
+    CommitError, CommitGate, CommitMode, CommitRefusal, Engine, GreeterChallenge, GreeterPurpose,
+    LoginSession, PendingSession, SessionLaunch, SessionLauncher,
 };
 
 use crate::cleanup::{AuthResultOutcome, CleanupExecutor, SessionLease};
@@ -66,22 +67,19 @@ impl GateState {
     }
 }
 
-/// Lock-free linearization latch between the authority-loss entry and the
-/// commit points that actually read it: the display manager's
-/// `SeatEffectCommitter` commit entries and the starter's auth/session start
-/// checks. The resume generation is separate: `commit_resume` reopens a
-/// proven generation through `StartGate::reopen` and checks the separate
-/// force-seal gate instead. Server producer submissions, effect-issuing
-/// control requests, input readiness and input delivery take the same
-/// `effect_commit` gate as the seal while they check the latch and publish
-/// the commit, so a seal that wins the gate produces zero delivery and a
-/// seal that loses waits until the in-flight commit finishes. It is set
-/// before the Engine lock is taken, so a caller that acquires the Engine
-/// after the latch observes it even while the authority-loss path is still
-/// waiting for that lock.
+const EFFECT_FORCED: u8 = 0x01;
+const EFFECT_LATCH: u8 = 0x02;
+
+/// Terminal publication state shared by the authority-loss entry and every
+/// real write port. `StartGate::run_commit` holds the real write-port gate
+/// while it checks this word and performs the irreversible write, so a seal
+/// that acquires the gate first refuses every later write while a seal that
+/// finds the gate occupied records an unknown outcome instead of claiming the
+/// port closed. A proven resume permits the temporary pause latch but still
+/// refuses a permanent force seal before `StartGate::reopen` clears the latch.
 #[derive(Debug, Default)]
 pub struct EffectSealLatch {
-    sealed: AtomicBool,
+    state: AtomicU8,
 }
 
 impl EffectSealLatch {
@@ -90,16 +88,59 @@ impl EffectSealLatch {
     }
 
     pub fn seal(&self) {
-        self.sealed.store(true, Ordering::SeqCst);
+        self.state.fetch_or(EFFECT_LATCH, Ordering::SeqCst);
+    }
+
+    pub fn force(&self) {
+        self.state.fetch_or(EFFECT_FORCED, Ordering::SeqCst);
     }
 
     pub fn is_sealed(&self) -> bool {
-        self.sealed.load(Ordering::SeqCst)
+        self.state.load(Ordering::SeqCst) & EFFECT_LATCH != 0
+    }
+
+    pub fn is_forced(&self) -> bool {
+        self.state.load(Ordering::SeqCst) & EFFECT_FORCED != 0
     }
 
     pub fn reopen(&self) {
-        self.sealed.store(false, Ordering::SeqCst);
+        loop {
+            let state = self.state.load(Ordering::SeqCst);
+            if state & EFFECT_FORCED != 0 {
+                return;
+            }
+            let next = state & !EFFECT_LATCH;
+            if next == state {
+                return;
+            }
+            if self
+                .state
+                .compare_exchange_weak(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
+
+    pub fn allows(&self, mode: CommitMode) -> bool {
+        let state = self.state.load(Ordering::SeqCst);
+        match mode {
+            CommitMode::Ordinary => state & (EFFECT_FORCED | EFFECT_LATCH) == 0,
+            CommitMode::Resume => state & EFFECT_FORCED == 0,
+        }
+    }
+}
+
+/// Evidence from one non-waiting attempt to close the real write-port gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePortClose {
+    /// The gate was free and was sealed under its lock: no writer can publish
+    /// after this point and no writer was inside its irreversible write.
+    Closed { at: Instant },
+    /// The gate was occupied by a writer. The lock-free flags were published
+    /// so later writers refuse, but the in-flight write outcome is unknown.
+    Busy { at: Instant },
 }
 
 /// Shared between the commit owner (which seals under it) and the starter
@@ -107,11 +148,19 @@ impl EffectSealLatch {
 /// Starting` and a stop linearized.
 pub struct StartGate {
     state: Mutex<GateState>,
-    forced: AtomicBool,
     effect_latch: EffectSealLatch,
     effect_commit: Mutex<()>,
+    write_port: Mutex<()>,
     #[cfg(debug_assertions)]
     before_seal_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(debug_assertions)]
+    after_publish_check: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(debug_assertions)]
+    before_write_port: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(debug_assertions)]
+    after_write_port_check: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(debug_assertions)]
+    after_write_port_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl StartGate {
@@ -121,11 +170,19 @@ impl StartGate {
                 sealed: false,
                 generation: 0,
             }),
-            forced: AtomicBool::new(false),
             effect_latch: EffectSealLatch::new(),
             effect_commit: Mutex::new(()),
+            write_port: Mutex::new(()),
             #[cfg(debug_assertions)]
             before_seal_publish: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            after_publish_check: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_write_port: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            after_write_port_check: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            after_write_port_commit: Mutex::new(None),
         }
     }
 
@@ -140,10 +197,10 @@ impl StartGate {
     }
 
     pub fn is_sealed(&self) -> bool {
-        self.forced.load(Ordering::SeqCst) || self.state.lock().expect("start gate").is_sealed()
+        self.force_sealed() || self.state.lock().expect("start gate").is_sealed()
     }
     pub fn force_sealed(&self) -> bool {
-        self.forced.load(Ordering::SeqCst)
+        self.effect_latch.is_forced()
     }
 
     /// Publish the seal on the gate state while the caller holds its lock.
@@ -155,7 +212,7 @@ impl StartGate {
     /// so no seal can interleave between the proven device and the reopened
     /// start path.
     pub fn reopen(&self, guard: &mut MutexGuard<'_, GateState>) {
-        if !self.forced.load(Ordering::SeqCst) {
+        if !self.force_sealed() {
             guard.reopen();
             self.effect_latch.reopen();
         }
@@ -166,7 +223,16 @@ impl StartGate {
     /// longer startable. It is never reopened.
     pub fn force_seal(&self) {
         let _commit = self.lock_effect_commit();
-        self.forced.store(true, Ordering::SeqCst);
+        let _write = self.write_port.lock().expect("write port gate");
+        self.effect_latch.force();
+    }
+
+    /// Publish a terminal force-seal without waiting for an effect-commit
+    /// gate. The force bit is in the same atomic word as the effect latch, so
+    /// it immediately closes the publish gate for every commit that has not
+    /// yet crossed its real write port.
+    pub fn force_seal_without_wait(&self) {
+        self.effect_latch.force();
     }
 
     /// Seal the latch read by the display-manager/starter commit points listed
@@ -182,11 +248,81 @@ impl StartGate {
         {
             hook();
         }
+        let _write = self.write_port.lock().expect("write port gate");
         self.effect_latch.seal();
+    }
+
+    /// Publish the terminal latch without waiting for an effect-commit gate.
+    /// When the gate is free the latch is linearized under it; when it is
+    /// held by an in-flight commit the lock-free latch is still published
+    /// immediately, so the fail-closed isolation verdict stays observable inside
+    /// the shared deadline. Commits that read the latch after the store are
+    /// refused; an in-flight commit that already read it before the store is a
+    /// prior effect that is settled by the account ledger.
+    pub fn seal_effect_latch_without_wait(&self) {
+        match self.effect_commit.try_lock() {
+            Ok(_commit) => {
+                #[cfg(debug_assertions)]
+                if let Some(hook) = self
+                    .before_seal_publish
+                    .lock()
+                    .expect("seal publish hook")
+                    .clone()
+                {
+                    hook();
+                }
+                let _write = self.write_port.try_lock().ok();
+                self.effect_latch.seal();
+            }
+            Err(std::sync::TryLockError::Poisoned(_))
+            | Err(std::sync::TryLockError::WouldBlock) => self.effect_latch.seal(),
+        }
     }
 
     pub fn effect_latch_sealed(&self) -> bool {
         self.effect_latch.is_sealed()
+    }
+
+    pub fn publish_allowed(&self, mode: CommitMode) -> bool {
+        self.effect_latch.allows(mode)
+    }
+
+    /// Fast pre-check used before acquiring destination locks. It never
+    /// replaces the real write-port gate inside `run_commit`.
+    pub fn precheck_publish(&self, mode: CommitMode) -> bool {
+        let allowed = self.publish_allowed(mode);
+        #[cfg(debug_assertions)]
+        Self::run_hook(&self.after_publish_check);
+        allowed
+    }
+
+    /// Close the real write-port gate without waiting. The seal flags are
+    /// stored under the gate when it is free, proving no writer is inside its
+    /// irreversible write; when the gate is occupied the flags are still
+    /// published lock-free so later writers refuse, while the result records
+    /// `Busy` so retirement reports an unknown write-port outcome.
+    pub fn close_write_port_without_wait(&self) -> WritePortClose {
+        let at = Instant::now();
+        match self.write_port.try_lock() {
+            Ok(_guard) => {
+                self.effect_latch.force();
+                self.effect_latch.seal();
+                WritePortClose::Closed { at }
+            }
+            Err(_) => {
+                self.effect_latch.force();
+                self.effect_latch.seal();
+                WritePortClose::Busy { at }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_hook(slot: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>) {
+        let hook = slot.lock().expect("write port hook").take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Serialize a terminal seal with a server commit point. The commit point
@@ -201,6 +337,32 @@ impl StartGate {
         *self.before_seal_publish.lock().expect("seal publish hook") = Some(Arc::new(hook));
     }
 
+    #[cfg(debug_assertions)]
+    pub fn set_after_publish_check(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self
+            .after_publish_check
+            .lock()
+            .expect("after publish check hook") = Some(Arc::new(hook));
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_before_write_port(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_write_port.lock().expect("write port hook") = Some(Arc::new(hook));
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_after_write_port_check(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.after_write_port_check.lock().expect("write port hook") = Some(Arc::new(hook));
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_after_write_port_commit(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self
+            .after_write_port_commit
+            .lock()
+            .expect("write port hook") = Some(Arc::new(hook));
+    }
+
     pub fn sealed_generation(&self) -> Option<u64> {
         let state = self.state.lock().expect("start gate");
         state.sealed.then_some(state.generation)
@@ -210,6 +372,28 @@ impl StartGate {
 impl Default for StartGate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl CommitGate for StartGate {
+    fn run_commit(
+        &self,
+        mode: CommitMode,
+        commit: &mut dyn FnMut() -> Result<(), BackendError>,
+    ) -> Result<(), CommitError> {
+        #[cfg(debug_assertions)]
+        Self::run_hook(&self.before_write_port);
+        let guard = self.write_port.lock().expect("write port gate");
+        if !self.publish_allowed(mode) {
+            return Err(CommitError::Refused(CommitRefusal::Sealed));
+        }
+        #[cfg(debug_assertions)]
+        Self::run_hook(&self.after_write_port_check);
+        let result = commit();
+        drop(guard);
+        #[cfg(debug_assertions)]
+        Self::run_hook(&self.after_write_port_commit);
+        result.map_err(CommitError::Backend)
     }
 }
 

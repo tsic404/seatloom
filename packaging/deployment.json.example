@@ -1,8 +1,13 @@
 {
-  "generation": "gen-1",
+  "_notes": [
+    "Schema example for /etc/seatloom/deployment.json. The packaged installer",
+    "generates the real protected file with this build's local paths and PAM",
+    "runtime-view digests; placeholder digests below are intentionally invalid."
+  ],
+  "generation": "seatloom-example",
   "anchor_executable": "/usr/local/bin/seatloomd",
   "anchor_entry": "session-anchor",
-  "user_session_entry": "/usr/local/bin/luwe-session",
+  "user_session_entry": "/path/to/luwe-session",
   "domain_host_executable": "/usr/local/bin/seatloom-domain-host",
   "render_worker_executable": "/usr/local/bin/seatloom-renderer",
   "render_worker_profiles": "/etc/seatloom/render-profiles.json",
@@ -15,13 +20,51 @@
   "service_uid": 984,
   "greeter_pam_service": "seatloom-greeter",
   "user_pam_service": "seatloom",
+  "user_pam_runtime_view": {
+    "library": {
+      "path": "/usr/lib/libpam.so.0",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "service_policy": {
+      "path": "/etc/pam.d/seatloom",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "included_policies": [],
+    "modules": [
+      {
+        "path": "/usr/lib/security/pam_unix.so",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "path": "/usr/lib/security/pam_systemd.so",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ]
+  },
+  "greeter_pam_runtime_view": {
+    "library": {
+      "path": "/usr/lib/libpam.so.0",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "service_policy": {
+      "path": "/etc/pam.d/seatloom-greeter",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "included_policies": [],
+    "modules": [
+      {
+        "path": "/usr/lib/security/pam_systemd.so",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ]
+  },
   "greeter_pam_stack_verified": true,
   "channel_path": "/run/seatloom/runtime/anchor.sock",
   "channel_mode": 384,
   "systemd_version_min": 255,
   "logind_version_min": 255,
   "session_start_timeout_ms": 5000,
-  "login_accept_timeout_ms": 1500,
+  "login_accept_timeout_ms": 3000,
   "take_control_timeout_ms": 1000,
   "avatar_authority": "org.freedesktop.Accounts",
   "avatar_formats": ["png"],
@@ -29,6 +72,11 @@
   "avatar_max_pixels": 512,
   "release_tier": "managed",
   "seats": [
-    {"logical_seat": "seat0", "system_seat": "seat0", "card": "/dev/dri/card0"}
+    {
+      "logical_seat": "seat0",
+      "system_seat": "seat0",
+      "card": "/dev/dri/card0",
+      "vt": 1
+    }
   ]
 }

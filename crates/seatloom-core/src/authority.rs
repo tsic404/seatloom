@@ -229,6 +229,18 @@ impl PamRuntimeView {
         self.verify_policy_texts(&policies)
     }
 
+    /// Verify every declared view file and return the effective service
+    /// policy text after a second digest check. Callers use this for
+    /// stack-specific requirements without trusting a path read.
+    pub fn verify_files_with_service_policy(
+        &self,
+        service_uid: u32,
+        service: &str,
+    ) -> Result<String, String> {
+        self.verify_files(service_uid, service)?;
+        self.service_policy.read_matches(service_uid)
+    }
+
     /// Verify the declared runtime view, prove the loaded library exposes the
     /// PAM entry points required to start a transaction, and pin every module
     /// and policy in a sealed view that PAM executes from.

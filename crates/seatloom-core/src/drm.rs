@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 use seatloom_protocol::{BufferDescriptor, Reason};
 
 use crate::backend::{
-    BackendDecision, BackendError, BackendFrame, FlipCompletion, FlipEvidence, PlaneState,
-    PlaneType, PresentationBackend, ProbedPaths, ScanoutStopEvidence, SystemLayer, VblankStamp,
+    BackendDecision, BackendError, BackendFrame, CommitError, CommitGate, CommitMode,
+    CommitRefusal, FlipCompletion, FlipEvidence, PlaneState, PlaneType, PresentationBackend,
+    ProbedPaths, ScanoutStopEvidence, SystemLayer, VblankStamp, OPEN_COMMIT_GATE,
 };
 use crate::dl::DynLib;
 use crate::model::{Clock, OutputConfig};
@@ -339,6 +340,15 @@ pub struct KmsOutput {
     pub crtc_id: u32,
 }
 
+/// Outcome of the real commit stage. `Committed` means the backend accepted
+/// the irreversible commit and holds one pending completion receipt whose
+/// flip evidence must be collected outside the write-port gate.
+#[derive(Debug)]
+pub enum PresentCommit {
+    Committed,
+    Completed(FlipCompletion),
+}
+
 /// Hardware abstraction used by `DrmKmsBackend`. The real implementation
 /// drives libdrm/KMS; tests inject a deterministic device that records the
 /// exact commit plans and evidence.
@@ -382,6 +392,50 @@ pub trait KmsOps: Send {
         timeout: Duration,
     ) -> Result<FlipCompletion, BackendError>;
 
+    /// Perform the real irreversible commit under the write-port gate.
+    /// Preparation happens before the gate; flip waiting must happen in
+    /// `complete_present` after the caller releases the gate.
+    fn commit_present_with_gate(
+        &mut self,
+        output_id: u64,
+        submission_sequence: u64,
+        planes: &[PlaneRequest],
+        timeout: Duration,
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> Result<PresentCommit, BackendError> {
+        let mut completion = None;
+        let result = gate.run_commit(mode, &mut || {
+            completion = Some(self.present(output_id, submission_sequence, planes, timeout));
+            Ok(())
+        });
+        match result {
+            Ok(()) => completion
+                .unwrap_or_else(|| {
+                    Err(BackendError::Unavailable(
+                        "present produced no result".to_string(),
+                    ))
+                })
+                .map(PresentCommit::Completed),
+            Err(CommitError::Refused(CommitRefusal::Sealed)) => {
+                Err(BackendError::Unavailable("effects are sealed".to_string()))
+            }
+            Err(CommitError::Refused(CommitRefusal::Busy)) => {
+                Err(BackendError::CommitUnknown("write port busy".to_string()))
+            }
+            Err(CommitError::Backend(err)) => Err(err),
+        }
+    }
+
+    /// Collect the post-commit flip completion outside the write-port gate.
+    fn complete_present(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<FlipCompletion>, BackendError> {
+        let _ = timeout;
+        Ok(None)
+    }
+
     fn stop_scanout(
         &mut self,
         output_id: u64,
@@ -414,6 +468,17 @@ pub trait KmsOps: Send {
     }
 }
 
+struct PendingDrmCommit {
+    output_id: u64,
+    output_generation: u32,
+    path: PresentationPath,
+    layer_ids: Vec<u64>,
+    copy_complete: bool,
+    submission_sequence: u64,
+    planes: Vec<PlaneRequest>,
+    new_fbs: Vec<FramebufferId>,
+}
+
 pub struct DrmKmsBackend {
     kms: Box<dyn KmsOps>,
     next_output_frame_id: u64,
@@ -422,6 +487,7 @@ pub struct DrmKmsBackend {
     active_fbs: HashMap<u64, Vec<FramebufferId>>,
     last_flip: Option<FlipCompletion>,
     last_stop: Option<ScanoutStopEvidence>,
+    pending_commit: Option<PendingDrmCommit>,
     flip_timeout: Duration,
 }
 
@@ -435,6 +501,7 @@ impl DrmKmsBackend {
             active_fbs: HashMap::new(),
             last_flip: None,
             last_stop: None,
+            pending_commit: None,
             flip_timeout: Duration::from_millis(500),
         }
     }
@@ -460,81 +527,103 @@ impl DrmKmsBackend {
         }
     }
 
+    fn retain_fbs(&mut self, output_id: u64, fbs: Vec<FramebufferId>) {
+        self.active_fbs.entry(output_id).or_default().extend(fbs);
+    }
+
+    fn destroy_fbs(&mut self, fbs: Vec<FramebufferId>) {
+        for fb in fbs {
+            self.kms.destroy_framebuffer(fb);
+        }
+    }
+
+    fn finalize_commit(
+        &mut self,
+        pending: PendingDrmCommit,
+        mut completion: FlipCompletion,
+    ) -> BackendDecision {
+        let Some(output) = self
+            .kms
+            .outputs()
+            .iter()
+            .find(|output| output.output_id == pending.output_id)
+            .cloned()
+        else {
+            self.retain_fbs(pending.output_id, pending.new_fbs);
+            return BackendDecision::Uncertain(Reason::Unavailable);
+        };
+        if !completion_matches_submission(&output, &pending.planes, &completion.planes) {
+            self.retain_fbs(pending.output_id, pending.new_fbs);
+            return BackendDecision::Uncertain(Reason::Unavailable);
+        }
+        self.replace_active_fbs(pending.output_id, pending.new_fbs);
+        let output_frame_id = self.next_output_frame_id;
+        self.next_output_frame_id += 1;
+        completion.output_generation = pending.output_generation;
+        self.last_flip = Some(completion.clone());
+        BackendDecision::Presented(FlipEvidence::FlipConfirmed {
+            path: pending.path,
+            output_frame_id,
+            monotonic_time_ns: completion.vblank.monotonic_time_ns,
+            scanout_complete: false,
+            copy_complete: pending.copy_complete,
+            layer_ids: pending.layer_ids,
+            submission_sequence: pending.submission_sequence,
+        })
+    }
+
     fn present_plan(
         &mut self,
         frame: &BackendFrame,
         path: PresentationPath,
         planes: &[PlaneRequest],
         new_fbs: Vec<FramebufferId>,
+        gate: &dyn CommitGate,
+        mode: CommitMode,
     ) -> BackendDecision {
-        match self.kms.present(
+        if self.pending_commit.is_some() {
+            self.destroy_fbs(new_fbs);
+            return BackendDecision::Rejected(Reason::Unavailable);
+        }
+        let pending = PendingDrmCommit {
+            output_id: frame.output_id,
+            output_generation: frame.output_generation,
+            path,
+            layer_ids: frame
+                .trusted_layers
+                .iter()
+                .map(|layer| layer.layer_id)
+                .collect(),
+            copy_complete: path == PresentationPath::FullSystemComposition,
+            submission_sequence: frame.snapshot_id,
+            planes: planes.to_vec(),
+            new_fbs,
+        };
+        match self.kms.commit_present_with_gate(
             frame.output_id,
             frame.snapshot_id,
             planes,
             self.flip_timeout,
+            gate,
+            mode,
         ) {
-            Ok(mut completion) => {
-                let Some(output) = self
-                    .kms
-                    .outputs()
-                    .iter()
-                    .find(|output| output.output_id == frame.output_id)
-                    .cloned()
-                else {
-                    self.active_fbs
-                        .entry(frame.output_id)
-                        .or_default()
-                        .extend(new_fbs);
-                    return BackendDecision::Uncertain(Reason::Unavailable);
-                };
-                if !completion_matches_submission(&output, planes, &completion.planes) {
-                    self.active_fbs
-                        .entry(frame.output_id)
-                        .or_default()
-                        .extend(new_fbs);
-                    return BackendDecision::Uncertain(Reason::Unavailable);
-                }
-                self.replace_active_fbs(frame.output_id, new_fbs);
-                let output_frame_id = self.next_output_frame_id;
-                self.next_output_frame_id += 1;
-                completion.output_generation = frame.output_generation;
-                self.last_flip = Some(completion.clone());
-                BackendDecision::Presented(FlipEvidence::FlipConfirmed {
-                    path,
-                    output_frame_id,
-                    monotonic_time_ns: completion.vblank.monotonic_time_ns,
-                    // A page-flip completion starts scanout of this frame; the
-                    // previous frame's scanout reader ends here. The frame's
-                    // own scanout ticket settles on the next flip or stop.
-                    scanout_complete: false,
-                    copy_complete: path == PresentationPath::FullSystemComposition,
-                    layer_ids: frame
-                        .trusted_layers
-                        .iter()
-                        .map(|layer| layer.layer_id)
-                        .collect(),
-                    submission_sequence: frame.snapshot_id,
-                })
+            Ok(PresentCommit::Committed) => {
+                self.pending_commit = Some(pending);
+                BackendDecision::Queued
             }
+            Ok(PresentCommit::Completed(completion)) => self.finalize_commit(pending, completion),
             Err(BackendError::Protocol(_)) | Err(BackendError::CommitUnknown(_)) => {
                 // The commit may have reached hardware but matching evidence
                 // is unavailable; the outcome is unknown.
-                self.active_fbs
-                    .entry(frame.output_id)
-                    .or_default()
-                    .extend(new_fbs);
+                self.retain_fbs(pending.output_id, pending.new_fbs);
                 BackendDecision::Uncertain(Reason::Unavailable)
             }
             Err(BackendError::Unsupported(_)) => {
-                for fb in new_fbs {
-                    self.kms.destroy_framebuffer(fb);
-                }
+                self.destroy_fbs(pending.new_fbs);
                 BackendDecision::Rejected(Reason::Unsupported)
             }
             Err(_) => {
-                for fb in new_fbs {
-                    self.kms.destroy_framebuffer(fb);
-                }
+                self.destroy_fbs(pending.new_fbs);
                 BackendDecision::Rejected(Reason::Unavailable)
             }
         }
@@ -544,6 +633,8 @@ impl DrmKmsBackend {
         &mut self,
         frame: &BackendFrame,
         storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
     ) -> BackendDecision {
         let Some((width, height)) = self.output_size(frame.output_id) else {
             return BackendDecision::Rejected(Reason::Unavailable);
@@ -566,13 +657,22 @@ impl DrmKmsBackend {
             zpos: Some(0),
             alpha: None,
         }];
-        self.present_plan(frame, PresentationPath::DirectScanout, &planes, vec![fb])
+        self.present_plan(
+            frame,
+            PresentationPath::DirectScanout,
+            &planes,
+            vec![fb],
+            gate,
+            mode,
+        )
     }
 
     fn submit_plane_composition(
         &mut self,
         frame: &BackendFrame,
         storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
     ) -> Result<BackendDecision, BackendError> {
         let Some((width, height)) = self.output_size(frame.output_id) else {
             return Ok(BackendDecision::Rejected(Reason::Unavailable));
@@ -647,13 +747,22 @@ impl DrmKmsBackend {
                 alpha: (!layer.opaque).then_some(0xff),
             });
         }
-        Ok(self.present_plan(frame, PresentationPath::PlaneComposition, &planes, fbs))
+        Ok(self.present_plan(
+            frame,
+            PresentationPath::PlaneComposition,
+            &planes,
+            fbs,
+            gate,
+            mode,
+        ))
     }
 
     fn submit_full_composition(
         &mut self,
         frame: &BackendFrame,
         storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
     ) -> BackendDecision {
         let Some((width, height)) = self.output_size(frame.output_id) else {
             return BackendDecision::Rejected(Reason::Unavailable);
@@ -729,14 +838,18 @@ impl DrmKmsBackend {
             PresentationPath::FullSystemComposition,
             &planes,
             vec![fb],
+            gate,
+            mode,
         )
     }
 
-    fn submit_system(
+    fn submit_system_gated(
         &mut self,
         output_id: u64,
         output_generation: u32,
         layers: &[SystemLayer],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
     ) -> BackendDecision {
         if !self.enabled {
             return BackendDecision::Uncertain(Reason::Unavailable);
@@ -778,56 +891,109 @@ impl DrmKmsBackend {
         }];
         let sequence = self.next_system_sequence;
         self.next_system_sequence += 1;
-        match self
-            .kms
-            .present(output_id, sequence, &planes, self.flip_timeout)
-        {
-            Ok(mut completion) => {
-                let Some(output) = self
-                    .kms
-                    .outputs()
-                    .iter()
-                    .find(|output| output.output_id == output_id)
-                    .cloned()
-                else {
-                    self.kms.destroy_framebuffer(fb);
-                    return BackendDecision::Uncertain(Reason::Unavailable);
-                };
-                if !completion_matches_submission(&output, &planes, &completion.planes) {
-                    self.active_fbs.entry(output_id).or_default().push(fb);
-                    return BackendDecision::Uncertain(Reason::Unavailable);
-                }
-                let output_frame_id = self.next_output_frame_id;
-                self.next_output_frame_id += 1;
-                completion.output_generation = output_generation;
-                self.replace_active_fbs(output_id, vec![fb]);
-                self.last_flip = Some(completion.clone());
-                BackendDecision::Presented(FlipEvidence::FlipConfirmed {
-                    path: PresentationPath::FullSystemComposition,
-                    output_frame_id,
-                    monotonic_time_ns: completion.vblank.monotonic_time_ns,
-                    scanout_complete: false,
-                    copy_complete: true,
-                    layer_ids: ordered
-                        .iter()
-                        .map(|layer| layer.descriptor.layer_id)
-                        .collect(),
-                    submission_sequence: sequence,
-                })
+        if self.pending_commit.is_some() {
+            self.kms.destroy_framebuffer(fb);
+            return BackendDecision::Rejected(Reason::Unavailable);
+        }
+        let pending = PendingDrmCommit {
+            output_id,
+            output_generation,
+            path: PresentationPath::FullSystemComposition,
+            layer_ids: ordered
+                .iter()
+                .map(|layer| layer.descriptor.layer_id)
+                .collect(),
+            copy_complete: true,
+            submission_sequence: sequence,
+            planes: planes.to_vec(),
+            new_fbs: vec![fb],
+        };
+        match self.kms.commit_present_with_gate(
+            output_id,
+            sequence,
+            &planes,
+            self.flip_timeout,
+            gate,
+            mode,
+        ) {
+            Ok(PresentCommit::Committed) => {
+                self.pending_commit = Some(pending);
+                BackendDecision::Queued
             }
+            Ok(PresentCommit::Completed(completion)) => self.finalize_commit(pending, completion),
             Err(BackendError::Protocol(_)) | Err(BackendError::CommitUnknown(_)) => {
                 // The commit may have reached hardware without a matching
                 // flip event; the caller must isolate the output.
-                self.active_fbs.entry(output_id).or_default().push(fb);
+                self.retain_fbs(pending.output_id, pending.new_fbs);
                 BackendDecision::Uncertain(Reason::Unavailable)
             }
             Err(BackendError::Unsupported(_)) => {
-                self.kms.destroy_framebuffer(fb);
+                self.destroy_fbs(pending.new_fbs);
                 BackendDecision::Rejected(Reason::Unsupported)
             }
             Err(_) => {
-                self.kms.destroy_framebuffer(fb);
+                self.destroy_fbs(pending.new_fbs);
                 BackendDecision::Rejected(Reason::Unavailable)
+            }
+        }
+    }
+
+    fn submit_system(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+    ) -> BackendDecision {
+        let decision = self.submit_system_gated(
+            output_id,
+            output_generation,
+            layers,
+            &OPEN_COMMIT_GATE,
+            CommitMode::Ordinary,
+        );
+        if matches!(decision, BackendDecision::Queued) && self.pending_commit.is_some() {
+            self.complete_pending_commit_inner()
+        } else {
+            decision
+        }
+    }
+
+    fn complete_pending_commit_inner(&mut self) -> BackendDecision {
+        let Some(pending) = self.pending_commit.take() else {
+            return BackendDecision::Uncertain(Reason::Unavailable);
+        };
+        match self.kms.complete_present(self.flip_timeout) {
+            Ok(Some(completion)) => self.finalize_commit(pending, completion),
+            Ok(None) | Err(_) => {
+                self.retain_fbs(pending.output_id, pending.new_fbs);
+                BackendDecision::Uncertain(Reason::Unavailable)
+            }
+        }
+    }
+
+    fn submit_gated(
+        &mut self,
+        frame: &BackendFrame,
+        storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> BackendDecision {
+        if !self.enabled {
+            return BackendDecision::Uncertain(Reason::Unavailable);
+        }
+        match frame.path {
+            PresentationPath::DirectScanout => self.submit_direct(frame, storage, gate, mode),
+            PresentationPath::PlaneComposition => {
+                match self.submit_plane_composition(frame, storage, gate, mode) {
+                    Ok(decision) => decision,
+                    Err(BackendError::Unsupported(_)) => {
+                        BackendDecision::Rejected(Reason::Unsupported)
+                    }
+                    Err(_) => BackendDecision::Rejected(Reason::Unavailable),
+                }
+            }
+            PresentationPath::FullSystemComposition => {
+                self.submit_full_composition(frame, storage, gate, mode)
             }
         }
     }
@@ -849,23 +1015,44 @@ impl PresentationBackend for DrmKmsBackend {
     ) -> BackendDecision {
         DrmKmsBackend::submit_system(self, output_id, output_generation, layers)
     }
+
+    fn submit_system_with_gate(
+        &mut self,
+        output_id: u64,
+        output_generation: u32,
+        layers: &[SystemLayer],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> BackendDecision {
+        DrmKmsBackend::submit_system_gated(self, output_id, output_generation, layers, gate, mode)
+    }
+
     fn submit(&mut self, frame: &BackendFrame, storage: &[BorrowedFd<'_>]) -> BackendDecision {
-        if !self.enabled {
-            return BackendDecision::Uncertain(Reason::Unavailable);
+        let decision = self.submit_gated(frame, storage, &OPEN_COMMIT_GATE, CommitMode::Ordinary);
+        if matches!(decision, BackendDecision::Queued) && self.pending_commit.is_some() {
+            self.complete_pending_commit_inner()
+        } else {
+            decision
         }
-        match frame.path {
-            PresentationPath::DirectScanout => self.submit_direct(frame, storage),
-            PresentationPath::PlaneComposition => {
-                match self.submit_plane_composition(frame, storage) {
-                    Ok(decision) => decision,
-                    Err(BackendError::Unsupported(_)) => {
-                        BackendDecision::Rejected(Reason::Unsupported)
-                    }
-                    Err(_) => BackendDecision::Rejected(Reason::Unavailable),
-                }
-            }
-            PresentationPath::FullSystemComposition => self.submit_full_composition(frame, storage),
-        }
+    }
+
+    fn submit_with_gate(
+        &mut self,
+        frame: &BackendFrame,
+        storage: &[BorrowedFd<'_>],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> BackendDecision {
+        self.submit_gated(frame, storage, gate, mode)
+    }
+
+    fn has_pending_commit(&self) -> bool {
+        self.pending_commit.is_some()
+    }
+
+    fn complete_pending_commit(&mut self) -> Option<BackendDecision> {
+        self.pending_commit.as_ref()?;
+        Some(self.complete_pending_commit_inner())
     }
 
     fn set_session_enabled(&mut self, enabled: bool) -> Result<(), BackendError> {
@@ -1108,6 +1295,7 @@ fn apply_stop_ops(atomic: &mut dyn AtomicCommit, output: &DrmOutput) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
 fn run_present_commit(
     atomic: &mut dyn AtomicCommit,
     output: &DrmOutput,
@@ -1115,6 +1303,13 @@ fn run_present_commit(
     submission_sequence: u64,
 ) -> Result<(), BackendError> {
     apply_present_ops(atomic, output, planes)?;
+    run_present_commit_only(atomic, submission_sequence)
+}
+
+fn run_present_commit_only(
+    atomic: &mut dyn AtomicCommit,
+    submission_sequence: u64,
+) -> Result<(), BackendError> {
     let flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
     let rc = atomic.commit(flags, Some(submission_sequence));
     if rc != 0 {
@@ -1129,6 +1324,7 @@ fn commit_evidence_error(err: BackendError) -> BackendError {
     BackendError::CommitUnknown(format!("post-commit evidence failed: {err}"))
 }
 
+#[cfg(test)]
 fn present_with_evidence<C, W, P>(
     output_id: u64,
     submission_sequence: u64,
@@ -1348,6 +1544,13 @@ struct ImportedFb {
     handles: Vec<u32>,
 }
 
+struct PendingDrmPresent {
+    output: DrmOutput,
+    output_id: u64,
+    submission_sequence: u64,
+    planes: Vec<PlaneRequest>,
+}
+
 pub type DeviceOpener = Arc<dyn Fn(&Path) -> Result<SeatDevice, BackendError> + Send + Sync>;
 
 pub struct DrmKmsDevice {
@@ -1361,6 +1564,7 @@ pub struct DrmKmsDevice {
     imported: HashMap<u32, ImportedFb>,
     opener: Option<DeviceOpener>,
     full_composition: HashMap<u64, bool>,
+    pending_present: Option<PendingDrmPresent>,
 }
 
 impl DrmKmsDevice {
@@ -1400,6 +1604,7 @@ impl DrmKmsDevice {
             imported: HashMap::new(),
             opener,
             full_composition: HashMap::new(),
+            pending_present: None,
         };
         device.probe(expected_outputs)?;
         Ok(device)
@@ -1770,26 +1975,89 @@ impl DrmKmsDevice {
         planes: &[PlaneRequest],
         timeout: Duration,
     ) -> Result<FlipCompletion, BackendError> {
+        self.commit_present_gated(
+            output_id,
+            submission_sequence,
+            planes,
+            &OPEN_COMMIT_GATE,
+            CommitMode::Ordinary,
+        )?;
+        self.complete_present(timeout)?
+            .ok_or_else(|| BackendError::Unavailable("no pending DRM commit".to_string()))
+    }
+
+    fn commit_present_gated(
+        &mut self,
+        output_id: u64,
+        submission_sequence: u64,
+        planes: &[PlaneRequest],
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> Result<PresentCommit, BackendError> {
+        if self.pending_present.is_some() {
+            return Err(BackendError::Unavailable(
+                "previous DRM commit still awaits completion".to_string(),
+            ));
+        }
         let output = self
             .output(output_id)
             .cloned()
             .ok_or_else(|| BackendError::Unavailable("unknown DRM output".to_string()))?;
         let fd = self.fd.as_raw_fd();
-        present_with_evidence(
-            output_id,
-            submission_sequence,
-            || {
-                let mut atomic = LibDrmAtomic::new(&self.lib, fd)?;
-                run_present_commit(&mut atomic, &output, planes, submission_sequence)
-            },
-            || self.wait_flip(fd, submission_sequence, timeout),
-            || {
-                let crtc_active = self.read_crtc_active(&output);
-                let plane_states = self.plane_states_for(output_id)?;
-                require_flip_evidence(output_id, &output, planes, &plane_states, crtc_active)?;
-                Ok(plane_states)
-            },
-        )
+        let mut atomic = LibDrmAtomic::new(&self.lib, fd)?;
+        apply_present_ops(&mut atomic, &output, planes)?;
+        let committed = gate.run_commit(mode, &mut || {
+            run_present_commit_only(&mut atomic, submission_sequence)
+        });
+        drop(atomic);
+        match committed {
+            Ok(()) => {
+                self.pending_present = Some(PendingDrmPresent {
+                    output,
+                    output_id,
+                    submission_sequence,
+                    planes: planes.to_vec(),
+                });
+                Ok(PresentCommit::Committed)
+            }
+            Err(CommitError::Refused(CommitRefusal::Sealed)) => {
+                Err(BackendError::Unavailable("effects are sealed".to_string()))
+            }
+            Err(CommitError::Refused(CommitRefusal::Busy)) => {
+                Err(BackendError::CommitUnknown("write port busy".to_string()))
+            }
+            Err(CommitError::Backend(err)) => Err(err),
+        }
+    }
+
+    fn complete_present(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<FlipCompletion>, BackendError> {
+        let Some(pending) = self.pending_present.take() else {
+            return Ok(None);
+        };
+        let fd = self.fd.as_raw_fd();
+        let vblank = self
+            .wait_flip(fd, pending.submission_sequence, timeout)
+            .map_err(commit_evidence_error)?;
+        let crtc_active = self.read_crtc_active(&pending.output);
+        let plane_states = self.plane_states_for(pending.output_id)?;
+        require_flip_evidence(
+            pending.output_id,
+            &pending.output,
+            &pending.planes,
+            &plane_states,
+            crtc_active,
+        )?;
+        Ok(Some(FlipCompletion {
+            output_id: pending.output_id,
+            output_generation: 0,
+            output_frame_id: pending.submission_sequence,
+            submission_sequence: pending.submission_sequence,
+            vblank,
+            planes: plane_states,
+        }))
     }
 
     fn wait_flip(
@@ -2196,6 +2464,25 @@ impl KmsOps for DrmKmsDevice {
         self.present_planes(output_id, submission_sequence, planes, timeout)
     }
 
+    fn commit_present_with_gate(
+        &mut self,
+        output_id: u64,
+        submission_sequence: u64,
+        planes: &[PlaneRequest],
+        _timeout: Duration,
+        gate: &dyn CommitGate,
+        mode: CommitMode,
+    ) -> Result<PresentCommit, BackendError> {
+        self.commit_present_gated(output_id, submission_sequence, planes, gate, mode)
+    }
+
+    fn complete_present(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<FlipCompletion>, BackendError> {
+        DrmKmsDevice::complete_present(self, timeout)
+    }
+
     fn stop_scanout(
         &mut self,
         output_id: u64,
@@ -2378,6 +2665,297 @@ fn plane_type_from_props(
         .unwrap_or(PlaneType::Overlay)
 }
 
+/// Read-only kernel scanout state for one DRM card, used by the
+/// release-designated rescue entry to prove an empty initial state without
+/// trusting a Seatloom startup record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanoutObservation {
+    pub card_rdev: u64,
+    pub crtc_ids: Vec<u32>,
+    pub active_crtcs: Vec<u32>,
+    pub plane_ids: Vec<u32>,
+    pub bound_planes: Vec<u32>,
+    pub connected_connectors: usize,
+    pub bound_connectors: Vec<u32>,
+}
+
+impl ScanoutObservation {
+    pub fn is_stopped(&self) -> bool {
+        self.active_crtcs.is_empty()
+            && self.bound_planes.is_empty()
+            && self.bound_connectors.is_empty()
+    }
+
+    pub fn readback(&self) -> String {
+        format!(
+            "rdev={} crtcs={} active_crtcs={:?} planes={} bound_planes={:?} connected_connectors={} bound_connectors={:?}",
+            self.card_rdev,
+            self.crtc_ids.len(),
+            self.active_crtcs,
+            self.plane_ids.len(),
+            self.bound_planes,
+            self.connected_connectors,
+            self.bound_connectors
+        )
+    }
+}
+
+/// Readable KMS state source for one already-opened and identity-checked
+/// card descriptor. The production driver wraps libdrm; tests use an
+/// injected driver to distinguish a clean stopped readback from enumeration
+/// or required-property failures.
+pub trait ScanoutProbe {
+    fn resources(&self, fd: c_int) -> Result<(Vec<u32>, Vec<u32>), BackendError>;
+    fn crtc_active(&self, fd: c_int, crtc_id: u32) -> Result<bool, BackendError>;
+    fn connector_state(&self, fd: c_int, connector_id: u32) -> Result<(bool, u64), BackendError>;
+    fn planes(&self, fd: c_int) -> Result<Vec<u32>, BackendError>;
+    fn plane_bound(&self, fd: c_int, plane_id: u32) -> Result<bool, BackendError>;
+}
+
+struct DrmProbe<'a> {
+    lib: &'a LibDrm,
+}
+
+impl ScanoutProbe for DrmProbe<'_> {
+    fn resources(&self, fd: c_int) -> Result<(Vec<u32>, Vec<u32>), BackendError> {
+        let res = unsafe { (self.lib.get_resources)(fd) };
+        if res.is_null() {
+            return Err(BackendError::Unavailable(
+                "DRM resources unavailable".to_string(),
+            ));
+        }
+        let res_ref = unsafe { &*res };
+        let crtcs = drm_u32_list(res_ref.crtcs, res_ref.count_crtcs, "CRTC");
+        let connectors = drm_u32_list(res_ref.connectors, res_ref.count_connectors, "connector");
+        unsafe { (self.lib.free_resources)(res) };
+        Ok((crtcs?, connectors?))
+    }
+
+    fn crtc_active(&self, fd: c_int, crtc_id: u32) -> Result<bool, BackendError> {
+        let crtc = unsafe { (self.lib.get_crtc)(fd, crtc_id) };
+        if crtc.is_null() {
+            return Err(BackendError::Protocol(format!(
+                "DRM CRTC {crtc_id} state unavailable"
+            )));
+        }
+        let active = unsafe { (&*crtc).mode_valid != 0 || (&*crtc).buffer_id != 0 };
+        unsafe { (self.lib.free_crtc)(crtc) };
+        let property_active =
+            drm_required_property_value(fd, self.lib, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE")?;
+        Ok(active || property_active != 0)
+    }
+
+    fn connector_state(&self, fd: c_int, connector_id: u32) -> Result<(bool, u64), BackendError> {
+        let connector = unsafe { (self.lib.get_connector)(fd, connector_id) };
+        if connector.is_null() {
+            return Err(BackendError::Protocol(format!(
+                "DRM connector {connector_id} state unavailable"
+            )));
+        }
+        let connected = unsafe { (&*connector).connection } == DRM_MODE_CONNECTED;
+        unsafe { (self.lib.free_connector)(connector) };
+        let crtc_id = drm_required_property_value(
+            fd,
+            self.lib,
+            connector_id,
+            DRM_MODE_OBJECT_CONNECTOR,
+            "CRTC_ID",
+        )?;
+        Ok((connected, crtc_id))
+    }
+
+    fn planes(&self, fd: c_int) -> Result<Vec<u32>, BackendError> {
+        let plane_res = unsafe { (self.lib.get_plane_resources)(fd) };
+        if plane_res.is_null() {
+            return Err(BackendError::Protocol(
+                "DRM plane resources unavailable".to_string(),
+            ));
+        }
+        let plane_res_ref = unsafe { &*plane_res };
+        if plane_res_ref.count_planes > 0 && plane_res_ref.planes.is_null() {
+            unsafe { (self.lib.free_plane_resources)(plane_res) };
+            return Err(BackendError::Protocol(
+                "DRM plane list unavailable".to_string(),
+            ));
+        }
+        let ids = if plane_res_ref.count_planes == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    plane_res_ref.planes,
+                    plane_res_ref.count_planes as usize,
+                )
+            }
+            .to_vec()
+        };
+        unsafe { (self.lib.free_plane_resources)(plane_res) };
+        Ok(ids)
+    }
+
+    fn plane_bound(&self, fd: c_int, plane_id: u32) -> Result<bool, BackendError> {
+        let plane = unsafe { (self.lib.get_plane)(fd, plane_id) };
+        if plane.is_null() {
+            return Err(BackendError::Protocol(format!(
+                "DRM plane {plane_id} state unavailable"
+            )));
+        }
+        let bound = unsafe { (&*plane).fb_id != 0 || (&*plane).crtc_id != 0 };
+        unsafe { (self.lib.free_plane)(plane) };
+        Ok(bound)
+    }
+}
+
+fn probe_scanout_observation_on_fd(
+    fd: c_int,
+    card_rdev: u64,
+    probe: &dyn ScanoutProbe,
+) -> Result<ScanoutObservation, BackendError> {
+    let (crtc_ids, connector_ids) = probe.resources(fd)?;
+    let mut active_crtcs = Vec::new();
+    for crtc_id in &crtc_ids {
+        if probe.crtc_active(fd, *crtc_id)? {
+            active_crtcs.push(*crtc_id);
+        }
+    }
+    let mut connected_connectors = 0usize;
+    let mut bound_connectors = Vec::new();
+    for connector_id in &connector_ids {
+        let (connected, crtc_id) = probe.connector_state(fd, *connector_id)?;
+        if connected {
+            connected_connectors += 1;
+            if crtc_id != 0 {
+                bound_connectors.push(*connector_id);
+            }
+        }
+    }
+    let plane_ids = probe.planes(fd)?;
+    let mut bound_planes = Vec::new();
+    for plane_id in &plane_ids {
+        if probe.plane_bound(fd, *plane_id)? {
+            bound_planes.push(*plane_id);
+        }
+    }
+    Ok(ScanoutObservation {
+        card_rdev,
+        crtc_ids,
+        active_crtcs,
+        plane_ids,
+        bound_planes,
+        connected_connectors,
+        bound_connectors,
+    })
+}
+
+fn drm_required_property_value(
+    fd: c_int,
+    lib: &LibDrm,
+    object_id: u32,
+    object_type: u32,
+    wanted: &str,
+) -> Result<u64, BackendError> {
+    let props = unsafe { (lib.obj_get_props)(fd, object_id, object_type) };
+    if props.is_null() {
+        return Err(BackendError::Protocol(format!(
+            "DRM object {object_id} properties unavailable"
+        )));
+    }
+    let props_ref = unsafe { &*props };
+    if props_ref.count_props > 0 && (props_ref.props.is_null() || props_ref.prop_values.is_null()) {
+        unsafe { (lib.free_obj_props)(props) };
+        return Err(BackendError::Protocol(format!(
+            "DRM object {object_id} property arrays unavailable"
+        )));
+    }
+    let mut value = None;
+    for index in 0..props_ref.count_props as usize {
+        let prop_id = unsafe { *props_ref.props.add(index) };
+        let property = unsafe { (lib.get_property)(fd, prop_id) };
+        if property.is_null() {
+            unsafe { (lib.free_obj_props)(props) };
+            return Err(BackendError::Protocol(format!(
+                "DRM property {prop_id} metadata unavailable"
+            )));
+        }
+        let name = unsafe { DynLib::cstr_name((&*property).name.as_ptr()) };
+        unsafe { (lib.free_property)(property) };
+        if name == wanted {
+            value = Some(unsafe { *props_ref.prop_values.add(index) });
+            break;
+        }
+    }
+    unsafe { (lib.free_obj_props)(props) };
+    value.ok_or_else(|| {
+        BackendError::Protocol(format!(
+            "DRM object {object_id} missing required property {wanted}"
+        ))
+    })
+}
+
+fn drm_u32_list(ptr: *mut u32, count: i32, label: &str) -> Result<Vec<u32>, BackendError> {
+    if count < 0 {
+        return Err(BackendError::Protocol(format!(
+            "DRM {label} count is negative"
+        )));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err(BackendError::Protocol(format!(
+            "DRM {label} list is unavailable"
+        )));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, count as usize).to_vec() })
+}
+
+/// Read the kernel KMS state of `card_path` without taking DRM master. The
+/// rescue entry only writes first-boot evidence when every CRTC is inactive
+/// and no plane or connector is bound to scanout. All reads happen on the
+/// already-opened card descriptor; any enumeration or required-property
+/// failure is an error, never an empty state.
+pub fn probe_scanout_state(card_path: &Path) -> Result<ScanoutObservation, BackendError> {
+    let c_path = std::ffi::CString::new(card_path.to_string_lossy().as_bytes())
+        .map_err(|_| BackendError::Unavailable("invalid DRM card path".to_string()))?;
+    let raw = unsafe {
+        nix::libc::open(
+            c_path.as_ptr(),
+            nix::libc::O_RDONLY | nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW,
+        )
+    };
+    if raw < 0 {
+        return Err(BackendError::Unavailable(format!(
+            "open {}: {}",
+            card_path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `open` returned a new descriptor owned by this function.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let stat = nix::sys::stat::fstat(fd.as_raw_fd())
+        .map_err(|err| BackendError::Unavailable(format!("stat {}: {err}", card_path.display())))?;
+    if !nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
+        .contains(nix::sys::stat::SFlag::S_IFCHR)
+    {
+        return Err(BackendError::Unavailable(format!(
+            "DRM card {} is not a character device",
+            card_path.display()
+        )));
+    }
+    let card_rdev = stat.st_rdev;
+    let fd_raw = fd.as_raw_fd();
+    let lib = LibDrm::load()?;
+    if unsafe { (lib.set_client_cap)(fd_raw, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) } != 0
+        || unsafe { (lib.set_client_cap)(fd_raw, DRM_CLIENT_CAP_ATOMIC, 1) } != 0
+    {
+        return Err(BackendError::Unsupported(
+            "DRM universal planes or atomic properties are unavailable".to_string(),
+        ));
+    }
+    let probe = DrmProbe { lib: &lib };
+    probe_scanout_observation_on_fd(fd_raw, card_rdev, &probe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2385,6 +2963,7 @@ mod tests {
     use crate::trusted_ui::TrustedLayerKind;
     use seatloom_protocol::PlaneDesc;
     use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct MockAudit {
@@ -2417,6 +2996,7 @@ mod tests {
         destroyed: Vec<FramebufferId>,
         next_fb: u32,
         present_calls: usize,
+        pending_completion: Option<Result<FlipCompletion, BackendError>>,
         audit: std::sync::Arc<std::sync::Mutex<MockAudit>>,
     }
 
@@ -2452,6 +3032,7 @@ mod tests {
                 allocations: Vec::new(),
                 destroyed: Vec::new(),
                 present_calls: 0,
+                pending_completion: None,
                 audit: std::sync::Arc::new(std::sync::Mutex::new(MockAudit::default())),
             }
         }
@@ -2466,6 +3047,75 @@ mod tests {
                 .allocations
                 .push((fb, format, plane));
             fb
+        }
+
+        fn prepare_commit(
+            &mut self,
+            output_id: u64,
+            submission_sequence: u64,
+            planes: &[PlaneRequest],
+        ) -> Result<(), BackendError> {
+            self.present_calls += 1;
+            self.audit.lock().expect("audit").present_calls += 1;
+            if let Some(err) = &self.fail_present {
+                return Err(err.clone());
+            }
+            if let Some(err) = self.fail_after_commit.clone() {
+                self.pending_completion = Some(Err(err));
+                return Ok(());
+            }
+            if let Some(err) = self.fail_plane_query.clone() {
+                self.pending_completion = Some(Err(err));
+                return Ok(());
+            }
+            if self.fail_plane_present
+                && planes
+                    .iter()
+                    .any(|plane| plane.plane_type == PlaneType::Overlay)
+            {
+                return Err(BackendError::Unsupported(
+                    "plane present rejected".to_string(),
+                ));
+            }
+            self.plane_count = planes.len();
+            self.recorded.push(format!("present:{}", planes.len()));
+            self.last_planes = planes
+                .iter()
+                .map(|plane| PlaneState {
+                    plane_id: 50 + plane.plane_type as u32,
+                    plane_type: plane.plane_type,
+                    crtc_id: 20,
+                    fb_id: plane.fb.0,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: plane.width << 16,
+                    src_h: plane.height << 16,
+                    crtc_x: 0,
+                    crtc_y: 0,
+                    crtc_w: plane.width,
+                    crtc_h: plane.height,
+                    zpos: plane.zpos,
+                })
+                .collect();
+            if self.misbind_flip {
+                for plane in &mut self.last_planes {
+                    plane.crtc_id = 0;
+                }
+            }
+            self.pending_completion = Some(Ok(FlipCompletion {
+                output_id,
+                output_generation: 1,
+                output_frame_id: submission_sequence,
+                submission_sequence,
+                vblank: VblankStamp {
+                    sequence: 7,
+                    tv_sec: 1,
+                    tv_usec: 2,
+                    monotonic_time_ns: 1_000_002_000,
+                },
+                planes: self.last_planes.clone(),
+            }));
+            Ok(())
         }
     }
 
@@ -2538,85 +3188,54 @@ mod tests {
             output_id: u64,
             submission_sequence: u64,
             planes: &[PlaneRequest],
-            _timeout: Duration,
+            timeout: Duration,
         ) -> Result<FlipCompletion, BackendError> {
-            self.present_calls += 1;
-            self.audit.lock().expect("audit").present_calls += 1;
-            if let Some(err) = &self.fail_present {
-                return Err(err.clone());
-            }
-            if let Some(err) = self.fail_after_commit.clone() {
-                return present_with_evidence(
-                    output_id,
-                    submission_sequence,
-                    || Ok(()),
-                    || Err(err),
-                    || Ok(self.last_planes.clone()),
-                );
-            }
-            if let Some(err) = self.fail_plane_query.clone() {
-                return present_with_evidence(
-                    output_id,
-                    submission_sequence,
-                    || Ok(()),
-                    || {
-                        Ok(VblankStamp {
-                            sequence: 7,
-                            tv_sec: 1,
-                            tv_usec: 2,
-                            monotonic_time_ns: 1_000_002_000,
-                        })
-                    },
-                    || Err(err),
-                );
-            }
-            if self.fail_plane_present
-                && planes
-                    .iter()
-                    .any(|plane| plane.plane_type == PlaneType::Overlay)
-            {
-                return Err(BackendError::Unsupported(
-                    "plane present rejected".to_string(),
-                ));
-            }
-            self.plane_count = planes.len();
-            self.recorded.push(format!("present:{}", planes.len()));
-            self.last_planes = planes
-                .iter()
-                .map(|plane| PlaneState {
-                    plane_id: 50 + plane.plane_type as u32,
-                    plane_type: plane.plane_type,
-                    crtc_id: 20,
-                    fb_id: plane.fb.0,
-                    src_x: 0,
-                    src_y: 0,
-                    src_w: plane.width << 16,
-                    src_h: plane.height << 16,
-                    crtc_x: 0,
-                    crtc_y: 0,
-                    crtc_w: plane.width,
-                    crtc_h: plane.height,
-                    zpos: plane.zpos,
-                })
-                .collect();
-            if self.misbind_flip {
-                for plane in &mut self.last_planes {
-                    plane.crtc_id = 0;
-                }
-            }
-            Ok(FlipCompletion {
+            self.commit_present_with_gate(
                 output_id,
-                output_generation: 1,
-                output_frame_id: submission_sequence,
                 submission_sequence,
-                vblank: VblankStamp {
-                    sequence: 7,
-                    tv_sec: 1,
-                    tv_usec: 2,
-                    monotonic_time_ns: 1_000_002_000,
+                planes,
+                timeout,
+                &OPEN_COMMIT_GATE,
+                CommitMode::Ordinary,
+            )?;
+            self.complete_present(timeout)?
+                .ok_or_else(|| BackendError::Unavailable("no pending mock commit".to_string()))
+        }
+
+        fn commit_present_with_gate(
+            &mut self,
+            output_id: u64,
+            submission_sequence: u64,
+            planes: &[PlaneRequest],
+            _timeout: Duration,
+            gate: &dyn CommitGate,
+            mode: CommitMode,
+        ) -> Result<PresentCommit, BackendError> {
+            let mut prepared = None;
+            let committed = gate.run_commit(mode, &mut || {
+                prepared = Some(self.prepare_commit(output_id, submission_sequence, planes));
+                Ok(())
+            });
+            match committed {
+                Ok(()) => match prepared.expect("commit gate ran") {
+                    Ok(()) => Ok(PresentCommit::Committed),
+                    Err(err) => Err(err),
                 },
-                planes: self.last_planes.clone(),
-            })
+                Err(CommitError::Refused(CommitRefusal::Sealed)) => {
+                    Err(BackendError::Unavailable("effects are sealed".to_string()))
+                }
+                Err(CommitError::Refused(CommitRefusal::Busy)) => {
+                    Err(BackendError::CommitUnknown("write port busy".to_string()))
+                }
+                Err(CommitError::Backend(err)) => Err(err),
+            }
+        }
+
+        fn complete_present(
+            &mut self,
+            _timeout: Duration,
+        ) -> Result<Option<FlipCompletion>, BackendError> {
+            self.pending_completion.take().transpose()
         }
 
         fn stop_scanout(
@@ -2737,6 +3356,98 @@ mod tests {
         let completion = backend.last_flip().expect("flip evidence");
         assert_eq!(completion.vblank.sequence, 7);
         assert_eq!(completion.planes.len(), 1);
+    }
+
+    struct CountingCommitGate {
+        commits: AtomicUsize,
+    }
+
+    impl CommitGate for CountingCommitGate {
+        fn run_commit(
+            &self,
+            _mode: CommitMode,
+            commit: &mut dyn FnMut() -> Result<(), BackendError>,
+        ) -> Result<(), CommitError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            commit().map_err(CommitError::Backend)
+        }
+    }
+
+    struct SealedCommitGate;
+
+    impl CommitGate for SealedCommitGate {
+        fn run_commit(
+            &self,
+            _mode: CommitMode,
+            _commit: &mut dyn FnMut() -> Result<(), BackendError>,
+        ) -> Result<(), CommitError> {
+            Err(CommitError::Refused(CommitRefusal::Sealed))
+        }
+    }
+
+    #[test]
+    fn drm_commit_and_flip_completion_are_separate_under_the_write_gate() {
+        let gate = CountingCommitGate {
+            commits: AtomicUsize::new(0),
+        };
+        let mut backend = DrmKmsBackend::new(
+            Box::new(MockKms::new()),
+            Arc::new(crate::model::SystemClock),
+        );
+        let decision = backend.submit_with_gate(
+            &frame(PresentationPath::DirectScanout, Vec::new()),
+            &[],
+            &gate,
+            CommitMode::Ordinary,
+        );
+        assert!(
+            matches!(decision, BackendDecision::Queued),
+            "a real commit must return a queued completion receipt, not wait for flip inside the gate"
+        );
+        assert!(backend.has_pending_commit());
+        assert_eq!(gate.commits.load(Ordering::SeqCst), 1);
+        let completed = backend
+            .complete_pending_commit()
+            .expect("pending completion");
+        assert!(matches!(completed, BackendDecision::Presented(_)));
+        assert_eq!(
+            gate.commits.load(Ordering::SeqCst),
+            1,
+            "flip completion must not re-enter the commit gate"
+        );
+        assert!(!backend.has_pending_commit());
+        assert!(backend.last_flip().is_some());
+    }
+
+    #[test]
+    fn sealed_commit_gate_refuses_the_drm_commit_and_reclaims_uncommitted_fb() {
+        let mock = MockKms::new();
+        let audit = mock.audit.clone();
+        let mut backend = DrmKmsBackend::new(Box::new(mock), Arc::new(crate::model::SystemClock));
+        let decision = backend.submit_with_gate(
+            &frame(PresentationPath::DirectScanout, Vec::new()),
+            &[],
+            &SealedCommitGate,
+            CommitMode::Ordinary,
+        );
+        assert!(matches!(
+            decision,
+            BackendDecision::Rejected(Reason::Unavailable)
+        ));
+        assert_eq!(
+            audit.lock().expect("audit").present_calls,
+            0,
+            "a sealed write port must not invoke the KMS commit"
+        );
+        assert!(
+            audit
+                .lock()
+                .expect("audit")
+                .destroyed
+                .contains(&FramebufferId(100)),
+            "an uncommitted imported fb must be reclaimed"
+        );
+        assert!(!backend.has_pending_commit());
     }
 
     #[test]
@@ -3861,5 +4572,137 @@ mod tests {
         backend.set_session_enabled(false).expect("disable");
         backend.set_session_enabled(true).expect("enable");
         assert_eq!(backend.probed_paths(1), Some(reopened));
+    }
+
+    #[test]
+    fn scanout_probe_never_treats_unreadable_objects_as_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular = dir.path().join("card0");
+        std::fs::write(&regular, b"not a device").expect("regular file");
+        assert!(
+            probe_scanout_state(&regular).is_err(),
+            "a regular file is not a DRM card"
+        );
+        assert!(
+            probe_scanout_state(Path::new("/dev/null")).is_err(),
+            "a character device without DRM resources must fail, never report stopped"
+        );
+        let stopped = ScanoutObservation {
+            card_rdev: 1,
+            crtc_ids: vec![1],
+            active_crtcs: Vec::new(),
+            plane_ids: vec![2],
+            bound_planes: Vec::new(),
+            connected_connectors: 1,
+            bound_connectors: Vec::new(),
+        };
+        assert!(stopped.is_stopped());
+        let mut active = stopped.clone();
+        active.active_crtcs.push(1);
+        assert!(!active.is_stopped());
+        let mut bound = stopped.clone();
+        bound.bound_planes.push(2);
+        assert!(!bound.is_stopped());
+        let mut connector = stopped;
+        connector.bound_connectors.push(3);
+        assert!(!connector.is_stopped());
+    }
+
+    struct FakeScanoutProbe {
+        resources: Result<(Vec<u32>, Vec<u32>), ()>,
+        active_crtc: Result<bool, ()>,
+        connector: Result<(bool, u64), ()>,
+        planes: Result<Vec<u32>, ()>,
+        bound_plane: Result<bool, ()>,
+    }
+
+    impl FakeScanoutProbe {
+        fn clean() -> Self {
+            Self {
+                resources: Ok((vec![40], vec![30])),
+                active_crtc: Ok(false),
+                connector: Ok((true, 0)),
+                planes: Ok(vec![35]),
+                bound_plane: Ok(false),
+            }
+        }
+    }
+
+    impl ScanoutProbe for FakeScanoutProbe {
+        fn resources(&self, _fd: c_int) -> Result<(Vec<u32>, Vec<u32>), BackendError> {
+            self.resources
+                .clone()
+                .map_err(|_| BackendError::Protocol("resources failed".to_string()))
+        }
+
+        fn crtc_active(&self, _fd: c_int, _crtc_id: u32) -> Result<bool, BackendError> {
+            self.active_crtc
+                .map_err(|_| BackendError::Protocol("CRTC ACTIVE missing".to_string()))
+        }
+
+        fn connector_state(
+            &self,
+            _fd: c_int,
+            _connector_id: u32,
+        ) -> Result<(bool, u64), BackendError> {
+            self.connector
+                .map_err(|_| BackendError::Protocol("connector CRTC_ID missing".to_string()))
+        }
+
+        fn planes(&self, _fd: c_int) -> Result<Vec<u32>, BackendError> {
+            self.planes
+                .clone()
+                .map_err(|_| BackendError::Protocol("plane enumeration failed".to_string()))
+        }
+
+        fn plane_bound(&self, _fd: c_int, _plane_id: u32) -> Result<bool, BackendError> {
+            self.bound_plane
+                .map_err(|_| BackendError::Protocol("plane state missing".to_string()))
+        }
+    }
+
+    #[test]
+    fn scanout_probe_distinguishes_complete_stopped_readback_from_failures() {
+        let clean = probe_scanout_observation_on_fd(0, 1234, &FakeScanoutProbe::clean())
+            .expect("clean readback");
+        assert!(clean.is_stopped());
+        assert_eq!(clean.card_rdev, 1234);
+        assert_eq!(clean.crtc_ids, vec![40]);
+        assert_eq!(clean.plane_ids, vec![35]);
+        assert_eq!(clean.connected_connectors, 1);
+
+        let mut failed = FakeScanoutProbe::clean();
+        failed.resources = Err(());
+        assert!(probe_scanout_observation_on_fd(0, 1234, &failed).is_err());
+
+        let mut failed = FakeScanoutProbe::clean();
+        failed.active_crtc = Err(());
+        assert!(probe_scanout_observation_on_fd(0, 1234, &failed).is_err());
+
+        let mut failed = FakeScanoutProbe::clean();
+        failed.connector = Err(());
+        assert!(probe_scanout_observation_on_fd(0, 1234, &failed).is_err());
+
+        let mut failed = FakeScanoutProbe::clean();
+        failed.planes = Err(());
+        assert!(probe_scanout_observation_on_fd(0, 1234, &failed).is_err());
+
+        let mut bound = FakeScanoutProbe::clean();
+        bound.bound_plane = Ok(true);
+        assert!(!probe_scanout_observation_on_fd(0, 1234, &bound)
+            .expect("bound plane readback")
+            .is_stopped());
+
+        let mut active = FakeScanoutProbe::clean();
+        active.active_crtc = Ok(true);
+        assert!(!probe_scanout_observation_on_fd(0, 1234, &active)
+            .expect("active CRTC readback")
+            .is_stopped());
+
+        let mut bound = FakeScanoutProbe::clean();
+        bound.connector = Ok((true, 40));
+        assert!(!probe_scanout_observation_on_fd(0, 1234, &bound)
+            .expect("bound connector readback")
+            .is_stopped());
     }
 }

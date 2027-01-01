@@ -44,7 +44,7 @@ pub enum ManagedError {
     InvalidDevice { path: PathBuf, reason: String },
     #[error("TakeDevice returned a different device than the configured card")]
     DeviceMismatch,
-    #[error("TakeDevice fd could not become DRM master")]
+    #[error("TakeDevice fd does not hold DRM master")]
     NotMaster,
     #[error("device session is not active")]
     InactiveDevice,
@@ -763,20 +763,50 @@ struct ActiveDevice {
     master: bool,
 }
 
-const DRM_IOCTL_SET_MASTER: nix::libc::c_ulong = 0x641e;
+const DRM_IOCTL_AUTH_MAGIC: nix::libc::c_ulong = 0x40046411;
 const DRM_MAJOR: u32 = 226;
 
-fn claim_drm_master(fd: RawFd, device_major: u32) -> Result<bool, ManagedError> {
+#[repr(C)]
+struct DrmAuth {
+    magic: u32,
+}
+
+// logind opens the card and calls SET_MASTER before handing the fd to the
+// controller, and the kernel only permits SET_MASTER from the opening task or
+// CAP_SYS_ADMIN. A non-root seatloomd therefore proves the handed fd is the
+// current master instead of claiming it: AUTH_MAGIC is master-only, and the
+// reserved magic 0 is never allocated, so a master fails the lookup with
+// EINVAL while a non-master is refused with EACCES.
+fn verify_drm_master(fd: RawFd, device_major: u32) -> Result<bool, ManagedError> {
+    probe_drm_master(device_major, |request| {
+        let auth = DrmAuth { magic: 0 };
+        // SAFETY: the fd belongs to the verified TakeDevice result and the
+        // ioctl reads one caller-provided drm_auth value.
+        if unsafe { nix::libc::ioctl(fd, request, &auth) } == 0 {
+            Ok(())
+        } else {
+            Err(nix::errno::Errno::last())
+        }
+    })
+}
+
+fn probe_drm_master(
+    device_major: u32,
+    ioctl: impl FnOnce(nix::libc::c_ulong) -> Result<(), nix::errno::Errno>,
+) -> Result<bool, ManagedError> {
     if device_major != DRM_MAJOR {
         return Ok(false);
     }
-    // SAFETY: the fd belongs to the verified TakeDevice result and this
-    // ioctl takes no pointer argument.
-    let result = unsafe { nix::libc::ioctl(fd, DRM_IOCTL_SET_MASTER) };
-    if result == 0 {
-        Ok(true)
-    } else {
-        Err(ManagedError::NotMaster)
+    match ioctl(DRM_IOCTL_AUTH_MAGIC) {
+        Ok(()) => Ok(true),
+        Err(errno) => classify_drm_master_errno(errno),
+    }
+}
+
+fn classify_drm_master_errno(errno: nix::errno::Errno) -> Result<bool, ManagedError> {
+    match errno {
+        nix::errno::Errno::EINVAL => Ok(true),
+        _ => Err(ManagedError::NotMaster),
     }
 }
 
@@ -811,6 +841,7 @@ pub struct ManagedSeatSession {
     isolated: bool,
     revoked: bool,
     closed: bool,
+    release_settled: bool,
     current_owner_verified: bool,
 }
 
@@ -953,7 +984,7 @@ impl ManagedSeatSession {
             let _ = authority.release_control(&owner, &session_path);
             return Err(ManagedError::InactiveDevice);
         }
-        let master = match claim_drm_master(taken.fd.as_raw_fd(), device.major) {
+        let master = match verify_drm_master(taken.fd.as_raw_fd(), device.major) {
             Ok(master) => master,
             Err(err) => {
                 let _ = authority.release_device(&owner, &session_path, device.major, device.minor);
@@ -996,6 +1027,7 @@ impl ManagedSeatSession {
             isolated: false,
             revoked: false,
             closed: false,
+            release_settled: false,
             current_owner_verified: true,
         })
     }
@@ -1075,6 +1107,18 @@ impl ManagedSeatSession {
 
     pub fn device_node(&self) -> &DeviceNode {
         &self.device
+    }
+
+    pub fn seat_path(&self) -> &str {
+        &self.seat_path
+    }
+
+    /// True only when the device/control release for this generation is
+    /// proven, either because control was never taken or because both
+    /// release calls succeeded. A failed or unperformed release keeps the
+    /// old ledger unsettled instead of reporting the resources settled.
+    pub fn release_settled(&self) -> bool {
+        self.release_settled
     }
 
     pub fn identity(&self) -> ManagedSeatIdentity {
@@ -1467,7 +1511,9 @@ impl ManagedSeatSession {
     pub fn has_live_master(&self) -> bool {
         self.is_device_active()
             && self.device_state.as_ref().is_some_and(|device| {
-                device.master && self.device.matches_fd(device.fd.as_raw_fd())
+                device.master
+                    && self.device.matches_fd(device.fd.as_raw_fd())
+                    && verify_drm_master(device.fd.as_raw_fd(), self.device.major).unwrap_or(false)
             })
     }
 
@@ -1589,10 +1635,10 @@ impl ManagedSeatSession {
                     self.isolate("resumed device identity changed");
                     return ManagedEvent::Ignored(StaleReason::ForeignDevice);
                 }
-                let master = match claim_drm_master(fd.as_raw_fd(), self.device.major) {
+                let master = match verify_drm_master(fd.as_raw_fd(), self.device.major) {
                     Ok(master) => master,
                     Err(_) => {
-                        self.isolate("resumed device could not become master");
+                        self.isolate("resumed device does not hold DRM master");
                         return ManagedEvent::Ignored(StaleReason::ForeignDevice);
                     }
                 };
@@ -1955,16 +2001,25 @@ impl ManagedSeatSession {
 
     fn release_device_and_control(&mut self) {
         if self.control_held {
-            let _ = self.authority.release_device(
-                &self.owner,
-                &self.session_path,
-                self.device.major,
-                self.device.minor,
-            );
-            let _ = self
+            let device_ok = self
                 .authority
-                .release_control(&self.owner, &self.session_path);
+                .release_device(
+                    &self.owner,
+                    &self.session_path,
+                    self.device.major,
+                    self.device.minor,
+                )
+                .is_ok();
+            let control_ok = self
+                .authority
+                .release_control(&self.owner, &self.session_path)
+                .is_ok();
             self.control_held = false;
+            if device_ok && control_ok {
+                self.release_settled = true;
+            }
+        } else {
+            self.release_settled = true;
         }
         if let Some(device) = self.device_state.as_mut() {
             device.active = false;
@@ -3481,12 +3536,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn drm_master_claim_refuses_non_master_fds() {
+    fn drm_master_verification_refuses_fds_without_master() {
         let file = std::fs::File::open("/dev/null").expect("open null");
-        assert_eq!(claim_drm_master(file.as_raw_fd(), 1), Ok(false));
+        assert_eq!(verify_drm_master(file.as_raw_fd(), 1), Ok(false));
         assert_eq!(
-            claim_drm_master(file.as_raw_fd(), DRM_MAJOR),
+            verify_drm_master(file.as_raw_fd(), DRM_MAJOR),
             Err(ManagedError::NotMaster)
+        );
+    }
+
+    #[test]
+    fn drm_master_probe_sends_auth_magic_and_accepts_only_the_master_errno() {
+        let mut requests = Vec::new();
+        let master = probe_drm_master(DRM_MAJOR, |request| {
+            requests.push(request);
+            Err(nix::errno::Errno::EINVAL)
+        });
+        assert_eq!(requests, vec![0x40046411]);
+        assert_eq!(master, Ok(true));
+
+        assert_eq!(
+            probe_drm_master(DRM_MAJOR, |_| Err(nix::errno::Errno::EACCES)),
+            Err(ManagedError::NotMaster)
+        );
+        for errno in [
+            nix::errno::Errno::EBADF,
+            nix::errno::Errno::ENOTTY,
+            nix::errno::Errno::EINTR,
+        ] {
+            assert_eq!(
+                probe_drm_master(DRM_MAJOR, |_| Err(errno)),
+                Err(ManagedError::NotMaster),
+                "{errno:?}"
+            );
+        }
+        assert_eq!(
+            probe_drm_master(1, |_| panic!("non-DRM devices must not be probed")),
+            Ok(false)
         );
     }
 

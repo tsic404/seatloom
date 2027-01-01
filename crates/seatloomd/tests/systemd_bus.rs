@@ -20,6 +20,10 @@ use seatloomd::anchor::{
     StartupStage, SystemdDbusClient, SystemdManager, TrustedStartupRecord, TrustedStartupStore,
     UnitSnapshot, UnknownStartEvidence,
 };
+use seatloomd::anchor_start::{
+    authorize_and_start, serve_anchor_start_connection, start_anchor_unit_via_broker,
+    AnchorStartOp, AnchorStartRequest,
+};
 use seatloomd::deployment::DeploymentConfig;
 use seatloomd::logind::LogindClient;
 use zbus::interface;
@@ -117,6 +121,8 @@ struct MockData {
     service_group: String,
     dynamic_user: bool,
     supplementary_groups: Vec<String>,
+    ambient_capabilities: u64,
+    capability_bounding_set: u64,
     restart: String,
     kill_mode: String,
     collect_mode: String,
@@ -150,6 +156,7 @@ struct MockData {
     job_type: String,
     job_path: String,
     list_units_error: bool,
+    list_units_omit_unit: bool,
     start_replies: VecDeque<StartReply>,
     receive_check: Option<ReceiveCheck>,
     receive_check_error: Option<String>,
@@ -197,10 +204,15 @@ fn new_mock_data() -> Arc<Mutex<MockData>> {
         service_group: "seatloom".to_string(),
         dynamic_user: false,
         supplementary_groups: Vec::new(),
+        ambient_capabilities: 1 << 7,
+        capability_bounding_set: 1 << 7,
         restart: "no".to_string(),
         kill_mode: "control-group".to_string(),
         collect_mode: "inactive-or-failed".to_string(),
-        inaccessible_paths: vec!["/run/seatloom/managed-sessions".to_string()],
+        inaccessible_paths: vec![
+            "/run/seatloom/managed-sessions".to_string(),
+            "/run/seatloom/rescue-consumed".to_string(),
+        ],
         slice: TEMPLATE_SLICE.to_string(),
         slice_unavailable: false,
         standard_output: "journal".to_string(),
@@ -236,6 +248,7 @@ fn new_mock_data() -> Arc<Mutex<MockData>> {
         job_type: "start".to_string(),
         job_path: "/org/freedesktop/systemd1/job/7".to_string(),
         list_units_error: false,
+        list_units_omit_unit: false,
         start_replies: VecDeque::new(),
         receive_check: None,
         receive_check_error: None,
@@ -283,8 +296,10 @@ CollectMode=inactive-or-failed
 ExecStart=/usr/local/bin/seatloomd --session-bootstrap --deployment-config /etc/seatloom/deployment.json --unit-instance %N
 User=seatloom
 Group=seatloom
+AmbientCapabilities=CAP_SETUID
+CapabilityBoundingSet=CAP_SETUID
 KillMode=control-group
-InaccessiblePaths=/run/seatloom/managed-sessions
+InaccessiblePaths=/run/seatloom/managed-sessions /run/seatloom/rescue-consumed
 "
     .to_string()
 }
@@ -311,6 +326,14 @@ fn deployment_config(service_uid: u32) -> DeploymentConfig {
             "included_policies": [],
             "modules": [
                 {"path": "/usr/lib/security/pam_unix.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+            ]
+        },
+        "greeter_pam_runtime_view": {
+            "library": {"path": "/usr/lib/libpam.so.0", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+            "service_policy": {"path": "/etc/pam.d/seatloom-greeter", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+            "included_policies": [],
+            "modules": [
+                {"path": "/usr/lib/security/pam_systemd.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
             ]
         },
         "greeter_pam_stack_verified": true,
@@ -637,7 +660,7 @@ impl MockManager {
                 "ListUnits readback failed".to_string(),
             ));
         }
-        Ok(vec![
+        let mut units = vec![
             (
                 UNIT.to_string(),
                 "Seatloom managed session anchor".to_string(),
@@ -663,7 +686,11 @@ impl MockManager {
                 String::new(),
                 OwnedObjectPath::try_from("/").expect("root path"),
             ),
-        ])
+        ];
+        if data.list_units_omit_unit {
+            units.retain(|unit| unit.0 != UNIT);
+        }
+        Ok(units)
     }
 }
 
@@ -856,6 +883,16 @@ impl MockService {
             .expect("mock data")
             .supplementary_groups
             .clone()
+    }
+
+    #[zbus(property, name = "AmbientCapabilities")]
+    fn ambient_capabilities(&self) -> u64 {
+        self.data.lock().expect("mock data").ambient_capabilities
+    }
+
+    #[zbus(property, name = "CapabilityBoundingSet")]
+    fn capability_bounding_set(&self) -> u64 {
+        self.data.lock().expect("mock data").capability_bounding_set
     }
 
     #[zbus(property, name = "Restart")]
@@ -2019,6 +2056,7 @@ fn before_start_record(unit: &str, seat: &str, uid: u32) -> TrustedStartupRecord
         seat_probe_generation: 1,
         logical_seat_id: 1,
         system_seat: seat.to_string(),
+        vt: None,
         expected_uid: uid,
         unit_instance: unit.to_string(),
         template_unit: TRUSTED_TEMPLATE_UNIT.to_string(),
@@ -2157,6 +2195,7 @@ fn clean_initial_state() -> InitialStateEvidence {
         device_shares_settled: true,
         copies_settled: true,
         scanout: ScanoutSettlement::Stopped,
+        rescue: None,
     }
 }
 
@@ -2577,11 +2616,41 @@ fn no_record_initial_state_requires_clean_obligations_and_rescue_proof() {
         device_shares_settled: true,
         copies_settled: true,
         scanout: ScanoutSettlement::Stopped,
+        rescue: None,
     };
     assert!(no_record_initial_state_proven(&evidence));
     let mut unproven = evidence.clone();
     unproven.control_request_absent = None;
     assert!(!no_record_initial_state_proven(&unproven));
+    let mut rescued = evidence.clone();
+    rescued.control_request_absent = None;
+    rescued.device_shares_settled = false;
+    rescued.copies_settled = false;
+    rescued.scanout = ScanoutSettlement::Unproven;
+    rescued.rescue = Some(seatloomd::rescue::EmptyInitialStateProof {
+        version: 3,
+        nonce: "0123456789abcdef0123456789abcdef".to_string(),
+        boot_id: "boot-1".to_string(),
+        unit_instance: TRUSTED_UNIT_INSTANCE.to_string(),
+        template_unit: "seatloom-session-anchor@.service".to_string(),
+        logical_seat: "seat-a".to_string(),
+        system_seat: "seat-a".to_string(),
+        service_uid: test_uid(),
+        config_generation: "gen-1".to_string(),
+        card: std::path::PathBuf::from("/dev/dri/card0"),
+        card_rdev: 1,
+        systemd_owner: ":1.10".to_string(),
+        logind_owner: ":1.5".to_string(),
+        logind_bus_id: "bus-1".to_string(),
+        control_request_absent: true,
+        device_shares_settled: true,
+        copies_settled: true,
+        scanout_stopped: true,
+        readback: "rescue readback".to_string(),
+    });
+    assert!(no_record_initial_state_proven(&rescued));
+    rescued.old_session = SessionLookup::Unknown;
+    assert!(!no_record_initial_state_proven(&rescued));
     let registered = registered_record(TRUSTED_UNIT_INSTANCE, "seat-a", test_uid());
     let rescue = RescueConfirmation {
         boot_id: registered.boot_id.clone(),
@@ -2877,6 +2946,35 @@ fn client_rejects_wrong_property_types_missing_state_and_readback_failures() {
     assert!(list_failure.contains("ListUnits"), "{list_failure}");
     data.lock().expect("mock data").list_units_error = false;
 
+    // systemd omits inactive template instances from ListUnits even though
+    // LoadUnit and the unit properties prove exactly LoadState=loaded,
+    // ActiveState=inactive, SubState=dead and no job.
+    data.lock().expect("mock data").list_units_omit_unit = true;
+    data.lock().expect("mock data").active_state = "inactive".to_string();
+    data.lock().expect("mock data").sub_state = "dead".to_string();
+    data.lock().expect("mock data").invocation_id = [0u8; 16];
+    data.lock().expect("mock data").main_pid = 0;
+    data.lock().expect("mock data").job_id = 0;
+    data.lock().expect("mock data").job_type = String::new();
+    data.lock().expect("mock data").job_path = "/".to_string();
+    let inactive = client
+        .unit_snapshot(None, UNIT)
+        .expect("omitted inactive instance is still a loadable snapshot")
+        .expect("loaded inactive template instance");
+    assert_eq!(inactive.load_state, "loaded");
+    assert_eq!(inactive.active_state, "inactive");
+    assert_eq!(inactive.sub_state, "dead");
+    assert!(inactive.job_id.is_none());
+    assert!(inactive.job_type.is_none());
+    data.lock().expect("mock data").list_units_omit_unit = false;
+    data.lock().expect("mock data").active_state = "active".to_string();
+    data.lock().expect("mock data").sub_state = "running".to_string();
+    data.lock().expect("mock data").invocation_id = INVOCATION_BYTES;
+    data.lock().expect("mock data").main_pid = std::process::id();
+    data.lock().expect("mock data").job_id = 7;
+    data.lock().expect("mock data").job_type = "start".to_string();
+    data.lock().expect("mock data").job_path = "/org/freedesktop/systemd1/job/7".to_string();
+
     let snapshot = client
         .unit_snapshot(None, UNIT)
         .expect("snapshot")
@@ -3018,6 +3116,17 @@ fn client_rejects_wrong_property_types_missing_state_and_readback_failures() {
                     .clear();
             }),
             "hide /run/seatloom/managed-sessions",
+        ),
+        (
+            Box::new(|snapshot: &mut UnitSnapshot| {
+                snapshot
+                    .services
+                    .as_mut()
+                    .expect("services")
+                    .inaccessible_paths
+                    .retain(|path| *path != "/run/seatloom/rescue-consumed");
+            }),
+            "does not hide /run/seatloom/rescue-consumed",
         ),
         (
             Box::new(|snapshot: &mut UnitSnapshot| {
@@ -3219,4 +3328,154 @@ fn client_rejects_wrong_property_types_missing_state_and_readback_failures() {
     }
 
     runtime.block_on(server.close()).expect("close server");
+}
+
+#[test]
+fn anchor_start_broker_allows_configured_inactive_instance_and_uses_fail() {
+    let bus = TestBus::start();
+    let runtime = runtime();
+    let data = new_mock_data();
+    {
+        let mut mock = data.lock().expect("mock data");
+        mock.active_state = "inactive".to_string();
+        mock.sub_state = "dead".to_string();
+        mock.job_id = 0;
+        mock.job_type.clear();
+        mock.start_replies.push_back(StartReply::Ok);
+    }
+    let server = serve(&runtime, &bus.address, &data).expect("mock systemd");
+    let client = SystemdDbusClient::connect_address(&bus.address, Duration::from_secs(2))
+        .expect("client connection");
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let config = deployment_config(uid);
+    let job = authorize_and_start(
+        &config,
+        &client,
+        &AnchorStartRequest {
+            op: AnchorStartOp::Start,
+            unit: UNIT.to_string(),
+        },
+    )
+    .expect("the configured inactive anchor may start once");
+    assert_eq!(job, JOB_PATH);
+    let starts: Vec<String> = calls(&data)
+        .into_iter()
+        .filter(|call| call.starts_with("StartUnit("))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![format!("StartUnit({UNIT}, fail)")],
+        "the controlled manager must observe exactly one fixed-fail StartUnit"
+    );
+    drop(server);
+}
+
+#[test]
+fn anchor_start_broker_rejects_unknown_mode_verb_and_active_units_with_zero_start_unit_calls() {
+    let bus = TestBus::start();
+    let runtime = runtime();
+    let data = new_mock_data();
+    {
+        let mut mock = data.lock().expect("mock data");
+        mock.active_state = "active".to_string();
+        mock.sub_state = "running".to_string();
+        mock.job_id = 7;
+        mock.job_type = "start".to_string();
+    }
+    let server = serve(&runtime, &bus.address, &data).expect("mock systemd");
+    let client = SystemdDbusClient::connect_address(&bus.address, Duration::from_secs(2))
+        .expect("client connection");
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let config = deployment_config(uid);
+
+    for raw in [
+        r#"{"op":"start","unit":"seatloom-session-anchor@seat0.service","mode":"replace"}"#,
+        r#"{"op":"start","unit":"seatloom-session-anchor@seat0.service","verb":"stop"}"#,
+        r#"{"op":"stop","unit":"seatloom-session-anchor@seat0.service"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<AnchorStartRequest>(raw).is_err(),
+            "typed broker request must not admit another mode or verb: {raw}"
+        );
+    }
+
+    let unknown = authorize_and_start(
+        &config,
+        &client,
+        &AnchorStartRequest {
+            op: AnchorStartOp::Start,
+            unit: "seatloom-session-anchor@seat1.service".to_string(),
+        },
+    );
+    assert!(
+        matches!(unknown, Err(StartUnitError::Refused(_))),
+        "{unknown:?}"
+    );
+    let active = authorize_and_start(
+        &config,
+        &client,
+        &AnchorStartRequest {
+            op: AnchorStartOp::Start,
+            unit: UNIT.to_string(),
+        },
+    );
+    assert!(
+        matches!(active, Err(StartUnitError::Refused(_))),
+        "{active:?}"
+    );
+    assert!(
+        calls(&data)
+            .iter()
+            .all(|call| !call.starts_with("StartUnit(")),
+        "every rejected broker request must reach the controlled manager with zero StartUnit calls"
+    );
+    drop(server);
+}
+
+#[test]
+fn anchor_start_broker_socket_serves_only_configured_inactive_start() {
+    let bus = TestBus::start();
+    let runtime = runtime();
+    let data = new_mock_data();
+    {
+        let mut mock = data.lock().expect("mock data");
+        mock.active_state = "inactive".to_string();
+        mock.sub_state = "dead".to_string();
+        mock.job_id = 0;
+        mock.job_type.clear();
+        mock.start_replies.push_back(StartReply::Ok);
+    }
+    let server = serve(&runtime, &bus.address, &data).expect("mock systemd");
+    let client = SystemdDbusClient::connect_address(&bus.address, Duration::from_secs(2))
+        .expect("client connection");
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let config = Arc::new(deployment_config(uid));
+    let systemd: Arc<dyn SystemdManager> = Arc::new(client);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("anchor-start.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind broker socket");
+    let serve = std::thread::spawn({
+        let config = config.clone();
+        let systemd = systemd.clone();
+        move || {
+            let (stream, _) = listener.accept().expect("accept broker socket");
+            serve_anchor_start_connection(stream, config, systemd).expect("serve broker socket");
+        }
+    });
+
+    let job = start_anchor_unit_via_broker(&socket, UNIT)
+        .expect("the real broker client must receive the fixed-fail job receipt");
+    assert_eq!(job, JOB_PATH);
+    serve.join().expect("serve thread");
+    let starts: Vec<String> = calls(&data)
+        .into_iter()
+        .filter(|call| call.starts_with("StartUnit("))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![format!("StartUnit({UNIT}, fail)")],
+        "the socket broker must perform exactly one fixed-fail StartUnit"
+    );
+    drop(server);
 }

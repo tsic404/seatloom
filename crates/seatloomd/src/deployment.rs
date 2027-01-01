@@ -47,6 +47,9 @@ pub struct DeploymentSeat {
     pub logical_seat: String,
     pub system_seat: String,
     pub card: PathBuf,
+    /// Real VT declared by the release for this seat. Seats without a VT
+    /// must omit it instead of inventing a VT or falling back to seat0.
+    pub vt: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +81,10 @@ pub struct DeploymentConfig {
     /// Immutable PAM runtime view for the human-login service, bound to the
     /// deployment config generation (C-71-B1).
     pub user_pam_runtime_view: PamRuntimeView,
+    /// Immutable PAM runtime view for the device-session greeter service.
+    /// Verification must prove this stack is separate and declares the
+    /// paired pam_systemd registration/teardown, not merely trust a boolean.
+    pub greeter_pam_runtime_view: PamRuntimeView,
     pub greeter_pam_stack_verified: bool,
     pub channel_path: PathBuf,
     pub channel_mode: u32,
@@ -95,12 +102,22 @@ pub struct DeploymentConfig {
 }
 
 impl DeploymentConfig {
-    /// Load the protected deployment file. Its owner must be root or the
-    /// running service account, and group/other may not read, write or
-    /// execute it.
+    /// Load the protected deployment file. Trusted owners come from outside
+    /// the file: the administrator (root) or the running service UID. A
+    /// service-owned file must be read-only to that UID; root-owned files may
+    /// be group-readable for the service but never writable by group/other.
     pub fn load(path: &Path) -> Result<Self, DeploymentError> {
-        let service_uid = nix::unistd::Uid::effective().as_raw();
-        Self::load_with_owners(path, &[0, service_uid])
+        let effective = nix::unistd::Uid::effective().as_raw();
+        Self::load_with_owners(path, &[0, effective])
+    }
+
+    /// Root verification/rescue loader. It never trusts the `service_uid`
+    /// declared inside the candidate to select the file owner: only the
+    /// external trusted owner list is considered, and the file is verified
+    /// before its body is read.
+    pub fn load_for_root_verification(path: &Path) -> Result<Self, DeploymentError> {
+        let effective = nix::unistd::Uid::effective().as_raw();
+        Self::load_with_owners(path, &[0, effective])
     }
 
     pub fn load_with_owners(path: &Path, trusted_owners: &[u32]) -> Result<Self, DeploymentError> {
@@ -135,24 +152,41 @@ impl DeploymentConfig {
         if !nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
             .contains(nix::sys::stat::SFlag::S_IFREG)
         {
-            return Err(DeploymentError::Invalid(
-                "deployment config must be a regular protected file".to_string(),
-            ));
+            return Err(DeploymentError::Invalid(format!(
+                "deployment config {} must be a regular protected file",
+                path.display()
+            )));
         }
         if stat.st_size as u64 > MAX_CONFIG_BYTES {
-            return Err(DeploymentError::Invalid(
-                "deployment config is too large".to_string(),
-            ));
+            return Err(DeploymentError::Invalid(format!(
+                "deployment config {} is too large",
+                path.display()
+            )));
         }
         let mode = stat.st_mode & 0o7777;
-        if (mode & 0o077) != 0 || (mode & 0o400) == 0 {
+        if (mode & 0o022) != 0 || (mode & 0o007) != 0 || (mode & 0o400) == 0 {
             return Err(DeploymentError::Invalid(format!(
-                "deployment config mode {mode:04o} is not administrator-protected"
+                "deployment config {} mode {mode:04o} is not administrator-protected",
+                path.display()
+            )));
+        }
+        if stat.st_uid != 0 && (mode & 0o200) != 0 {
+            return Err(DeploymentError::Invalid(format!(
+                "deployment config {} is writable by its non-root owner {}",
+                path.display(),
+                stat.st_uid
+            )));
+        }
+        if stat.st_uid == 0 && (mode & 0o040) == 0 {
+            return Err(DeploymentError::Invalid(format!(
+                "deployment config {} mode {mode:04o} is not readable by the service group",
+                path.display()
             )));
         }
         if !trusted_owners.contains(&stat.st_uid) {
             return Err(DeploymentError::Invalid(format!(
-                "deployment config owner {} is not a trusted owner",
+                "deployment config {} owner {} is not a trusted owner",
+                path.display(),
                 stat.st_uid
             )));
         }
@@ -334,6 +368,14 @@ impl DeploymentConfig {
         user_pam_runtime_view
             .validate_declaration(&user_pam_service)
             .map_err(DeploymentError::Invalid)?;
+        let greeter_runtime_view_value = require(
+            "greeter_pam_runtime_view",
+            "immutable greeter PAM runtime view",
+        )?;
+        let greeter_pam_runtime_view = parse_runtime_view(greeter_runtime_view_value)?;
+        greeter_pam_runtime_view
+            .validate_declaration(&greeter_pam_service)
+            .map_err(DeploymentError::Invalid)?;
         let greeter_pam_stack_verified = require(
             "greeter_pam_stack_verified",
             "greeter PAM stack with paired pam_systemd",
@@ -404,11 +446,6 @@ impl DeploymentConfig {
             let seat = entry.as_object().ok_or_else(|| {
                 DeploymentError::Invalid("seat assignment must be an object".to_string())
             })?;
-            if seat.contains_key("vt") {
-                return Err(DeploymentError::Invalid(
-                    "seat vt selects a VT capability that this build does not enable".to_string(),
-                ));
-            }
             let field = |key: &str| -> Result<&str, DeploymentError> {
                 seat.get(key)
                     .and_then(Value::as_str)
@@ -434,10 +471,25 @@ impl DeploymentConfig {
                     "duplicate system_seat {system_seat}"
                 )));
             }
+            let vt = match seat.get("vt") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let vt = value.as_u64().ok_or_else(|| {
+                        DeploymentError::Invalid("seat vt must be an integer VT number".to_string())
+                    })?;
+                    if !(1..=63).contains(&vt) {
+                        return Err(DeploymentError::Invalid(
+                            "seat vt must be between 1 and 63".to_string(),
+                        ));
+                    }
+                    Some(vt as u32)
+                }
+            };
             seats.push(DeploymentSeat {
                 logical_seat,
                 system_seat,
                 card,
+                vt,
             });
         }
 
@@ -459,6 +511,7 @@ impl DeploymentConfig {
             greeter_pam_service,
             user_pam_service,
             user_pam_runtime_view,
+            greeter_pam_runtime_view,
             greeter_pam_stack_verified,
             channel_path,
             channel_mode,
@@ -760,6 +813,23 @@ mod tests {
                     }
                 ]
             },
+            "greeter_pam_runtime_view": {
+                "library": {
+                    "path": "/usr/lib/libpam.so.0",
+                    "sha256": library_digest
+                },
+                "service_policy": {
+                    "path": "/etc/pam.d/seatloom-greeter",
+                    "sha256": policy_digest
+                },
+                "included_policies": [],
+                "modules": [
+                    {
+                        "path": "/usr/lib/security/pam_systemd.so",
+                        "sha256": module_digest
+                    }
+                ]
+            },
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
@@ -810,9 +880,24 @@ mod tests {
                 "{key} must be refused as unsupported, got {error:?}"
             );
         }
+        for vt in [
+            serde_json::json!(0),
+            serde_json::json!(64),
+            serde_json::json!(-1),
+            serde_json::json!("tty1"),
+        ] {
+            let mut seat_vt = valid_json();
+            seat_vt["seats"][0]["vt"] = vt.clone();
+            assert!(
+                DeploymentConfig::parse(&seat_vt.to_string()).is_err(),
+                "seat vt {vt:?} must be rejected"
+            );
+        }
         let mut seat_vt = valid_json();
-        seat_vt["seats"][0]["vt"] = serde_json::json!(1);
-        assert!(DeploymentConfig::parse(&seat_vt.to_string()).is_err());
+        seat_vt["seats"][0]["vt"] = serde_json::json!(2);
+        let parsed = DeploymentConfig::parse(&seat_vt.to_string()).expect("declared seat vt");
+        assert_eq!(parsed.seats[0].vt, Some(2));
+        assert_eq!(parsed.seats[1].vt, None);
         // The retained configuration without those values still loads.
         assert!(DeploymentConfig::parse(&valid_json().to_string()).is_ok());
     }
@@ -840,7 +925,7 @@ mod tests {
             dir.path(),
             "deployment.json",
             &valid_json().to_string(),
-            0o600,
+            0o400,
         );
         let uid = nix::unistd::Uid::effective().as_raw();
         let config = DeploymentConfig::load_with_owners(&path, &[uid]).expect("config");
@@ -877,6 +962,7 @@ mod tests {
             "greeter_pam_service",
             "user_pam_service",
             "user_pam_runtime_view",
+            "greeter_pam_runtime_view",
             "greeter_pam_stack_verified",
             "channel_path",
             "channel_mode",
@@ -990,6 +1076,29 @@ mod tests {
     }
 
     #[test]
+    fn root_verification_trusts_external_owners_not_the_config_declaration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let mut value = valid_json();
+        value["service_uid"] = serde_json::json!(uid);
+        let writable = write_protected(dir.path(), "writable.json", &value.to_string(), 0o600);
+        assert!(
+            DeploymentConfig::load(&writable).is_err(),
+            "a running-UID-owned writable config must not be trusted"
+        );
+        assert!(
+            DeploymentConfig::load_for_root_verification(&writable).is_err(),
+            "root verification must not adopt a self-declared UID to trust a writable file"
+        );
+        let read_only = write_protected(dir.path(), "read-only.json", &value.to_string(), 0o400);
+        assert!(DeploymentConfig::load_for_root_verification(&read_only).is_ok());
+        assert!(
+            DeploymentConfig::load_with_owners(&read_only, &[0]).is_err(),
+            "the declared service_uid must not expand the externally supplied owner list"
+        );
+    }
+
+    #[test]
     fn verification_and_read_use_the_same_opened_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let uid = nix::unistd::Uid::effective().as_raw();
@@ -997,7 +1106,7 @@ mod tests {
             dir.path(),
             "deployment.json",
             &valid_json().to_string(),
-            0o600,
+            0o400,
         );
         assert!(DeploymentConfig::load_with_owners(&protected, &[uid]).is_ok());
 
@@ -1013,7 +1122,7 @@ mod tests {
         // Replace the verified path with a symlink to another valid protected
         // file. Opening with O_NOFOLLOW refuses it instead of verifying one
         // file and parsing another.
-        let other = write_protected(dir.path(), "other.json", &valid_json().to_string(), 0o600);
+        let other = write_protected(dir.path(), "other.json", &valid_json().to_string(), 0o400);
         let replaced = dir.path().join("replaced.json");
         std::fs::remove_file(&replaced).ok();
         std::os::unix::fs::symlink(&other, &replaced).expect("symlink");
@@ -1025,13 +1134,13 @@ mod tests {
             dir.path(),
             "raced.json",
             &valid_json_with_generation("gen-opened").to_string(),
-            0o600,
+            0o400,
         );
         let swapped = valid_json_with_generation("gen-reopened").to_string();
         let loaded = DeploymentConfig::load_with_owners_after_verify(&raced, &[uid], || {
             let backup = dir.path().join("raced.backup.json");
             std::fs::rename(&raced, &backup).expect("move verified file aside");
-            write_protected(dir.path(), "raced.json", &swapped, 0o600);
+            write_protected(dir.path(), "raced.json", &swapped, 0o400);
         })
         .expect("verified descriptor must still be parsed");
         assert_eq!(

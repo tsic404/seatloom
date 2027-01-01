@@ -230,6 +230,14 @@ struct SubmissionPlan {
     full_frame: bool,
 }
 
+/// Outcome of a gate-ordered admission attempt. `Sealed` means the gate was
+/// already closed when the accounting point ran, so nothing was accounted.
+pub enum SubmissionAdmission {
+    Admitted,
+    Rejected(PlaneRejection),
+    Sealed,
+}
+
 pub struct RenderPlane {
     provider: Arc<dyn RenderDeviceProvider>,
     pool: GpuPool,
@@ -769,39 +777,80 @@ impl RenderPlane {
         if let Some(binding) = self.pool.binding(domain) {
             for gpu in binding.gpus.clone() {
                 if self.poll_worker_exit(gpu).contains(&domain) {
-                    let rejection = PlaneRejection::new(Reason::NotReady, "worker exited");
-                    self.rejected_count += 1;
-                    self.last_rejection = Some(rejection.clone());
-                    return Err(rejection);
+                    return Err(self
+                        .record_rejection(PlaneRejection::new(Reason::NotReady, "worker exited")));
                 }
             }
         }
         if self.poll_software_exit() {
-            let rejection = PlaneRejection::new(Reason::NotReady, "worker exited");
-            self.rejected_count += 1;
-            self.last_rejection = Some(rejection.clone());
-            return Err(rejection);
+            return Err(
+                self.record_rejection(PlaneRejection::new(Reason::NotReady, "worker exited"))
+            );
         }
-        let result =
-            self.try_prepare_submission(connection, request_id, domain, descriptor, submit);
-        if let Err(rejection) = &result {
-            self.rejected_count += 1;
-            self.last_rejection = Some(rejection.clone());
+        let plan = match self.validate_submission(domain, descriptor, submit) {
+            Ok(plan) => plan,
+            Err(rejection) => return Err(self.record_rejection(rejection)),
+        };
+        self.pool.set_now(plan.now);
+        match self.admit_submission(connection, request_id, domain, submit, plan) {
+            Ok(()) => Ok(()),
+            Err(rejection) => Err(self.record_rejection(rejection)),
         }
-        result
     }
 
-    fn try_prepare_submission(
+    /// Admission at a point ordered with the terminal write-port gate: the
+    /// caller passes `still_open`, which re-reads the gate immediately before
+    /// the accounting effects. A gate that closed before that check leaves
+    /// zero queue tickets, ledger buffers or pending frames behind.
+    pub fn admit_submission_ordered(
         &mut self,
         connection: u64,
         request_id: u64,
         domain: DomainId,
         descriptor: &BufferDescriptor,
         submit: &SubmitBuffer,
-    ) -> Result<(), PlaneRejection> {
-        let plan = self.validate_submission(domain, descriptor, submit)?;
+        still_open: &dyn Fn() -> bool,
+    ) -> SubmissionAdmission {
+        if !still_open() {
+            return SubmissionAdmission::Sealed;
+        }
+        if let Some(binding) = self.pool.binding(domain) {
+            for gpu in binding.gpus.clone() {
+                if self.poll_worker_exit(gpu).contains(&domain) {
+                    return SubmissionAdmission::Rejected(
+                        self.record_rejection(PlaneRejection::new(
+                            Reason::NotReady,
+                            "worker exited",
+                        )),
+                    );
+                }
+            }
+        }
+        if self.poll_software_exit() {
+            return SubmissionAdmission::Rejected(
+                self.record_rejection(PlaneRejection::new(Reason::NotReady, "worker exited")),
+            );
+        }
+        let plan = match self.validate_submission(domain, descriptor, submit) {
+            Ok(plan) => plan,
+            Err(rejection) => {
+                return SubmissionAdmission::Rejected(self.record_rejection(rejection))
+            }
+        };
+        if !still_open() {
+            return SubmissionAdmission::Sealed;
+        }
         self.pool.set_now(plan.now);
-        self.admit_submission(connection, request_id, domain, submit, plan)
+        match self.admit_submission(connection, request_id, domain, submit, plan) {
+            Ok(()) => SubmissionAdmission::Admitted,
+            Err(rejection) => SubmissionAdmission::Rejected(self.record_rejection(rejection)),
+        }
+    }
+
+    fn record_rejection(&mut self, rejection: PlaneRejection) -> PlaneRejection {
+        self.rejected_count += 1;
+        self.last_rejection = Some(rejection.clone());
+        rejection
     }
 
     /// Read-only admission diagnosis: runs every check `prepare_submission`

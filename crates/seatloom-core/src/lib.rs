@@ -33,9 +33,10 @@ pub use auth::{
 };
 pub use authority::{AuthorityBinding, AuthorityProofOutcome, PamRuntimeView, RuntimeViewFile};
 pub use backend::{
-    BackendDecision, BackendError, BackendFrame, EvidenceBackend, FlipCompletion, FlipEvidence,
-    HeadlessBackend, PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend,
-    RejectingBackend, ScanoutStopEvidence, SystemLayer, TrustedLayerDescriptor, VblankStamp,
+    BackendDecision, BackendError, BackendFrame, CommitError, CommitGate, CommitMode,
+    CommitRefusal, EvidenceBackend, FlipCompletion, FlipEvidence, HeadlessBackend, OpenCommitGate,
+    PlaneState, PlaneType, PresentationBackend, ProbedPaths, QueuedBackend, RejectingBackend,
+    ScanoutStopEvidence, SystemLayer, TrustedLayerDescriptor, VblankStamp, OPEN_COMMIT_GATE,
 };
 pub use capability::{Evidence, GateDecision, SpecStatus, Tier, TierSpec};
 pub use credential::{CredentialClaims, CredentialError, CredentialSigner};
@@ -43,7 +44,10 @@ pub use diagnostic::{
     DiagnosticTrace, EvidenceKind, TraceError, TraceEvent, TraceName, TraceResult, TraceStage,
     EVENT_SCHEMA_VERSION,
 };
-pub use drm::{DrmKmsBackend, DrmKmsDevice, FramebufferId, KmsOps, KmsOutput, PlaneRequest};
+pub use drm::{
+    probe_scanout_state, DrmKmsBackend, DrmKmsDevice, FramebufferId, KmsOps, KmsOutput,
+    PlaneRequest, ScanoutObservation,
+};
 pub use engine::{
     DeviceInputDelivery, Engine, EnginePresentationReceipt, HandleOutcome, HostRecoveryError,
     HostRecoveryProof, HostWindowBinding, Inbound,
