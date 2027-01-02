@@ -76,6 +76,21 @@ pub struct DeploymentConfig {
     pub greeter_pam_stack_verified: bool,
     pub channel_path: PathBuf,
     pub channel_mode: u32,
+    /// Release-declared identity of the maintainer-owned rescue entry.
+    pub rescue_signer: String,
+    pub rescue_signer_uid: u32,
+    pub rescue_entry_executable: PathBuf,
+    pub rescue_service_unit: String,
+    pub rescue_channel_path: PathBuf,
+    pub rescue_channel_mode: u32,
+    /// Release-declared same-boot replay window for a first rescue delivery.
+    pub rescue_replay_window_ms: u64,
+    /// Release-declared key for the rescue entry's trusted issuance digest.
+    pub rescue_evidence_key: [u8; 32],
+    /// Release-declared key held by the trusted readback observer. The rescue
+    /// entry verifies an observation with this key before signing a
+    /// confirmation, so a self-authored readback file cannot be issued.
+    pub rescue_observation_key: [u8; 32],
     pub systemd_version_min: u32,
     pub logind_version_min: u32,
     pub session_start_timeout_ms: u64,
@@ -342,6 +357,55 @@ impl DeploymentConfig {
                 "channel_mode {channel_mode:04o} must be owner rw and closed to other users"
             )));
         }
+        let rescue_signer = string("rescue_signer", "rescue signer identity")?;
+        let rescue_signer_uid = u32_value("rescue_signer_uid", "rescue signer UID")?;
+        let rescue_entry_executable =
+            path("rescue_entry_executable", "rescue entry executable path")?;
+        let rescue_service_unit = string("rescue_service_unit", "rescue maintainer service unit")?;
+        if rescue_service_unit.contains('/')
+            || rescue_service_unit.contains(char::is_whitespace)
+            || !rescue_service_unit.ends_with(".service")
+        {
+            return Err(DeploymentError::Invalid(
+                "rescue_service_unit must be a literal .service unit name".to_string(),
+            ));
+        }
+        let rescue_channel_path = path("rescue_channel_path", "protected rescue channel path")?;
+        if rescue_channel_path == channel_path {
+            return Err(DeploymentError::Invalid(
+                "rescue_channel_path must not reuse the anchor channel path".to_string(),
+            ));
+        }
+        let rescue_channel_mode =
+            u32_value("rescue_channel_mode", "protected rescue channel mode")?;
+        if (rescue_channel_mode & 0o600) != 0o600 || (rescue_channel_mode & 0o077) != 0 {
+            return Err(DeploymentError::Invalid(format!(
+                "rescue_channel_mode {rescue_channel_mode:04o} must be owner rw and closed to other users"
+            )));
+        }
+        let rescue_replay_window_ms =
+            positive_u64("rescue_replay_window_ms", "rescue replay window")?;
+        if rescue_replay_window_ms > crate::rescue::MAX_RESCUE_REPLAY_WINDOW_MS {
+            return Err(DeploymentError::Invalid(format!(
+                "rescue_replay_window_ms {rescue_replay_window_ms} exceeds the {}-ms ceiling",
+                crate::rescue::MAX_RESCUE_REPLAY_WINDOW_MS
+            )));
+        }
+        let rescue_evidence_key_text = string("rescue_evidence_key", "rescue evidence key")?;
+        let rescue_evidence_key =
+            decode_evidence_key(&rescue_evidence_key_text).ok_or_else(|| {
+                DeploymentError::Invalid(
+                    "rescue_evidence_key must be 64 hexadecimal characters".to_string(),
+                )
+            })?;
+        let rescue_observation_key_text =
+            string("rescue_observation_key", "rescue observation key")?;
+        let rescue_observation_key =
+            decode_evidence_key(&rescue_observation_key_text).ok_or_else(|| {
+                DeploymentError::Invalid(
+                    "rescue_observation_key must be 64 hexadecimal characters".to_string(),
+                )
+            })?;
         let systemd_version_min = positive_u32("systemd_version_min", "supported systemd version")?;
         let logind_version_min = positive_u32("logind_version_min", "supported logind version")?;
         let session_start_timeout_ms =
@@ -448,6 +512,15 @@ impl DeploymentConfig {
             greeter_pam_stack_verified,
             channel_path,
             channel_mode,
+            rescue_signer,
+            rescue_signer_uid,
+            rescue_entry_executable,
+            rescue_service_unit,
+            rescue_channel_path,
+            rescue_channel_mode,
+            rescue_replay_window_ms,
+            rescue_evidence_key,
+            rescue_observation_key,
             systemd_version_min,
             logind_version_min,
             session_start_timeout_ms,
@@ -651,6 +724,20 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+fn decode_evidence_key(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (index, slot) in key.iter_mut().enumerate() {
+        let high = hex_digit(bytes[index * 2])?;
+        let low = hex_digit(bytes[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +762,15 @@ mod tests {
             "greeter_pam_stack_verified": true,
             "channel_path": "/run/seatloom/runtime/anchor.sock",
             "channel_mode": 0o600,
+            "rescue_signer": "luwe-rescue",
+            "rescue_signer_uid": 0,
+            "rescue_entry_executable": "/usr/libexec/seatloom-rescue",
+            "rescue_service_unit": "luwe-rescue.service",
+            "rescue_channel_path": "/run/seatloom/runtime/rescue.sock",
+            "rescue_channel_mode": 0o600,
+            "rescue_replay_window_ms": 2000,
+            "rescue_evidence_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rescue_observation_key": "8f6a2f0cd6b2b42dc3a4a5c6d7e8f901a2b3c4d5e6f708192a3b4c5d6e7f8091",
             "systemd_version_min": 255,
             "logind_version_min": 255,
             "session_start_timeout_ms": 5000,
@@ -727,6 +823,67 @@ mod tests {
         assert!(DeploymentConfig::parse(&seat_vt.to_string()).is_err());
         // The retained configuration without those values still loads.
         assert!(DeploymentConfig::parse(&valid_json().to_string()).is_ok());
+    }
+
+    #[test]
+    fn rescue_deployment_values_fail_closed_when_missing_invalid_or_over_the_window_ceiling() {
+        let mut missing = valid_json();
+        missing
+            .as_object_mut()
+            .expect("object")
+            .remove("rescue_replay_window_ms");
+        assert!(DeploymentConfig::parse(&missing.to_string()).is_err());
+        let mut missing_key = valid_json();
+        missing_key
+            .as_object_mut()
+            .expect("object")
+            .remove("rescue_evidence_key");
+        assert!(DeploymentConfig::parse(&missing_key.to_string()).is_err());
+        let mut missing_observation_key = valid_json();
+        missing_observation_key
+            .as_object_mut()
+            .expect("object")
+            .remove("rescue_observation_key");
+        assert!(DeploymentConfig::parse(&missing_observation_key.to_string()).is_err());
+
+        for (key, bad) in [
+            ("rescue_replay_window_ms", serde_json::json!(5001)),
+            ("rescue_replay_window_ms", serde_json::json!(0)),
+            ("rescue_channel_mode", serde_json::json!(0o644)),
+            ("rescue_channel_mode", serde_json::json!(0o640)),
+            (
+                "rescue_channel_path",
+                serde_json::json!("/run/seatloom/runtime/anchor.sock"),
+            ),
+            ("rescue_service_unit", serde_json::json!("luwe-rescue")),
+            ("rescue_signer", serde_json::json!("")),
+            ("rescue_evidence_key", serde_json::json!("short")),
+            ("rescue_observation_key", serde_json::json!("short")),
+            (
+                "rescue_evidence_key",
+                serde_json::json!(
+                    "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+                ),
+            ),
+            (
+                "rescue_entry_executable",
+                serde_json::json!("relative/seatloom-rescue"),
+            ),
+        ] {
+            let mut value = valid_json();
+            value[key] = bad;
+            assert!(
+                DeploymentConfig::parse(&value.to_string()).is_err(),
+                "{key} must be rejected"
+            );
+        }
+        let parsed =
+            DeploymentConfig::parse(&valid_json().to_string()).expect("valid rescue config");
+        assert_eq!(parsed.rescue_replay_window_ms, 2000);
+        assert_eq!(parsed.rescue_channel_mode, 0o600);
+        assert_eq!(parsed.rescue_signer, "luwe-rescue");
+        assert_ne!(parsed.rescue_evidence_key, [0u8; 32]);
+        assert_ne!(parsed.rescue_observation_key, [0u8; 32]);
     }
 
     #[test]

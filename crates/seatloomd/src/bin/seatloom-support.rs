@@ -57,9 +57,22 @@ struct Args {
     #[arg(long)]
     seat: Option<u64>,
 
-    /// Seat generation for --status/--lock/--logout.
+    /// Seat generation for --status/--lock/--logout, or the current service
+    /// generation for --ready-file readback.
     #[arg(long)]
     seat_generation: Option<u32>,
+
+    /// Read and validate the protected managed ready file.
+    #[arg(long)]
+    ready_file: Option<PathBuf>,
+
+    /// Expected service generation of the ready file readback.
+    #[arg(long)]
+    service_generation: Option<u64>,
+
+    /// Expected file owner UID of the ready file readback.
+    #[arg(long)]
+    expected_owner_uid: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -70,6 +83,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         return remote_trace(path, args.seat, args.seat_generation);
+    }
+    if let Some(path) = args.ready_file.as_deref() {
+        let (Some(service_generation), Some(expected_owner_uid)) =
+            (args.service_generation, args.expected_owner_uid)
+        else {
+            eprintln!(
+                "seatloom-support: --ready-file needs --service-generation and --expected-owner-uid"
+            );
+            return ExitCode::from(2);
+        };
+        return ready_readback(path, expected_owner_uid, service_generation, args.json);
     }
     if args.lock || args.logout || args.status {
         let Some(path) = args.control_socket.as_deref() else {
@@ -109,6 +133,47 @@ fn main() -> ExitCode {
                 print_tiers();
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn ready_readback(
+    path: &Path,
+    expected_owner_uid: u32,
+    service_generation: u64,
+    json: bool,
+) -> ExitCode {
+    match seatloomd::ready::read_ready_file(path, expected_owner_uid, service_generation) {
+        Ok(state) => {
+            if json {
+                let value = serde_json::json!({
+                    "schema_version": state.schema_version,
+                    "service_generation": state.service_generation,
+                    "input": match state.input {
+                        seatloomd::ready::ReadyInput::Enabled => "enabled",
+                        seatloomd::ready::ReadyInput::Disabled => "disabled",
+                    },
+                    "greeter": match state.greeter {
+                        seatloomd::ready::ReadyGreeter::Available => "available",
+                        seatloomd::ready::ReadyGreeter::Unavailable => "unavailable",
+                    },
+                    "seats": state.seats,
+                    "managed_sessions": state.managed_sessions,
+                });
+                println!("{value}");
+            } else {
+                println!(
+                    "ready service-generation={} seats={} managed-sessions={}",
+                    state.service_generation,
+                    state.seats.join(","),
+                    state.managed_sessions
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
         }
     }
 }

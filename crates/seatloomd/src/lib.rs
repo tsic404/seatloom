@@ -6,6 +6,8 @@
 //! the service manager to grant logins, issue one-time credentials and revoke
 //! domains.
 
+#![recursion_limit = "256"]
+
 pub mod anchor;
 pub mod cleanup;
 pub mod composition;
@@ -25,8 +27,10 @@ pub mod managed_session;
 pub mod multi_seat;
 pub mod package;
 pub mod proc;
+pub mod ready;
 pub mod render_plane;
 pub mod render_workers;
+pub mod rescue;
 pub mod revocation;
 pub mod seat_state;
 pub mod server;

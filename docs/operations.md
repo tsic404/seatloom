@@ -151,6 +151,12 @@ cannot substitute another file. Required keys:
 | `greeter_pam_service`, `user_pam_service` | separate device-session and human-login PAM service literals |
 | `greeter_pam_stack_verified` | `true` only when the greeter stack has paired `pam_systemd` registration and teardown |
 | `channel_path`, `channel_mode` | protected local anchor channel path and mode (owner rw, closed to other users) |
+| `rescue_signer`, `rescue_signer_uid` | release-declared signer identity and UID of the independent rescue entry |
+| `rescue_entry_executable`, `rescue_service_unit` | absolute path of the installed rescue entry and the supervised maintainer service instance that must still be live when it delivers |
+| `rescue_channel_path`, `rescue_channel_mode` | protected local rescue channel path (distinct from `channel_path`) and mode (owner rw, closed to other users) |
+| `rescue_replay_window_ms` | release-declared first-delivery freshness window, at most `5000` ms |
+| `rescue_evidence_key` | release-declared 64-hex HMAC key used by the rescue entry to issue `evidence_digest` and by `seatloomd` to verify it |
+| `rescue_observation_key` | release-declared 64-hex HMAC key used by the trusted readback observer to sign an observation and by the rescue entry to verify it before issuing a confirmation |
 | `systemd_version_min`, `logind_version_min` | supported platform versions |
 | `take_control_timeout_ms`, `session_start_timeout_ms`, `login_accept_timeout_ms` | manager/logind call, anchor session-start and login-acceptance bounds |
 | `seats` | accepted logical seats: `logical_seat`, `system_seat` (logind name), `card` |
@@ -188,7 +194,13 @@ mode or fixed-entry text is untrusted, or an effective unit that resolves to
 another fragment or carries drop-ins refuses the Seat. The installed fragment
 is opened once with `O_NOFOLLOW`, verified and parsed from that same
 descriptor; `GetUnitFileState`, `ListUnitFiles`, unit properties and
-`ListUnits` must agree.
+`ListUnits` must agree when the manager returns a `ListUnits` row. A loaded,
+inactive unit instance that the manager omits from `ListUnits` (as systemd 262
+does for a template instance that was only loaded) is still an authoritative
+readback: the unit properties report `LoadState=loaded` and an inactive state,
+and the omission carries no job. A `ListUnits` query failure, missing or
+mistyped properties, an active/queued property state without a row, or a row
+that disagrees with the properties keeps the Seat refused.
 
 `seatloomd` serializes each Seat's start: it confirms the template unit is
 loaded and the full instance is inactive with no queued job, commits the
@@ -305,12 +317,13 @@ manager and logind readbacks below. The three outcomes are:
   have each been settled; device shares and copies are settled; the endpoint
   authority confirmed the old scanout stopped, or an independent trusted
   rescue confirmed a safe replacement and read it back. A rescue confirmation
-  is bound to the exact boot ID, unit instance, generation and invocation and
-  is consumed only for the old-scanout obligation; it never settles control,
-  device shares, copies, Sessions, units or processes. After a
-  `TakeControl(false)` request there is normally no production readback for
-  old shares, copies or scanout, so the seat falls to `Needs isolation` unless
-  each obligation is independently proven.
+  is bound to the exact boot ID, unit instance, service/seat-probe generation
+  and invocation and is consumed only for the old-scanout obligation; it never
+  settles control, device shares, copies, Sessions, units or processes. After a
+  `TakeControl(false)` request the endpoint has no production readback for
+  old scanout, so the seat falls to `Needs isolation` unless the old scanout
+  is independently proven by a rescue confirmation, or unless device shares,
+  copies and scanout are each independently excluded by the endpoint readback.
 - **Needs isolation**: everything else — a damaged record, an unknown start
   job or `InvocationID`, a live instance with unproven ownership, unreadable
   authority, a replaced object, failed cleanup/scanout confirmation or a
@@ -319,14 +332,74 @@ manager and logind readbacks below. The three outcomes are:
   instance of the same unit may start until independent rescue resolves it.
 
 Records do not survive a kernel reboot. A first boot with no final record is
-only an empty initial state when old jobs, live instances, Sessions, control
-requests and unsettled scanout/device objects are all independently excluded;
-a clean systemd/logind directory alone is not enough. This narrowed entry has
-no production readback source for old control requests, device shares, copies
-or scanout, so both a first boot with no final record and a seat that crashed
-after `TakeControl(false)` stay isolated until the designated independent
-rescue path proves the missing obligations. An isolated seat is not resumed
-automatically. This fail-closed outcome is part of the contract, not a defect.
+only an empty initial state when the current systemd manager, logind owner,
+kernel device/DRM endpoint and `/run/seatloom/managed-sessions/` directory are
+read back and old start/stop jobs, live instances, Sessions, control requests,
+device shares, copies and scanout are all independently excluded and the
+reconciled record directory is empty; a clean systemd/logind directory alone is
+not enough, and an empty record file is not an empty directory. A loaded,
+inactive unit instance omitted from `ListUnits` is not unreadable authority:
+the manager's unit properties still prove its activity state, and the missing
+row means no queued start/stop job, whereas a `ListUnits` query failure or an
+active/queued state remains unproven. `seatloomd`
+reads each obligation fail-closed: unreadable systemd/logind authority, an
+active or absent DRM readback, any service-owned open descriptor on the card,
+or a remaining final record or temporary in the record directory keeps the
+seat isolated. Scanout is read from the kernel-authored read-only
+`/sys/class/drm/cardN-*` connector `enabled` state, since the service is
+non-root and never opens device nodes; every connector must be readable and
+`disabled` to prove idle, while an active, malformed, missing or absent
+connector state is unproven. Scanout identity is resolved from the configured
+device's actual `st_rdev` through `/sys/dev/char`, never from the configured
+path basename, so a symlink alias cannot select another card. A final record
+for another configured seat is allowed when it is attributed to that seat's
+own unit and has a provably different DRM control domain, whether it is a
+current-generation peer record or an older located residue retained for that
+seat's isolation; a record for this unit, an unknown owner, same-domain
+residue, a temporary or an unresolvable domain keeps the candidate isolated.
+An isolated seat is not resumed automatically. This fail-closed
+outcome is part of the contract, not a defect.
+
+The independent rescue entry is a supervised maintainer service command
+(`seatloom-rescue`) that authenticates through the protected local channel
+with its release-declared signer identity, kernel peer credentials and live
+service instance, verifies a signed `RescueObservation` supplied with
+`--observation` against `rescue_observation_key` and the confirmation's exact
+old scan, issues one `RescueConfirmation` package (recomputing and signing
+`evidence_digest` with the protected `rescue_evidence_key`) and returns a
+synchronous receipt on the same channel. The package carries the core fields
+`boot_id`, `unit_instance`, `invocation_id`, `service_generation`,
+`seat_probe_generation`, `outcome` (`stopped` or `safe_replacement`) and
+`readback`, and the signed outer fields `schema_version`, `system_seat`,
+`affected_scan_refs`, `affected_control_refs`, `evidence_digest`,
+`issued_at_monotonic_ns` and `signer`; every string is non-empty except a
+null `invocation_id`, and the reference arrays are never null. Freshness is
+checked once after signer, peer, generation, field and boot checks using the
+seatloomd-recorded authentication timestamp: a future timestamp is rejected as
+`invalid_request`, and a timestamp beyond the configured
+`rescue_replay_window_ms` (at most `5000` ms) is rejected as
+`window_expired` without writing any seen marker. The scan and control
+references are canonical `scan-v1:`/`control-v1:` strings derived from the
+retained startup record (boot, seat, unit, invocation, old service generation,
+probe generation, control client and bus). The observation digest covers the
+observer identity, both canonical references, outcome, readback, schema and
+observation time under `rescue_observation_key`; issuance refuses a wrong
+source, a non-canonical or inconsistent reference, or a readback for another
+old scan before any digest is issued, and `evidence_digest` is an
+HMAC-SHA256 over those references, the readback and the confirmation's
+current-generation fields using `rescue_evidence_key`. The gate rejects
+evidence bound to a different scan or record as `invalid_request` and an
+invalid or foreign-key issuance as `unauthorized` before writing any seen
+marker or consuming the confirmation; only a confirmation signed by the
+declared issuance boundary for the exact retained old scan can reach
+consumption, and it still proves only the scanout obligation. Only a timestamp inside the
+window writes the irreversible in-memory seen marker before consumption; a
+channel that drops after that point reports the local `disconnected_unconsumed`
+result, and any later resubmission of the same confirmation is rejected with
+`replay`. Restarting `seatloomd` clears the seen/consumed markers and
+invalidates old confirmations. A consumed receipt records `released` or
+`quarantined` reconciliation state but proves only the listed old scanout
+stopped or was safely replaced.
 
 Only after all criteria for Exited or Released hold and no object remains
 quarantined is the final record deleted and the directory synced; only then
@@ -356,10 +429,49 @@ rather than half-enabled: `vt_allocation`/`vt_timeout_ms`/`pause_timeout_ms`
 and per-seat `vt` values fail closed as `unconfigured`, and the managed entry
 starts no per-Seat libinput source or input worker.
 
-The managed ready file reports `ready`, `input=disabled`,
-`greeter=unavailable`, `seats=N` and `managed-sessions=proven`. It does not
-claim Greeter readiness: this narrowed entry has no trusted input production
-path, so the Greeter surface stays closed until that fixture exists.
+The managed ready file is UTF-8 with LF-separated lines and exactly seven
+lines in this order: `ready`, `schema-version=<uint16>`,
+`service-generation=<uint64>`, `input=<enabled|disabled>`,
+`greeter=<available|unavailable>`, `seats=<JSON string array>` and
+`managed-sessions=<uint64>`. `seats` is the array of current managed seat
+names; a zero-seat state writes `seats=[]` together with the numeric
+`managed-sessions=0`, never an omitted key, `null` or `proven`. `seatloomd`
+writes it through a temporary file in the same protected runtime directory.
+Before any candidate Seat admission (logind checks, startup record commit,
+`StartUnit`, login), it hard-links the previous confirmed document as a backup,
+writes a protected single-line provisional marker naming that backup (or
+`none`), fsyncs the directory, renames the temp file to the final path and
+fsyncs the directory again. While a provisional marker exists, formal readback
+never accepts the final path: it serves the named previous healthy document, or
+`not_ready` when no previous document existed. A real final-write failure
+(hard link, marker, rename or directory fsync) therefore refuses the affected
+Seat before any new-generation registration, `StartUnit` or login exists, and
+healthy Seats keep their previous ready document unchanged. After the new
+Session is established and the Seat runtime is added to the supervisor, the
+daemon confirms the document by retiring the marker and then the backup; only
+then does the final path become the formally read document. If admission or
+activation fails afterwards, rollback restores the previous document (or
+removes the final path when none existed) and retires the marker; if that
+restore fails, the marker is retained so formal readback still serves the
+previous healthy document even when the rejected candidate bytes remain at the
+final path and can no longer be unlinked, truncated or had their mode changed.
+If the previous document was restored but retiring the marker fails, the backup
+is kept with the marker so formal readback still resolves the healthy restored
+document instead of a marker pointing at a deleted backup.
+Healthy Seats stay running, and the current daemon retries the pending
+publication so the same generation reads back the true active-seat count after
+the protected directory is repaired. A legal zero-seat
+startup publishes a current-generation
+`seats=[]`/`managed-sessions=0` document, which is not evidence that old residue
+was cleared or that login is ready; a real write failure still refuses readiness.
+The
+`service-generation` must equal the current service generation, so a reader
+rejects an old-generation file. `seatloom-support --ready-file` reads and
+validates the file (owner, mode, file type, grammar, key order, enum, types,
+generation and zero-seat consistency) and exits non-zero with `not_ready`
+when any check fails. It does not claim Greeter readiness: this narrowed
+entry has no trusted input production path, so Greeter stays `unavailable`
+until that fixture exists.
 
 ### Greeter, authentication and login
 
@@ -1218,8 +1330,10 @@ not claimed:
   foreground VT number for the VT-positive case, and a real `VTNr=0`
   additional-Seat negative case (VT handoff is not enabled in this narrowed
   entry);
-- a release-designated independent rescue entry that does not depend on
-  Seatloom or the old desktop processes;
+- the formal release ownership and install location of the independent rescue
+  entry (its code and configuration interface are delivered as
+  `seatloom-rescue` and the `rescue_*` deployment keys; the release
+  maintainer confirms where the supervised service installs it);
 - the deferred cooperative pause/resume and per-Seat trusted-input production
   paths, which this narrowed entry does not enable; there is no managed input
   worker in this build, so the Greeter surface is not reported ready.
