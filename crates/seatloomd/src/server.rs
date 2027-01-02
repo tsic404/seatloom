@@ -328,6 +328,10 @@ impl DaemonHandle {
         self.domain_hosts.clone()
     }
 
+    pub fn trusted_supervisor(&self) -> Option<SupervisorBinding> {
+        self.config.trusted_supervisor
+    }
+
     pub fn producer_path(&self) -> &Path {
         &self.config.producer_socket
     }

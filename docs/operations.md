@@ -255,11 +255,16 @@ The packaged tmpfiles entry creates `/run/seatloom` (root, `0755`),
 `/run/seatloom/runtime` (dedicated service UID, `0700`, for the producer,
 control, ready and protected channel endpoints) on the
 `/run` tmpfs; `seatloomd.service` has no `RuntimeDirectory=seatloom`, so the
-directory survives a service stop/start and does not survive a reboot. Each
-Seat has one final record named by its full template instance, owned by the
-service UID with mode `0600`. `seatloomd` is the only writer; the bootstrap
-and anchor never inherit the record file or directory handles, and the
-template hides `/run/seatloom/managed-sessions` from its mount view with
+directory survives a service stop/start and does not survive a reboot. It also
+creates `/run/luwe` (root, `0755`) and `/run/luwe/shell-input`
+(root:`seatloom`, `1770`) for the fixed protected input authority entry
+`/run/luwe/shell-input/authority.sock`, which managed deployments bind by
+default; the legacy local path binds an authority endpoint only when
+`--input-authority-socket` is passed. Each Seat has one final record named by
+its full template instance, owned by the service UID with mode `0600`.
+`seatloomd` is the only writer; the bootstrap and anchor never inherit the
+record file or directory handles, and the template hides
+`/run/seatloom/managed-sessions` from its mount view with
 `InaccessiblePaths=` even though it shares the service UID. Records hold no
 credentials, device fds or reusable registration grants.
 

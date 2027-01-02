@@ -31,6 +31,12 @@ struct Args {
     #[arg(long, default_value = "/run/seatloom/runtime/control.sock")]
     control_socket: PathBuf,
 
+    /// Protected input authority endpoint path. Managed deployments use the
+    /// fixed system path when this option is omitted; the legacy local path
+    /// exposes the authority endpoint only when explicitly requested.
+    #[arg(long)]
+    input_authority_socket: Option<PathBuf>,
+
     /// UID allowed to call the control plane.
     #[arg(long, default_value_t = seatloomd::server::default_authority_uid())]
     authority_uid: u32,
@@ -419,6 +425,9 @@ fn main() {
             args.session_args.clone(),
             args.ready_file.clone(),
             None,
+            Some(args.input_authority_socket.clone().unwrap_or_else(|| {
+                PathBuf::from(seatloomd::input_authority::INPUT_AUTHORITY_SOCKET)
+            })),
         );
         if let Err(err) = result {
             eprintln!("seatloomd: managed deployment failed: {err}");
@@ -590,6 +599,12 @@ fn main() {
     if let Err(err) = supervisor.start_public_control() {
         eprintln!("seatloomd: control endpoint: {err}");
         std::process::exit(1);
+    }
+    if let Some(socket) = args.input_authority_socket.as_deref() {
+        if let Err(err) = supervisor.start_input_authority(socket) {
+            eprintln!("seatloomd: input authority endpoint: {err}");
+            std::process::exit(1);
+        }
     }
     if let Some(path) = args.ready_file.as_deref() {
         let input_state = if any_input_enabled {

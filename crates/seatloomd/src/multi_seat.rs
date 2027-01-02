@@ -29,6 +29,8 @@ use crate::control::{self, ControlResponse, SeatRecord, SeatStatusItem, SeatTarg
 use crate::display_manager::{
     DisplayCommandQueue, DisplayManager, DisplayManagerConfig, DisplayOutput,
 };
+use crate::domain::SharedDomainHosts;
+use crate::input_authority::{AuthorityHosts, InputAuthority, InputAuthorityHandle};
 use crate::proc::ProcVerifier;
 use crate::render_plane::{RenderDeviceProvider, SystemRenderDeviceProvider};
 use crate::server::{self, DaemonConfig, DaemonHandle, TrustedInputQueue};
@@ -159,6 +161,14 @@ pub struct SeatRuntime {
 }
 
 impl SeatRuntime {
+    pub fn domain_hosts(&self) -> SharedDomainHosts {
+        self.handle.domain_hosts()
+    }
+
+    pub fn trusted_supervisor(&self) -> Option<SupervisorBinding> {
+        self.handle.trusted_supervisor()
+    }
+
     /// Build one Seat runtime: its own Engine, endpoints, View and optional
     /// display poll thread. `quarantined` is used for the C-89 shared-DRM-card
     /// policy: the Seat object still exists for bookkeeping, but it never
@@ -616,6 +626,8 @@ pub struct SeatSupervisor {
     authority_uid: u32,
     shutdown: Arc<AtomicBool>,
     listener_thread: Option<JoinHandle<()>>,
+    input_authority: Option<InputAuthorityHandle>,
+    input_hosts: Option<AuthorityHosts>,
 }
 
 impl SeatSupervisor {
@@ -628,6 +640,8 @@ impl SeatSupervisor {
             authority_uid,
             shutdown: Arc::new(AtomicBool::new(false)),
             listener_thread: None,
+            input_authority: None,
+            input_hosts: None,
         }
     }
 
@@ -642,6 +656,7 @@ impl SeatSupervisor {
             .expect("seat routes")
             .insert(runtime.seat_id(), route);
         self.seats.insert(runtime.seat_id(), runtime);
+        self.refresh_input_hosts();
     }
 
     /// Admit a re-confirmed same-name Seat after the previous one was removed
@@ -783,7 +798,9 @@ impl SeatSupervisor {
     /// managed session before this call.
     pub fn remove(&mut self, seat_id: u64) -> Option<SeatRuntime> {
         self.routes.lock().expect("seat routes").remove(&seat_id);
-        self.seats.remove(&seat_id)
+        let removed = self.seats.remove(&seat_id);
+        self.refresh_input_hosts();
+        removed
     }
 
     pub fn start_public_control(&mut self) -> io::Result<()> {
@@ -817,6 +834,39 @@ impl SeatSupervisor {
         Ok(())
     }
 
+    pub fn start_input_authority(&mut self, socket: &Path) -> io::Result<()> {
+        let hosts = AuthorityHosts::new(
+            self.seats
+                .values()
+                .map(|runtime| runtime.domain_hosts())
+                .collect(),
+        );
+        let trusted_supervisor = self
+            .seats
+            .values()
+            .find_map(|runtime| runtime.trusted_supervisor());
+        let handle = InputAuthority::start(
+            socket,
+            self.authority_uid,
+            trusted_supervisor,
+            hosts.clone(),
+        )?;
+        self.input_authority = Some(handle);
+        self.input_hosts = Some(hosts);
+        Ok(())
+    }
+
+    fn refresh_input_hosts(&self) {
+        if let Some(hosts) = &self.input_hosts {
+            hosts.replace(
+                self.seats
+                    .values()
+                    .map(|runtime| runtime.domain_hosts())
+                    .collect(),
+            );
+        }
+    }
+
     /// Route one control frame in-process. The public listener authenticates
     /// the original peer once; no second internal socket exists to bypass it.
     pub fn route_control(&self, value: serde_json::Value) -> ControlResponse {
@@ -825,6 +875,9 @@ impl SeatSupervisor {
 
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(mut authority) = self.input_authority.take() {
+            authority.stop();
+        }
         if let Some(thread) = self.listener_thread.take() {
             let _ = thread.join();
         }
