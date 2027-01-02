@@ -236,6 +236,23 @@ pub struct OutputState {
     pub capability_generation: u32,
 }
 
+/// M-4's current output evidence for one output generation. The daemon
+/// intersects this with the Worker's offscreen probe combinations before it
+/// publishes or issues a render ticket; a Worker probe never proves terminal
+/// reachability on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M4OutputEvidence {
+    pub output_id: u64,
+    pub output_generation: u64,
+    pub formats: Vec<(u32, u64)>,
+    pub sync_types: Vec<u16>,
+    pub full_system_composition: bool,
+    pub plane_composition: bool,
+    pub direct_scanout: bool,
+    pub terminal_ready: bool,
+    pub trusted_layer_active: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatConfig {
     pub seat_id: u64,

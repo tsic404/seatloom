@@ -5,6 +5,10 @@ use nix::unistd::getuid;
 use seatloom_core::{
     HeadlessBackend, LoginGrant, OutputConfig, SeatConfig, SystemClock, FOURCC_XR24,
 };
+use seatloom_protocol::worker::{
+    probe_targets, required_probe_keys, GenerationBinding, ProbeCombination, ProbeItemRecord,
+    ProbeItemResult,
+};
 use seatloomd::control::{ControlRequest, SeatTarget};
 use seatloomd::display_manager::DisplayOutput;
 use seatloomd::gpu_workers::{ApiProof, FormatSupport, ProbeResult, RenderApi, RenderNode};
@@ -49,7 +53,40 @@ impl RenderDeviceProvider for ControlledRenderProvider {
         self.exited.lock().expect("exited worker lock").remove(&gpu)
     }
 
-    fn probe(&self, _request: &ProbeRequest) -> Option<ProbeEvidence> {
+    fn probe(&self, request: &ProbeRequest) -> Option<ProbeEvidence> {
+        let formats = vec![(FOURCC_XR24, 0)];
+        let targets = probe_targets(&formats, &[1], &request.outputs);
+        let keys = required_probe_keys(&formats);
+        let mut items = Vec::new();
+        for target in &targets {
+            for key in &keys {
+                if key == "output_reachability" {
+                    continue;
+                }
+                items.push(ProbeItemRecord {
+                    key: key.clone(),
+                    api: RenderApi::Vulkan.label().to_string(),
+                    api_version: Some("test".to_string()),
+                    driver_version: Some("test".to_string()),
+                    combination: ProbeCombination {
+                        api: RenderApi::Vulkan.label().to_string(),
+                        gpu_generation: request.gpu_generation,
+                        api_instance_generation: request.api_instance_generation,
+                        fourcc: target.fourcc,
+                        modifier: target.modifier,
+                        direction: target.direction.clone(),
+                        sync_type: target.sync_type,
+                        output: target.output,
+                        plane_constraint: target.plane_constraint.clone(),
+                    },
+                    result: ProbeItemResult::Verified,
+                    failure_stage: None,
+                    reason_key: None,
+                    observed: Some("test".to_string()),
+                    evidence_source: "worker_probe".to_string(),
+                });
+            }
+        }
         Some(ProbeEvidence {
             result: ProbeResult {
                 proofs: vec![ApiProof {
@@ -69,6 +106,16 @@ impl RenderDeviceProvider for ControlledRenderProvider {
                 software: None,
             },
             profiles: Vec::new(),
+            items,
+            retained_objects: Vec::new(),
+            rebuild_notice: None,
+            binding: GenerationBinding {
+                authority_generation: request.authority_generation,
+                gpu_generation: request.gpu_generation,
+                topology_generation: request.topology_generation,
+                worker_generation: request.worker_generation,
+                api_instance_generation: request.api_instance_generation,
+            },
         })
     }
 }

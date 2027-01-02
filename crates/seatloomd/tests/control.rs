@@ -114,6 +114,17 @@ fn control_rejects_untrusted_uid() {
 }
 
 #[test]
+fn render_diagnostics_require_the_authority_uid() {
+    let fixture = fixture(getuid().as_raw().wrapping_add(1));
+    let mut stream = UnixStream::connect(fixture.handle.control_path()).expect("control connect");
+    let response = control_call(&mut stream, ControlRequest::RenderDiagnostics);
+    match response {
+        ControlResponse::Err { error } => assert_eq!(error, "unauthorized"),
+        other => panic!("expected unauthorized, got {other:?}"),
+    }
+}
+
+#[test]
 fn control_revoke_reaches_the_producer() {
     let fixture = fixture(getuid().as_raw());
     let credential = grant_and_issue(&fixture);

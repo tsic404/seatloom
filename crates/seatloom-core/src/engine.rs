@@ -12,7 +12,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 
-use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::stat::fstat;
 use seatloom_protocol::{
     pixel_content_digest, Accepted, ActivateProducer, BufferDescriptor, BufferDestroyed,
@@ -99,6 +98,9 @@ struct RenderProduct {
     frame_id: u64,
     fd: OwnedFd,
     checksum: u64,
+    /// Only a DMA-BUF can be imported by the M-4 scanout path; a Worker
+    /// product or a software file copy must stay on CPU full composition.
+    scanout_importable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1745,6 +1747,18 @@ impl Engine {
             .map(|buffer| buffer.descriptor.clone())
     }
 
+    /// Clone the registered storage descriptors for `buffer_id` so a managed
+    /// render Worker task ticket can import the exact plane storage the
+    /// Domain submitted without transferring ownership of the buffer.
+    pub fn connection_buffer_fds(&self, connection: u64, buffer_id: u64) -> Option<Vec<OwnedFd>> {
+        let buffer = self.connections.get(&connection)?.buffers.get(&buffer_id)?;
+        let mut cloned = Vec::with_capacity(buffer.fds.len());
+        for fd in &buffer.fds {
+            cloned.push(fd.try_clone().ok()?);
+        }
+        Some(cloned)
+    }
+
     /// Copy plane 0 of the registered buffer storage to a path so the managed
     /// render Worker can read the exact bytes the Domain submitted.
     pub fn export_buffer_plane(
@@ -1819,6 +1833,83 @@ impl Engine {
                 frame_id,
                 fd,
                 checksum,
+                scanout_importable: false,
+            },
+        );
+        Some(checksum)
+    }
+
+    /// Install a hardware Worker product fd as the storage the terminal
+    /// consumes for this buffer/frame. The product rows are verified against
+    /// the submitted checksum before they can reach the backend.
+    pub fn install_render_product_fd(
+        &mut self,
+        connection: u64,
+        buffer_id: u64,
+        frame_id: u64,
+        fd: OwnedFd,
+        product: &seatloom_protocol::worker::HardwareTaskProduct,
+    ) -> Option<u64> {
+        let conn = self.connections.get(&connection)?;
+        let buffer = conn.buffers.get(&buffer_id)?;
+        let plane = buffer.descriptor.planes.first()?;
+        let checksum = product.checksum;
+        let descriptor = &buffer.descriptor;
+        if descriptor.width != product.width
+            || descriptor.height != product.height
+            || descriptor.fourcc != product.fourcc
+            || descriptor.modifier != product.modifier
+            || product.plane_count != 1
+            || product.planes.len() != 1
+        {
+            return None;
+        }
+        let product_plane = &product.planes[0];
+        if product_plane.fd_index != Some(0)
+            || product_plane.offset != Some(plane.offset)
+            || product_plane.stride != Some(plane.stride)
+            || product_plane.modifier != Some(descriptor.modifier)
+        {
+            return None;
+        }
+        if plane.fd_slot != 0 {
+            return None;
+        }
+        let row_bytes = buffer.descriptor.width.checked_mul(4)?;
+        if row_bytes == 0 || row_bytes > plane.stride {
+            return None;
+        }
+        let height = buffer.descriptor.height;
+        let mut packed = Vec::with_capacity((row_bytes as usize).checked_mul(height as usize)?);
+        let mut row = vec![0u8; row_bytes as usize];
+        for y in 0..height {
+            let offset = i64::from(plane.offset) + i64::from(y) * i64::from(plane.stride);
+            // SAFETY: the product fd is owned by this call and each read is
+            // bounded by the registered buffer geometry.
+            let read = unsafe {
+                nix::libc::pread(
+                    fd.as_raw_fd(),
+                    row.as_mut_ptr() as *mut std::os::raw::c_void,
+                    row.len(),
+                    offset,
+                )
+            };
+            if read != row_bytes as isize {
+                return None;
+            }
+            packed.extend_from_slice(&row);
+        }
+        if fnv1a(&packed) != checksum {
+            return None;
+        }
+        let conn = self.connections.get_mut(&connection)?;
+        conn.render_products.insert(
+            buffer_id,
+            RenderProduct {
+                frame_id,
+                fd,
+                checksum,
+                scanout_importable: false,
             },
         );
         Some(checksum)
@@ -2088,6 +2179,12 @@ impl Engine {
         self.system.hide_trusted_layer(output_id, layer_id)
     }
 
+    /// Whether an output currently carries a trusted layer that ordinary
+    /// Domain content cannot safely cover or scan out around.
+    pub fn output_has_trusted_layer(&self, output_id: u64) -> bool {
+        !self.system.trusted_layers(output_id).is_empty()
+    }
+
     fn sync_layout_generation(&mut self) {
         let layout_generation = self.system.lifecycle().layout_generation();
         if layout_generation > self.seat.layout_generation {
@@ -2201,6 +2298,33 @@ impl Engine {
             .iter()
             .find(|output| output.output_id == output_id)
             .map(|output| output.generation)
+    }
+
+    /// M-4 evidence for one output generation: the paths the presentation
+    /// backend has verified, the formats/sync modes the output accepts, and
+    /// whether a terminal/trusted layer currently blocks ordinary content.
+    pub fn m4_output_evidence(&self, output_id: u64) -> Option<crate::model::M4OutputEvidence> {
+        let output = self
+            .seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == output_id)?;
+        Some(crate::model::M4OutputEvidence {
+            output_id,
+            output_generation: u64::from(output.generation),
+            formats: output
+                .config
+                .formats
+                .iter()
+                .map(|format| (format.fourcc, format.modifier))
+                .collect(),
+            sync_types: output.config.sync_types.clone(),
+            full_system_composition: output.config.full_system_composition,
+            plane_composition: output.config.plane_composition,
+            direct_scanout: output.config.direct_scanout,
+            terminal_ready: !self.is_output_quarantined(output_id),
+            trusted_layer_active: self.output_has_trusted_layer(output_id),
+        })
     }
 
     pub fn is_output_quarantined(&self, output_id: u64) -> bool {
@@ -4081,6 +4205,195 @@ impl Engine {
         }
     }
 
+    /// Authoritative admission check that runs before any backend dispatch and
+    /// again before a dispatched product may enter the terminal. It applies
+    /// the same entry generation, path, recovery and trusted-layer rules as
+    /// `handle_submit`, so a rejected or stale submission can never reach a
+    /// Worker or replace ordinary terminal storage.
+    pub fn prevalidate_submit(
+        &mut self,
+        connection: u64,
+        request_id: u64,
+        generation: u32,
+        submit: &SubmitBuffer,
+        fds: &[OwnedFd],
+    ) -> Result<(u64, PresentationPath), (Reason, &'static str)> {
+        if generation != 0 && generation != self.connection_generation(connection) {
+            return Err((Reason::Invalid, "unknown connection generation"));
+        }
+        if self.system.lifecycle().effects_sealed() {
+            return Err((Reason::Unavailable, "effects sealed"));
+        }
+        if self.system().state() == crate::lifecycle::SeatState::Preparing {
+            if let Some(domain) = self.system().lifecycle().authorized_domain() {
+                if self.authorization_deadline_expired(domain) {
+                    return Err((Reason::Unavailable, "preparation deadline expired"));
+                }
+            }
+        }
+        if !self.connections.contains_key(&connection) {
+            return Err((Reason::Unavailable, "connection unavailable"));
+        }
+        let mut host_binding = None;
+        self.validate_submit_request(connection, request_id, submit, fds, &mut host_binding)?;
+        if self.output_has_trusted_layer(submit.output_id) {
+            return Err((
+                Reason::Unavailable,
+                "domain content cannot cover an active trusted layer",
+            ));
+        }
+        let acquire_ready = fds.len() == 1 && fence_is_ready(fds[0].as_fd());
+        let width = self
+            .connection_buffer_width(connection, submit.buffer_id)
+            .unwrap_or(0);
+        let height = self
+            .connection_buffer_height(connection, submit.buffer_id)
+            .unwrap_or(0);
+        let selected = match self.evaluate_frame_path(
+            connection,
+            submit,
+            width,
+            height,
+            acquire_ready,
+            host_binding,
+        ) {
+            Ok(selected) => selected,
+            Err((reason, detail, isolate)) => {
+                if isolate {
+                    self.isolate_output(submit.output_id, submit.output_generation);
+                }
+                return Err((reason, detail));
+            }
+        };
+        Ok((u64::from(submit.output_generation), selected.0))
+    }
+
+    fn validate_submit_request(
+        &self,
+        connection: u64,
+        request_id: u64,
+        submit: &SubmitBuffer,
+        fds: &[OwnedFd],
+        host_binding: &mut Option<HostWindowBinding>,
+    ) -> Result<(), (Reason, &'static str)> {
+        let Some(conn) = self.connections.get(&connection) else {
+            return Err((Reason::Unavailable, "connection unavailable"));
+        };
+        if conn.phase != Phase::Active {
+            return Err((Reason::Unavailable, "not active"));
+        }
+        if !self.connection_has_buffer_capability(connection) {
+            return Err((Reason::Unsupported, "buffer not negotiated"));
+        }
+        if conn.outstanding.contains_key(&request_id) {
+            return Err((Reason::Conflict, "request in flight"));
+        }
+        if conn.outstanding.len() >= self.cfg.max_outstanding_requests {
+            return Err((Reason::Backpressure, "too many requests"));
+        }
+        let Some(producer) = self.producers.get(&conn.producer_id.unwrap_or(0)) else {
+            return Err((Reason::Unavailable, "producer unavailable"));
+        };
+        if producer.revoked {
+            return Err((Reason::Unavailable, "producer revoked"));
+        }
+        if submit.frame_id == 0 || submit.frame_id <= producer.last_frame_id {
+            return Err((Reason::Conflict, "frame id not monotonic"));
+        }
+        let Some(output) = self
+            .seat
+            .outputs
+            .iter()
+            .find(|output| output.output_id == submit.output_id)
+        else {
+            return Err((Reason::Unavailable, "output unavailable"));
+        };
+        if output.generation != submit.output_generation
+            || output.capability_generation != submit.capability_generation
+        {
+            return Err((Reason::Unavailable, "generation stale"));
+        }
+        let Some(domain) = self.domains.get(&producer.domain) else {
+            return Err((Reason::Unavailable, "domain unavailable"));
+        };
+        if !domain
+            .authorized_outputs
+            .as_ref()
+            .is_none_or(|names| names.contains(&output.config.alias))
+        {
+            return Err((Reason::Unavailable, "output not authorized"));
+        }
+        let Some(buffer) = conn.buffers.get(&submit.buffer_id) else {
+            return Err((Reason::Unavailable, "buffer unavailable"));
+        };
+        if buffer.generation != submit.buffer_generation {
+            return Err((Reason::Unavailable, "buffer generation stale"));
+        }
+        if buffer.phase != BufferPhase::Active {
+            return Err((Reason::Unavailable, "buffer not active"));
+        }
+        if buffer.current_frame.is_some() {
+            return Err((Reason::Conflict, "buffer in use"));
+        }
+        if let Err(reason) = self.validate_damage(submit, &buffer.descriptor) {
+            return Err((reason, "invalid damage"));
+        }
+        if fds.len() != 1 || submit.acquire_fence_slot != 0 {
+            return Err((Reason::Invalid, "acquire fence required"));
+        }
+        if !fence_is_ready(fds[0].as_fd()) {
+            return Err((Reason::NotReady, "acquire fence not ready"));
+        }
+        if conn.queue.len() >= self.cfg.frame_queue_limit {
+            return Err((Reason::Backpressure, "queue full"));
+        }
+        match submitted_host_identity(submit) {
+            Err(()) => {
+                return Err((Reason::Invalid, "incomplete host window identity"));
+            }
+            Ok(None) => {}
+            Ok(Some(identity)) => {
+                let matched = self
+                    .host_window_facts
+                    .get(&producer.domain)
+                    .and_then(|facts| {
+                        facts.iter().find(|fact| {
+                            fact.host_generation == identity.host_generation
+                                && fact.launch_id == identity.launch_id
+                                && fact.window == identity.window
+                                && fact.view == identity.view
+                                && fact.revision == identity.host_hit_revision
+                                && fact.content_revision == submit.content_revision
+                                && fact.width == buffer.descriptor.width
+                                && fact.height == buffer.descriptor.height
+                        })
+                    });
+                let Some(matched) = matched else {
+                    return Err((
+                        Reason::Invalid,
+                        "host window identity was not observed by the host",
+                    ));
+                };
+                let Some(plane) = buffer.descriptor.planes.first() else {
+                    return Err((Reason::Invalid, "buffer has no plane"));
+                };
+                let digest = u64::from(plane.stride)
+                    .checked_mul(u64::from(buffer.descriptor.height))
+                    .and_then(|len| {
+                        pixel_content_digest(buffer.fds[0].as_fd(), u64::from(plane.offset), len)
+                    });
+                if digest != Some(matched.content_digest) {
+                    return Err((
+                        Reason::Invalid,
+                        "presented buffer content does not match the host window fact",
+                    ));
+                }
+                *host_binding = Some(*matched);
+            }
+        }
+        Ok(())
+    }
+
     fn handle_submit(
         &mut self,
         connection: u64,
@@ -4110,134 +4423,15 @@ impl Engine {
                 }
             }
         }
-        let mut host_binding: Option<HostWindowBinding> = None;
-        let validated: Result<(), (Reason, &'static str)> = {
-            let Some(conn) = self.connections.get(&connection) else {
-                return HandleOutcome {
-                    out: Vec::new(),
-                    close: true,
-                };
+        if !self.connections.contains_key(&connection) {
+            return HandleOutcome {
+                out: Vec::new(),
+                close: true,
             };
-            (|| {
-                if conn.phase != Phase::Active {
-                    return Err((Reason::Unavailable, "not active"));
-                }
-                if !self.connection_has_buffer_capability(connection) {
-                    return Err((Reason::Unsupported, "buffer not negotiated"));
-                }
-                if conn.outstanding.contains_key(&request_id) {
-                    return Err((Reason::Conflict, "request in flight"));
-                }
-                if conn.outstanding.len() >= self.cfg.max_outstanding_requests {
-                    return Err((Reason::Backpressure, "too many requests"));
-                }
-                let Some(producer) = self.producers.get(&conn.producer_id.unwrap_or(0)) else {
-                    return Err((Reason::Unavailable, "producer unavailable"));
-                };
-                if producer.revoked {
-                    return Err((Reason::Unavailable, "producer revoked"));
-                }
-                if submit.frame_id == 0 || submit.frame_id <= producer.last_frame_id {
-                    return Err((Reason::Conflict, "frame id not monotonic"));
-                }
-                let Some(output) = self
-                    .seat
-                    .outputs
-                    .iter()
-                    .find(|output| output.output_id == submit.output_id)
-                else {
-                    return Err((Reason::Unavailable, "output unavailable"));
-                };
-                if output.generation != submit.output_generation
-                    || output.capability_generation != submit.capability_generation
-                {
-                    return Err((Reason::Unavailable, "generation stale"));
-                }
-                let Some(domain) = self.domains.get(&producer.domain) else {
-                    return Err((Reason::Unavailable, "domain unavailable"));
-                };
-                if !domain
-                    .authorized_outputs
-                    .as_ref()
-                    .is_none_or(|names| names.contains(&output.config.alias))
-                {
-                    return Err((Reason::Unavailable, "output not authorized"));
-                }
-                let Some(buffer) = conn.buffers.get(&submit.buffer_id) else {
-                    return Err((Reason::Unavailable, "buffer unavailable"));
-                };
-                if buffer.generation != submit.buffer_generation {
-                    return Err((Reason::Unavailable, "buffer generation stale"));
-                }
-                if buffer.phase != BufferPhase::Active {
-                    return Err((Reason::Unavailable, "buffer not active"));
-                }
-                if buffer.current_frame.is_some() {
-                    return Err((Reason::Conflict, "buffer in use"));
-                }
-                if let Err(reason) = self.validate_damage(&submit, &buffer.descriptor) {
-                    return Err((reason, "invalid damage"));
-                }
-                if fds.len() != 1 || submit.acquire_fence_slot != 0 {
-                    return Err((Reason::Invalid, "acquire fence required"));
-                }
-                if !fence_is_ready(fds[0].as_fd()) {
-                    return Err((Reason::NotReady, "acquire fence not ready"));
-                }
-                if conn.queue.len() >= self.cfg.frame_queue_limit {
-                    return Err((Reason::Backpressure, "queue full"));
-                }
-                match submitted_host_identity(&submit) {
-                    Err(()) => {
-                        return Err((Reason::Invalid, "incomplete host window identity"));
-                    }
-                    Ok(None) => {}
-                    Ok(Some(identity)) => {
-                        let matched =
-                            self.host_window_facts
-                                .get(&producer.domain)
-                                .and_then(|facts| {
-                                    facts.iter().find(|fact| {
-                                        fact.host_generation == identity.host_generation
-                                            && fact.launch_id == identity.launch_id
-                                            && fact.window == identity.window
-                                            && fact.view == identity.view
-                                            && fact.revision == identity.host_hit_revision
-                                            && fact.content_revision == submit.content_revision
-                                            && fact.width == buffer.descriptor.width
-                                            && fact.height == buffer.descriptor.height
-                                    })
-                                });
-                        let Some(matched) = matched else {
-                            return Err((
-                                Reason::Invalid,
-                                "host window identity was not observed by the host",
-                            ));
-                        };
-                        let Some(plane) = buffer.descriptor.planes.first() else {
-                            return Err((Reason::Invalid, "buffer has no plane"));
-                        };
-                        let digest = u64::from(plane.stride)
-                            .checked_mul(u64::from(buffer.descriptor.height))
-                            .and_then(|len| {
-                                pixel_content_digest(
-                                    buffer.fds[0].as_fd(),
-                                    u64::from(plane.offset),
-                                    len,
-                                )
-                            });
-                        if digest != Some(matched.content_digest) {
-                            return Err((
-                                Reason::Invalid,
-                                "presented buffer content does not match the host window fact",
-                            ));
-                        }
-                        host_binding = Some(*matched);
-                    }
-                }
-                Ok(())
-            })()
-        };
+        }
+        let mut host_binding: Option<HostWindowBinding> = None;
+        let validated =
+            self.validate_submit_request(connection, request_id, &submit, &fds, &mut host_binding);
         let Err((reason, detail)) = validated else {
             let frame_id = submit.frame_id;
             let acquire_ready = fds.len() == 1 && fence_is_ready(fds[0].as_fd());
@@ -4258,10 +4452,7 @@ impl Engine {
                 host_binding,
             ) {
                 Ok(selected) => selected,
-                Err((reason, detail, isolate)) => {
-                    if isolate {
-                        self.isolate_output(submit.output_id, submit.output_generation);
-                    }
+                Err((reason, detail, _isolate)) => {
                     return self.request_error(connection, request_id, reason, detail);
                 }
             };
@@ -4837,6 +5028,33 @@ impl Engine {
     /// coverage or a verified path cannot be proven require isolating the
     /// affected output and sealing ordinary input.
     fn select_frame_path(
+        &mut self,
+        connection: u64,
+        submit: &SubmitBuffer,
+        width: u32,
+        height: u32,
+        acquire_ready: bool,
+        host_binding: Option<HostWindowBinding>,
+    ) -> FrameSelection {
+        match self.evaluate_frame_path(
+            connection,
+            submit,
+            width,
+            height,
+            acquire_ready,
+            host_binding,
+        ) {
+            Ok(selected) => Ok(selected),
+            Err((reason, detail, isolate)) => {
+                if isolate {
+                    self.isolate_output(submit.output_id, submit.output_generation);
+                }
+                Err((reason, detail, isolate))
+            }
+        }
+    }
+
+    fn evaluate_frame_path(
         &self,
         connection: u64,
         submit: &SubmitBuffer,
@@ -4906,6 +5124,11 @@ impl Engine {
         };
         let trusted = self.system.trusted_requirement(submit.output_id);
         let layer_ids = trusted.layer_ids.clone();
+        let storage_scanout_importable = conn
+            .render_products
+            .get(&submit.buffer_id)
+            .filter(|product| product.frame_id == submit.frame_id)
+            .is_none_or(|product| product.scanout_importable);
         let candidate = FrameCandidate {
             frame_id: submit.frame_id,
             output_id: submit.output_id,
@@ -4923,6 +5146,7 @@ impl Engine {
             transform,
             authorization_valid,
             acquire_sync_ready: acquire_ready,
+            storage_scanout_importable,
             trusted,
         };
         match select_path(&caps, formats, &candidate) {
@@ -5660,11 +5884,7 @@ fn buffer_has_open_tickets(conn: &Connection, ledger: &TicketLedger, buffer_id: 
 }
 
 fn fence_is_ready(fd: BorrowedFd<'_>) -> bool {
-    let mut pollfds = [PollFd::new(fd, PollFlags::POLLIN)];
-    match poll(&mut pollfds, PollTimeout::ZERO) {
-        Ok(ready) => ready > 0,
-        Err(_) => false,
-    }
+    seatloom_protocol::fence::is_readable(std::os::fd::AsRawFd::as_raw_fd(&fd))
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {

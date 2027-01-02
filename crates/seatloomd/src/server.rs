@@ -17,7 +17,7 @@ use seatloom_core::credential::CredentialSigner;
 use seatloom_core::{
     BackendError, ControlError, DeviceEvent, DeviceInputDelivery, Engine, EngineConfig,
     HeadlessBackend, Inbound, InputKind, InputPayload, InputSource, IssueRequest, LoginGrant,
-    PeerIdentity, RouteDecision, SeatConfig, SystemClock, WireMessage,
+    PeerIdentity, PresentationPath, RouteDecision, SeatConfig, SystemClock, WireMessage,
 };
 use seatloom_domain_host::{
     ControlChannel, ControlPeer, HostGeneration, HostScope, LaunchError, SupervisorBinding,
@@ -32,6 +32,7 @@ use crate::display_manager::{DisplayCommand, DisplayCommandQueue};
 use crate::domain::{self, HostLaneBinding, HostLanes, SharedDomainHosts};
 use crate::domain_supervision::DomainHostLaunch;
 use crate::gpu_switch_control::GpuSwitchControl;
+use crate::gpu_workers::GpuId;
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::render_plane::RenderPlane;
 use crate::revocation::RevocationAuthority;
@@ -936,72 +937,93 @@ fn reader_loop(
         // finer-grained change event from being discarded as out of order.
         let mut guard = engine.lock().expect("engine lock");
         let mut rejected = None;
+        let mut recovery_gpus: Vec<GpuId> = Vec::new();
         if let (Some(plane), Message::SubmitBuffer(submit)) = (render_plane.as_ref(), &message) {
-            let domain = guard.connection_domain(connection);
-            let descriptor = guard.connection_buffer_descriptor(connection, submit.buffer_id);
-            match (domain, descriptor) {
-                (Some(domain), Some(descriptor)) => {
-                    let prepared = plane.lock().expect("render plane lock").prepare_submission(
-                        connection,
-                        header.request_id,
-                        domain,
-                        &descriptor,
-                        submit,
-                    );
-                    if let Err(rejection) = prepared {
-                        rejected = Some(rejection);
+            if let Some(domain) = guard.connection_domain(connection) {
+                let plane_guard = plane.lock().expect("render plane lock");
+                recovery_gpus
+                    .extend(plane_guard.bound_gpus_for_domain_output(domain, submit.output_id));
+            }
+            if !recovery_gpus.is_empty()
+                && plane
+                    .lock()
+                    .expect("render plane lock")
+                    .has_pending_recovery(&recovery_gpus)
+            {
+                drop(guard);
+                pump_recoveries_for(plane, &recovery_gpus);
+                guard = engine.lock().expect("engine lock");
+            }
+            match guard.prevalidate_submit(
+                connection,
+                header.request_id,
+                header.generation,
+                submit,
+                &fds,
+            ) {
+                Ok((output_generation, path)) => {
+                    {
+                        let mut plane_guard = plane.lock().expect("render plane lock");
+                        crate::server::sync_m4_output_evidence(&guard, &mut plane_guard);
                     }
-                    let task = {
-                        let plane_guard = plane.lock().expect("render plane lock");
-                        plane_guard
-                            .software_task_pending(connection, submit.frame_id)
-                            .then(|| plane_guard.software_task_paths(connection, submit.frame_id))
-                    };
-                    if rejected.is_none() {
-                        if let Some((input, output)) = task {
-                            if let Some(directory) = input.parent() {
-                                let _ = std::fs::create_dir_all(directory);
-                            }
-                            if guard
-                                .export_buffer_plane(connection, submit.buffer_id, &input)
-                                .is_none()
-                            {
-                                let detail = "cannot export software task input".to_string();
-                                plane
-                                    .lock()
-                                    .expect("render plane lock")
-                                    .cancel_software_submission(
+                    if path != PresentationPath::DirectScanout {
+                        let domain = guard.connection_domain(connection);
+                        let descriptor =
+                            guard.connection_buffer_descriptor(connection, submit.buffer_id);
+                        match (domain, descriptor) {
+                            (Some(domain), Some(descriptor)) => {
+                                // Trusted layers are not composited by this ordinary
+                                // path, so Domain content must never cover or scan out
+                                // around an active trusted layer.
+                                let prepared = if guard.output_has_trusted_layer(submit.output_id) {
+                                    Err(crate::render_plane::PlaneRejection {
+                                        reason: Reason::Unavailable,
+                                        detail:
+                                            "domain content cannot cover an active trusted layer"
+                                                .to_string(),
+                                    })
+                                } else {
+                                    plane.lock().expect("render plane lock").prepare_submission(
                                         connection,
-                                        submit.frame_id,
-                                        &detail,
-                                    );
-                                rejected = Some(crate::render_plane::PlaneRejection {
-                                    reason: Reason::Unavailable,
-                                    detail,
-                                });
-                            } else {
-                                let task = plane
-                                    .lock()
-                                    .expect("render plane lock")
-                                    .execute_software_task_for_submission(
-                                        connection,
-                                        submit.frame_id,
+                                        header.request_id,
                                         domain,
                                         &descriptor,
-                                    );
-                                match task {
-                                    Ok(_) => {
+                                        submit,
+                                    )
+                                };
+                                if let Err(rejection) = prepared {
+                                    rejected = Some(rejection);
+                                }
+                                let (task, hardware_task) = {
+                                    let plane_guard = plane.lock().expect("render plane lock");
+                                    (
+                                        plane_guard
+                                            .software_task_pending(connection, submit.frame_id)
+                                            .then(|| {
+                                                plane_guard.software_task_paths(
+                                                    connection,
+                                                    submit.frame_id,
+                                                )
+                                            }),
+                                        plane_guard
+                                            .hardware_task_pending(connection, submit.frame_id),
+                                    )
+                                };
+                                if rejected.is_none() {
+                                    if let Some((input, output)) = task {
+                                        if let Some(directory) = input.parent() {
+                                            let _ = std::fs::create_dir_all(directory);
+                                        }
                                         if guard
-                                            .install_render_product(
+                                            .export_buffer_plane(
                                                 connection,
                                                 submit.buffer_id,
-                                                submit.frame_id,
-                                                &output,
+                                                &input,
                                             )
                                             .is_none()
                                         {
                                             let detail =
-                                                "cannot install software task product".to_string();
+                                                "cannot export software task input".to_string();
                                             plane
                                                 .lock()
                                                 .expect("render plane lock")
@@ -1014,19 +1036,220 @@ fn reader_loop(
                                                 reason: Reason::Unavailable,
                                                 detail,
                                             });
+                                        } else {
+                                            let task = plane
+                                                .lock()
+                                                .expect("render plane lock")
+                                                .execute_software_task_for_submission(
+                                                    connection,
+                                                    submit.frame_id,
+                                                    domain,
+                                                    &descriptor,
+                                                );
+                                            match task {
+                                                Ok(_) => {
+                                                    if guard
+                                                        .install_render_product(
+                                                            connection,
+                                                            submit.buffer_id,
+                                                            submit.frame_id,
+                                                            &output,
+                                                        )
+                                                        .is_none()
+                                                    {
+                                                        let detail =
+                                                            "cannot install software task product"
+                                                                .to_string();
+                                                        plane
+                                                            .lock()
+                                                            .expect("render plane lock")
+                                                            .cancel_software_submission(
+                                                                connection,
+                                                                submit.frame_id,
+                                                                &detail,
+                                                            );
+                                                        rejected = Some(
+                                                            crate::render_plane::PlaneRejection {
+                                                                reason: Reason::Unavailable,
+                                                                detail,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                                Err(rejection) => rejected = Some(rejection),
+                                            }
+                                        }
+                                    } else if hardware_task {
+                                        let acquire_fence =
+                                            fds.first().and_then(|fd| fd.try_clone().ok());
+                                        let buffer_fds = guard
+                                            .connection_buffer_fds(connection, submit.buffer_id);
+                                        match (buffer_fds, acquire_fence) {
+                                            (Some(buffer_fds), Some(acquire_fence)) => {
+                                                let dispatch = plane
+                                                .lock()
+                                                .expect("render plane lock")
+                                                .begin_hardware_task_for_submission(
+                                                    crate::render_plane::HardwareTaskSubmission {
+                                                        connection,
+                                                        frame_id: submit.frame_id,
+                                                        domain,
+                                                        output_generation,
+                                                        descriptor: &descriptor,
+                                                        buffer_fds,
+                                                        acquire_fence: Some(acquire_fence),
+                                                    },
+                                                );
+                                                match dispatch {
+                                                    Ok(dispatch) => {
+                                                        if !recovery_gpus.contains(&dispatch.gpu())
+                                                        {
+                                                            recovery_gpus.push(dispatch.gpu());
+                                                        }
+                                                        // Worker IPC may wait on a slow GPU; release
+                                                        // both daemon locks so unrelated requests
+                                                        // keep making progress (C-99).
+                                                        drop(guard);
+                                                        let outcome = dispatch.execute();
+                                                        let task = plane
+                                                            .lock()
+                                                            .expect("render plane lock")
+                                                            .finish_hardware_task(
+                                                                connection,
+                                                                submit.frame_id,
+                                                                outcome,
+                                                            );
+                                                        guard = engine.lock().expect("engine lock");
+                                                        match task {
+                                                            Ok(result) => {
+                                                                let revalidated = guard
+                                                                    .prevalidate_submit(
+                                                                        connection,
+                                                                        header.request_id,
+                                                                        header.generation,
+                                                                        submit,
+                                                                        &fds,
+                                                                    );
+                                                                let still_valid =
+                                                                    revalidated.is_ok();
+                                                                let product =
+                                                                    result.receipt.product.as_ref();
+                                                                let product_fd =
+                                                                    if product.is_some() {
+                                                                        result
+                                                                            .product_fds
+                                                                            .into_iter()
+                                                                            .next()
+                                                                    } else {
+                                                                        None
+                                                                    };
+                                                                let installed = still_valid
+                                                            && match (product, product_fd) {
+                                                                (Some(product), Some(fd)) => guard
+                                                                    .install_render_product_fd(
+                                                                        connection,
+                                                                        submit.buffer_id,
+                                                                        submit.frame_id,
+                                                                        fd,
+                                                                        product,
+                                                                    )
+                                                                    .is_some(),
+                                                                _ => false,
+                                                            };
+                                                                if !still_valid {
+                                                                    let (reason, detail) = revalidated
+                                                                .err()
+                                                                .unwrap_or((
+                                                                    Reason::Unavailable,
+                                                                    "hardware submission state changed",
+                                                                ));
+                                                                    let detail = detail.to_string();
+                                                                    plane
+                                                                        .lock()
+                                                                        .expect("render plane lock")
+                                                                        .cancel_hardware_submission(
+                                                                            connection,
+                                                                            submit.frame_id,
+                                                                            &detail,
+                                                                        );
+                                                                    rejected = Some(
+                                                                crate::render_plane::PlaneRejection {
+                                                                    reason,
+                                                                    detail,
+                                                                },
+                                                            );
+                                                                } else if !installed {
+                                                                    let detail =
+                                                                "cannot install hardware task product"
+                                                                    .to_string();
+                                                                    plane
+                                                                        .lock()
+                                                                        .expect("render plane lock")
+                                                                        .cancel_hardware_submission(
+                                                                            connection,
+                                                                            submit.frame_id,
+                                                                            &detail,
+                                                                        );
+                                                                    rejected = Some(crate::render_plane::PlaneRejection {
+                                                                reason: Reason::Unavailable,
+                                                                detail,
+                                                            });
+                                                                }
+                                                            }
+                                                            Err(rejection) => {
+                                                                rejected = Some(rejection)
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(rejection) => rejected = Some(rejection),
+                                                }
+                                            }
+                                            _ => {
+                                                let detail =
+                                                    "cannot obtain hardware task descriptors"
+                                                        .to_string();
+                                                plane
+                                                    .lock()
+                                                    .expect("render plane lock")
+                                                    .cancel_hardware_submission(
+                                                        connection,
+                                                        submit.frame_id,
+                                                        &detail,
+                                                    );
+                                                rejected =
+                                                    Some(crate::render_plane::PlaneRejection {
+                                                        reason: Reason::Unavailable,
+                                                        detail,
+                                                    });
+                                            }
                                         }
                                     }
-                                    Err(rejection) => rejected = Some(rejection),
                                 }
+                            }
+                            _ => {
+                                rejected = Some(crate::render_plane::PlaneRejection {
+                                    reason: Reason::Unavailable,
+                                    detail: "domain or buffer descriptor unavailable".to_string(),
+                                });
                             }
                         }
                     }
                 }
-                _ => {
-                    rejected = Some(crate::render_plane::PlaneRejection {
-                        reason: Reason::Unavailable,
-                        detail: "domain or buffer descriptor unavailable".to_string(),
-                    });
+                Err((reason, detail)) => {
+                    drop(guard);
+                    let wire = WireMessage {
+                        message: Message::Error(ProtocolError {
+                            reason,
+                            detail: Some(detail.to_string()),
+                            request_complete: true,
+                        }),
+                        request_id: header.request_id,
+                        generation: header.generation,
+                    };
+                    if sender.send(WriterCommand::Messages(vec![wire])).is_err() {
+                        return;
+                    }
+                    continue;
                 }
             }
         }
@@ -1035,7 +1258,7 @@ fn reader_loop(
             let wire = WireMessage {
                 message: Message::Error(ProtocolError {
                     reason: rejection.reason,
-                    detail: Some(format!("render_plane:{}", rejection.detail)),
+                    detail: None,
                     request_complete: true,
                 }),
                 request_id: header.request_id,
@@ -1055,6 +1278,8 @@ fn reader_loop(
                 fds,
             },
         );
+        drop(guard);
+        let guard = engine.lock().expect("engine lock");
         if let Some(plane) = render_plane.as_ref() {
             let (scanout_complete, copy_complete) = guard.last_flip_evidence();
             plane.lock().expect("render plane lock").observe_outcome(
@@ -1089,6 +1314,62 @@ fn wire_error(err: &WireError) -> WireMessage {
         }),
         request_id: 0,
         generation: 0,
+    }
+}
+
+/// Push the Engine's current M-4 output evidence into the render plane. Called
+/// while the Engine lock is held and before probe publication or ticket
+/// admission, so a generation change withdraws stale output combinations.
+pub(crate) fn sync_m4_output_evidence(engine: &seatloom_core::Engine, plane: &mut RenderPlane) {
+    for output_id in engine.output_ids() {
+        if let Some(evidence) = engine.m4_output_evidence(output_id) {
+            plane.sync_output_generation(output_id, evidence.output_generation);
+            plane.sync_m4_output_evidence(evidence);
+        }
+    }
+}
+
+/// Run only the recoveries queued for the GPUs affected by this request. A
+/// request for another GPU can never claim the global queue head, and every
+/// blocking Worker probe/retirement runs with the shared daemon locks released.
+fn pump_recoveries_for(plane: &Arc<Mutex<RenderPlane>>, gpus: &[GpuId]) {
+    if gpus.is_empty() {
+        return;
+    }
+    for gpu in gpus {
+        loop {
+            let dispatch = plane
+                .lock()
+                .expect("render plane lock")
+                .take_pending_recovery(*gpu);
+            let Some(dispatch) = dispatch else {
+                break;
+            };
+            let run = dispatch.run();
+            let finish = plane
+                .lock()
+                .expect("render plane lock")
+                .finish_api_recovery(run);
+            let mut retry = finish.retry;
+            while let Some(dispatch) = retry {
+                let run = dispatch.run();
+                let finish = plane
+                    .lock()
+                    .expect("render plane lock")
+                    .finish_api_recovery(run);
+                retry = finish.retry;
+            }
+        }
+    }
+    for gpu in gpus {
+        let should_retire = plane
+            .lock()
+            .expect("render plane lock")
+            .take_pending_retire(*gpu);
+        if should_retire {
+            let provider = plane.lock().expect("render plane lock").render_provider();
+            provider.retire_worker(*gpu);
+        }
     }
 }
 
@@ -1685,10 +1966,10 @@ fn handle_control_request_with_render(
                 .expect("engine lock")
                 .quarantine_output(output_id, reason);
             if let Some(plane) = render_plane {
-                plane
-                    .lock()
-                    .expect("render plane lock")
-                    .quarantine_output(output_id);
+                let engine_guard = engine.lock().expect("engine lock");
+                let mut plane_guard = plane.lock().expect("render plane lock");
+                crate::server::sync_m4_output_evidence(&engine_guard, &mut plane_guard);
+                plane_guard.quarantine_output(output_id);
             }
             ControlResponse::Ok { credential: None }
         }
@@ -1696,16 +1977,16 @@ fn handle_control_request_with_render(
             output_id,
             generation,
         } => {
-            if engine
+            let reprobed = engine
                 .lock()
                 .expect("engine lock")
-                .reprobe_output(output_id, generation)
-            {
+                .reprobe_output(output_id, generation);
+            if reprobed {
                 if let Some(plane) = render_plane {
-                    plane
-                        .lock()
-                        .expect("render plane lock")
-                        .reprobe_output(output_id);
+                    let engine_guard = engine.lock().expect("engine lock");
+                    let mut plane_guard = plane.lock().expect("render plane lock");
+                    crate::server::sync_m4_output_evidence(&engine_guard, &mut plane_guard);
+                    plane_guard.reprobe_output(output_id);
                 }
                 ControlResponse::Ok { credential: None }
             } else {
@@ -1802,6 +2083,14 @@ fn handle_control_request_with_render(
                 json: crate::support_info::runtime_report(&engine),
             }
         }
+        ControlRequest::RenderDiagnostics => match render_plane {
+            Some(plane) => ControlResponse::RenderDiagnostics {
+                json: plane.lock().expect("render plane lock").diagnostics_json(),
+            },
+            None => ControlResponse::Err {
+                error: "render plane unavailable".to_string(),
+            },
+        },
         ControlRequest::RevokeDomain { domain, reason } => {
             let reason = Reason::from_name(&reason).unwrap_or(Reason::Unavailable);
             domain_hosts.notify_retired(domain);
