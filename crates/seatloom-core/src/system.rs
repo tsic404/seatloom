@@ -554,6 +554,7 @@ impl SystemSeat {
         let result = match step.reason {
             Some(LifecycleReason::TrustedCoverageUnproven)
             | Some(LifecycleReason::StopScanUnproven) => TraceResult::Quarantined,
+            Some(LifecycleReason::AuthorityRemoved) => TraceResult::Sealed,
             Some(LifecycleReason::StaleGeneration) => TraceResult::Missing,
             Some(_) => TraceResult::Rejected,
             None => TraceResult::Ok,
@@ -826,6 +827,52 @@ impl SystemSeat {
     pub fn quarantine(&mut self) -> LifecycleStep {
         let step = self.lifecycle.quarantine();
         self.apply(step, RouteFacts::none())
+    }
+
+    /// Accept device-authority removal: seal ordinary input, clear the old
+    /// challenge and record the removal in the diagnostic trace.
+    pub fn accept_removal(&mut self) -> LifecycleStep {
+        let step = self.lifecycle.accept_removal();
+        let applied = self.apply(step, RouteFacts::none());
+        if applied.seal_normal_input && applied.reason == Some(LifecycleReason::AuthorityRemoved) {
+            let event = self
+                .seat_event(TraceName::SeatRemoved, TraceResult::Sealed)
+                .with_transition(applied.state.label());
+            let _ = self.emit(event);
+        }
+        applied
+    }
+
+    /// The removal safety budget expired without a safe replacement or
+    /// stop-scan proof: quarantine the affected resources.
+    pub fn removal_timeout(&mut self) -> LifecycleStep {
+        let step = self.lifecycle.removal_timeout();
+        let applied = self.apply(step, RouteFacts::none());
+        if applied.changed() {
+            let event = self
+                .seat_event(TraceName::SeatRemoved, TraceResult::Quarantined)
+                .with_transition(applied.state.label());
+            let _ = self.emit(event);
+        }
+        applied
+    }
+
+    /// Every removal obligation is met: runtime resources may be recycled
+    /// while the old accounting stays inoperable.
+    pub fn mark_removal_reclaimed(&mut self) -> LifecycleStep {
+        let step = self.lifecycle.mark_removal_reclaimed();
+        let applied = self.apply(step, RouteFacts::none());
+        if applied.changed() {
+            let event = self
+                .seat_event(TraceName::SeatRemoved, TraceResult::Ok)
+                .with_transition(applied.state.label());
+            let _ = self.emit(event);
+        }
+        applied
+    }
+
+    pub fn reissue_generation(&mut self, previous_generation: u32) -> bool {
+        self.lifecycle.reissue_generation(previous_generation)
     }
 
     pub fn force_seal(&mut self) {

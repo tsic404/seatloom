@@ -350,6 +350,12 @@ impl DaemonHandle {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
+    /// True once the handle is stopping or stopped, so removal helpers bound
+    /// to this Seat can exit instead of outliving its daemon.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// Cloneable input delivery handle for the daemon's input worker.
     pub fn device_input(&self) -> DeviceInputSink {
         DeviceInputSink {
@@ -446,6 +452,21 @@ impl DaemonHandle {
 
     pub(crate) fn is_managed(&self) -> bool {
         self.managed
+    }
+
+    /// Send revocation events produced while the caller still holds the
+    /// Engine lock, preserving event-id ordering.
+    pub(crate) fn deliver_events(&self, deliveries: Vec<seatloom_core::DeliveredEvents>) {
+        for delivered in deliveries {
+            if let Some(sender) = self
+                .writers
+                .lock()
+                .expect("writers lock")
+                .get(&delivered.connection)
+            {
+                let _ = sender.send(WriterCommand::Messages(delivered.events));
+            }
+        }
     }
 
     pub fn stop(&self) {
@@ -1759,11 +1780,9 @@ fn handle_control_request_with_render(
                 },
             }
         }
-        ControlRequest::TraceDump => {
+        ControlRequest::TraceDump { cursor } => {
             let engine = engine.lock().expect("engine lock");
-            ControlResponse::Trace {
-                json: engine.trace_json(),
-            }
+            crate::multi_seat::engine_trace_diagnostic(&engine, cursor.as_deref())
         }
         ControlRequest::EnableTier { tier } => {
             let decision = engine.lock().expect("engine lock").request_tier(&tier);

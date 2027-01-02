@@ -44,6 +44,10 @@ use crate::presentation::{
     select_path, FrameCandidate, OutputCapabilities, OutputFormats, PresentationFlow,
     PresentationPath, PresentationState,
 };
+use crate::removal::{
+    RemovalAcceptance, RemovalClosureProof, RemovalPhase, RemovalProgress, RemovalRecord,
+    RemovalSource, SeatRemovalOutcome, REMOVAL_SAFETY_BUDGET_NS,
+};
 use crate::write_gate::QuarantineReason;
 
 pub const SERVER_CAPABILITY: &str = "buffer.v1";
@@ -476,6 +480,9 @@ pub struct Engine {
     quarantined: Vec<QuarantinedBuffer>,
     ledger: TicketLedger,
     system: crate::system::SystemSeat,
+    /// Removal accounting for this Seat (C-87). Kept after reclaim so old
+    /// references and duplicate completions stay rejected.
+    removal: Option<RemovalRecord>,
     last_presentation: HashMap<u64, EnginePresentationReceipt>,
     /// Confirmed flips per domain that the system has not yet read back.
     /// `last_presentation` only keeps the newest receipt per domain, so a
@@ -688,6 +695,7 @@ impl Engine {
             quarantined: Vec::new(),
             ledger: TicketLedger::new(),
             system,
+            removal: None,
             last_presentation: HashMap::new(),
             pending_presentations: HashMap::new(),
             renderer_generations: HashMap::new(),
@@ -2641,6 +2649,9 @@ impl Engine {
 
     /// Record a login grant from the login authority.
     pub fn grant_login(&mut self, grant: LoginGrant) -> Result<(), ControlError> {
+        if self.removal_terminal() {
+            return Err(ControlError::Unavailable);
+        }
         self.record_login(&grant)?;
         if self.system.state() == crate::lifecycle::SeatState::Checking {
             self.system.startup_checked(true, true);
@@ -2668,6 +2679,9 @@ impl Engine {
     /// Start an authentication attempt on the current Greeter challenge.
     /// Returns the new Seat-bound challenge the attempt must use.
     pub fn begin_authentication(&mut self) -> Option<(u64, u32)> {
+        if self.removal_terminal() {
+            return None;
+        }
         let step = self.system.auth_started();
         if step.state == crate::lifecycle::SeatState::Authenticating {
             self.system.trusted_challenge()
@@ -2684,6 +2698,9 @@ impl Engine {
     /// Complete authentication with a login grant issued by the login
     /// authority. The caller must have already opened the PAM session.
     pub fn authentication_succeeded(&mut self, grant: LoginGrant) -> Result<(), ControlError> {
+        if self.removal_terminal() {
+            return Err(ControlError::Unavailable);
+        }
         if self.system.state() != crate::lifecycle::SeatState::Authenticating {
             return Err(ControlError::Invalid);
         }
@@ -2749,6 +2766,9 @@ impl Engine {
     /// the login instance, process instance, role/purpose, domain, seat,
     /// issuer generation and issuance/expiry time.
     pub fn issue_credential(&mut self, request: IssueRequest) -> Result<Vec<u8>, ControlError> {
+        if self.removal_terminal() {
+            return Err(ControlError::Unavailable);
+        }
         let Some(login) = self.logins.get(&request.login_instance) else {
             return Err(ControlError::Unavailable);
         };
@@ -2872,6 +2892,190 @@ impl Engine {
             events.extend(self.quarantine_frame(connection, frame_id, DiscardReason::Revoked));
         }
         Ok(vec![DeliveredEvents { connection, events }])
+    }
+
+    /// Accept device-authority or authorized logical deletion of this Seat
+    /// (C-87-R1). Step 1 seals the gate, isolates old frames and revokes every
+    /// Domain authorization immediately; closure proofs follow. A repeat
+    /// notification for the same discovery instance reuses the original
+    /// record, while a stale discovery instance only links that old record.
+    pub fn remove_seat(
+        &mut self,
+        source: RemovalSource,
+        discovery_instance: Option<u64>,
+    ) -> SeatRemovalOutcome {
+        if let Some(existing) = self.removal.clone() {
+            let same_generation =
+                existing.seat_generation == self.system.lifecycle().seat_generation();
+            let stale_discovery = discovery_instance.is_some()
+                && existing.discovery_instance.is_some()
+                && discovery_instance != existing.discovery_instance;
+            let acceptance = if same_generation && !stale_discovery {
+                RemovalAcceptance::Duplicate
+            } else {
+                RemovalAcceptance::Stale
+            };
+            return SeatRemovalOutcome {
+                acceptance,
+                record: existing,
+                deliveries: Vec::new(),
+            };
+        }
+        let seat_generation = self.system.lifecycle().seat_generation();
+        let now = self.mono_now();
+        // Isolate old frames before revoking Domains: revocation leaves
+        // already-isolated tickets open so each original completion settles
+        // exactly once instead of being discarded as a duplicate quarantine.
+        for frame_id in self.ledger.frame_ids() {
+            self.ledger.isolate_frame(frame_id);
+        }
+        self.system.accept_removal();
+        self.system.force_seal();
+        let domain_ids: Vec<DomainId> = self.domains.keys().copied().collect();
+        let mut deliveries = Vec::new();
+        for domain in domain_ids {
+            if let Ok(mut events) = self.revoke_domain(domain, Reason::DeviceLost) {
+                deliveries.append(&mut events);
+            }
+        }
+        let phase = self
+            .system
+            .lifecycle()
+            .removal_phase()
+            .unwrap_or(RemovalPhase::Retiring);
+        let record = RemovalRecord {
+            seat_id: self.seat.seat_id,
+            seat_generation,
+            source,
+            discovery_instance,
+            accepted_at_ns: now,
+            deadline_ns: now.saturating_add(REMOVAL_SAFETY_BUDGET_NS),
+            phase,
+            closure: RemovalClosureProof::default(),
+        };
+        self.removal = Some(record.clone());
+        SeatRemovalOutcome {
+            acceptance: RemovalAcceptance::Accepted,
+            record,
+            deliveries,
+        }
+    }
+
+    /// Advance the removal safety budget. Crossing it without a safe
+    /// replacement or stop-scan proof quarantines the affected resources;
+    /// the budget itself never deletes unsettled accounting.
+    pub fn poll_removal(&mut self) -> Option<RemovalPhase> {
+        let record = self.removal.clone()?;
+        if record.phase != RemovalPhase::Retiring || record.closure.safety_surface_proven() {
+            return None;
+        }
+        if self.mono_now() < record.deadline_ns {
+            return None;
+        }
+        self.system.removal_timeout();
+        if let Some(stored) = self.removal.as_mut() {
+            stored.phase = RemovalPhase::Quarantined;
+        }
+        Some(RemovalPhase::Quarantined)
+    }
+
+    /// Merge closure proofs from the real writers and planes for the original
+    /// Seat generation. A known closure failure quarantines immediately;
+    /// matching-old-generation supplementary proof only advances the original
+    /// settlement, and reclaim happens only once every obligation is met.
+    pub fn submit_removal_proof(
+        &mut self,
+        seat_generation: u32,
+        proof: RemovalClosureProof,
+        failed: bool,
+    ) -> RemovalProgress {
+        self.poll_removal();
+        let Some(record) = self.removal.clone() else {
+            return RemovalProgress::NotRemoved;
+        };
+        if record.seat_generation != seat_generation {
+            return RemovalProgress::StaleGeneration;
+        }
+        if record.phase == RemovalPhase::Reclaimed {
+            return RemovalProgress::Reclaimed;
+        }
+        if failed {
+            self.system.quarantine();
+            if let Some(stored) = self.removal.as_mut() {
+                stored.phase = RemovalPhase::Quarantined;
+            }
+        } else if let Some(stored) = self.removal.as_mut() {
+            stored.closure.merge(proof);
+        }
+        self.reclaim_removal_if_ready();
+        let record = self.removal.clone().expect("removal record");
+        if record.phase == RemovalPhase::Reclaimed {
+            return RemovalProgress::Reclaimed;
+        }
+        RemovalProgress::Pending(record.phase)
+    }
+
+    /// Recycle the removed Seat runtime only once every closure obligation is
+    /// met and no old read ticket remains open unless isolated proof covers it
+    /// (C-87-R3(c)). The record itself stays for anti-replay accounting.
+    fn reclaim_removal_if_ready(&mut self) {
+        let Some(record) = self.removal.clone() else {
+            return;
+        };
+        if record.phase == RemovalPhase::Reclaimed {
+            return;
+        }
+        let tickets_closed =
+            !self.ledger.has_open_tickets() || record.closure.read_tickets_isolated;
+        if record.closure.all_obligations_met() && tickets_closed {
+            self.system.mark_removal_reclaimed();
+            if let Some(stored) = self.removal.as_mut() {
+                stored.phase = RemovalPhase::Reclaimed;
+            }
+        }
+    }
+
+    /// The removal record with the lifecycle's current phase applied: the
+    /// lifecycle owns phase transitions (quarantine on authority loss,
+    /// device loss or timeout) and the stored record is only its settlement
+    /// snapshot.
+    pub fn removal_record(&self) -> Option<RemovalRecord> {
+        let mut record = self.removal.clone()?;
+        if let Some(phase) = self.system.lifecycle().removal_phase() {
+            record.phase = phase;
+        }
+        Some(record)
+    }
+
+    pub fn removal_pending(&self) -> bool {
+        self.system.lifecycle().removal_pending()
+    }
+
+    /// True while any reader ticket of this Engine is still unsettled; the
+    /// removal diagnostic derives the read-ticket obligation from this fact.
+    pub fn has_open_tickets(&self) -> bool {
+        self.ledger.has_open_tickets()
+    }
+
+    /// True once removal was accepted, including after the record settled and
+    /// its resources were reclaimed. Terminal objects never reopen.
+    pub fn removal_terminal(&self) -> bool {
+        self.removal.is_some() || self.system.lifecycle().removal_terminal()
+    }
+
+    /// Re-confirm a same-name Seat with a new opaque reference and a newer
+    /// generation than the removed Seat it replaces (C-87-R6).
+    pub fn reissue_generation(&mut self, previous_generation: u32) -> bool {
+        self.system.reissue_generation(previous_generation)
+    }
+
+    /// Re-verify device, login and presentation facts before a quarantined
+    /// replacement Seat may enter `checking`.
+    pub fn recover_from_quarantine(
+        &mut self,
+        proof: crate::lifecycle::AuthorityRecoveryProof,
+    ) -> crate::lifecycle::LifecycleStep {
+        self.system.recover_from_quarantine(proof)
     }
 
     /// Consume one protocol message and produce the replies the daemon should
@@ -3011,6 +3215,7 @@ impl Engine {
             self.note_snapshot_settled(snapshot);
         }
         let Some((connection, wire_frame_id)) = self.find_frame_by_snapshot(snapshot) else {
+            self.reclaim_removal_if_ready();
             return Vec::new();
         };
         let Some(frame) = self
@@ -3019,6 +3224,7 @@ impl Engine {
             .and_then(|conn| conn.frames.get(&wire_frame_id))
             .cloned()
         else {
+            self.reclaim_removal_if_ready();
             return Vec::new();
         };
         let release_event = TraceEvent::new(
@@ -3056,6 +3262,12 @@ impl Engine {
         .with_result(TraceResult::Ok)
         .with_evidence(reader_evidence_kind(consumer_kind));
         let _ = self.system.record_event(settled_event);
+        // A removed Seat's old tickets settle once for accounting only and
+        // never produce reuse or other new wire effects.
+        if self.removal.is_some() {
+            self.reclaim_removal_if_ready();
+            return Vec::new();
+        }
         if self.ledger.reuse_outcome(snapshot) != ReuseOutcome::Reusable
             || frame.phase != FramePhase::Presented
         {
@@ -5846,5 +6058,733 @@ mod tests {
             accepted.out[0].message,
             Message::ProducerActive(_)
         ));
+    }
+
+    fn removal_engine(clock: Arc<ManualClock>) -> Engine {
+        Engine::new(
+            EngineConfig::new(SeatConfig {
+                seat_id: 1,
+                outputs: vec![OutputConfig::standard("primary", 640, 480)],
+            }),
+            clock.clone(),
+            Arc::new(StaticProcessVerifier::new()),
+            CredentialSigner::new([9u8; 32], 1),
+            Box::new(HeadlessBackend::new(clock)),
+        )
+        .expect("engine")
+    }
+
+    fn frame_meta() -> FrameMeta {
+        FrameMeta {
+            frame_id: 1,
+            snapshot_id: 1,
+            output_id: 1,
+            output_generation: 1,
+            layout_generation: 1,
+            producer_generation: 1,
+            authorization_generation: 1,
+            device_generation: 1,
+            buffer_generation: 1,
+            trusted_layer_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn removal_seals_and_revokes_immediately_while_old_tickets_settle_once() {
+        let clock = Arc::new(ManualClock::new(1));
+        let mut engine = removal_engine(clock.clone());
+        for domain in [1u64, 2u64] {
+            engine
+                .grant_login(LoginGrant {
+                    login_instance: domain,
+                    login_generation: 1,
+                    domain,
+                    seat: 1,
+                    uid: 1000,
+                    authorized_outputs: None,
+                })
+                .expect("grant");
+            engine
+                .domains
+                .get_mut(&domain)
+                .expect("domain")
+                .active_producer = Some(70 + domain);
+        }
+        let tickets = engine
+            .ledger
+            .accept_frame(
+                frame_meta(),
+                &[ConsumerKind::Scanout, ConsumerKind::Copy],
+                10,
+            )
+            .expect("tickets");
+
+        let outcome = engine.remove_seat(RemovalSource::DeviceAuthority, Some(7));
+        assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+        assert_eq!(outcome.record.phase, RemovalPhase::Retiring);
+        assert_eq!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+        assert!(engine.effects_sealed());
+        assert_eq!(
+            engine.system().lifecycle().removal_phase(),
+            Some(RemovalPhase::Retiring)
+        );
+        for domain in [1u64, 2u64] {
+            let domain = engine.domains.get(&domain).expect("domain");
+            assert_eq!(domain.authorization_generation, 2);
+            assert!(domain.active_producer.is_none());
+        }
+        assert_eq!(
+            engine
+                .ledger
+                .ticket(tickets[0].ticket_id)
+                .expect("ticket")
+                .status,
+            TicketStatus::Open
+        );
+
+        // A repeat notification for the same discovery instance reuses the
+        // record without a second revocation or state transition.
+        let duplicate = engine.remove_seat(RemovalSource::DeviceAuthority, Some(7));
+        assert_eq!(duplicate.acceptance, RemovalAcceptance::Duplicate);
+        assert!(duplicate.deliveries.is_empty());
+        assert_eq!(
+            engine.removal_record().expect("record").phase,
+            RemovalPhase::Retiring
+        );
+        // A late notification from a stale discovery instance only links the
+        // old record and never starts a second removal.
+        assert_eq!(
+            engine
+                .remove_seat(RemovalSource::DeviceAuthority, Some(8))
+                .acceptance,
+            RemovalAcceptance::Stale
+        );
+
+        assert!(engine.complete_ticket(tickets[0].ticket_id).is_empty());
+        let settled_at = engine
+            .ledger
+            .ticket(tickets[0].ticket_id)
+            .expect("ticket")
+            .settled_at_ns;
+        assert!(engine.complete_ticket(tickets[0].ticket_id).is_empty());
+        assert_eq!(
+            engine
+                .ledger
+                .ticket(tickets[0].ticket_id)
+                .expect("ticket")
+                .settled_at_ns,
+            settled_at
+        );
+        assert_eq!(
+            engine
+                .ledger
+                .ticket(tickets[0].ticket_id)
+                .expect("ticket")
+                .status,
+            TicketStatus::Released
+        );
+        assert!(engine.complete_ticket(tickets[1].ticket_id).is_empty());
+        assert!(engine.trace_json().contains("seat_removed"));
+    }
+
+    #[test]
+    fn removal_budget_quarantines_at_five_hundred_ms_and_keeps_retiring_with_safety_proof() {
+        let clock = Arc::new(ManualClock::new(1));
+        let mut engine = removal_engine(clock.clone());
+        engine.remove_seat(RemovalSource::DeviceAuthority, Some(1));
+        assert_eq!(
+            engine.removal_record().expect("record").deadline_ns,
+            REMOVAL_SAFETY_BUDGET_NS
+        );
+
+        clock.advance(REMOVAL_SAFETY_BUDGET_NS - 1);
+        assert_eq!(engine.poll_removal(), None);
+        assert_eq!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+
+        clock.advance(1);
+        assert_eq!(engine.poll_removal(), Some(RemovalPhase::Quarantined));
+        assert_eq!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Quarantined
+        );
+        assert_eq!(
+            engine.removal_record().expect("record").phase,
+            RemovalPhase::Quarantined
+        );
+    }
+
+    #[test]
+    fn removal_keeps_retiring_past_budget_with_safe_surface_and_quarantines_on_failure() {
+        let clock = Arc::new(ManualClock::new(1));
+        let mut engine = removal_engine(clock.clone());
+        engine.remove_seat(RemovalSource::LogicalDeletion, None);
+        let proof = RemovalClosureProof {
+            safe_replacement: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.submit_removal_proof(1, proof, false),
+            RemovalProgress::Pending(RemovalPhase::Retiring)
+        );
+        clock.advance(2 * REMOVAL_SAFETY_BUDGET_NS);
+        assert_eq!(engine.poll_removal(), None);
+        assert_eq!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+
+        assert_eq!(
+            engine.submit_removal_proof(1, RemovalClosureProof::default(), true),
+            RemovalProgress::Pending(RemovalPhase::Quarantined)
+        );
+        assert_eq!(
+            engine.system().state(),
+            crate::lifecycle::SeatState::Quarantined
+        );
+        assert_eq!(
+            engine.removal_record().expect("record").phase,
+            RemovalPhase::Quarantined
+        );
+    }
+
+    #[test]
+    fn removal_reclaims_only_after_every_obligation_and_open_ticket_end() {
+        let clock = Arc::new(ManualClock::new(1));
+        let mut engine = removal_engine(clock.clone());
+        let tickets = engine
+            .ledger
+            .accept_frame(frame_meta(), &[ConsumerKind::Scanout], 10)
+            .expect("tickets");
+        engine.remove_seat(RemovalSource::DeviceAuthority, Some(3));
+
+        let mut proof = RemovalClosureProof::complete();
+        proof.read_tickets_isolated = false;
+        assert_eq!(
+            engine.submit_removal_proof(1, proof, false),
+            RemovalProgress::Pending(RemovalPhase::Retiring)
+        );
+        assert_eq!(
+            engine.removal_record().expect("record").phase,
+            RemovalPhase::Retiring
+        );
+
+        assert!(engine.complete_ticket(tickets[0].ticket_id).is_empty());
+        assert_eq!(
+            engine.removal_record().expect("record").phase,
+            RemovalPhase::Reclaimed
+        );
+        assert_eq!(
+            engine.system().lifecycle().removal_phase(),
+            Some(RemovalPhase::Reclaimed)
+        );
+        assert_eq!(
+            engine.submit_removal_proof(1, RemovalClosureProof::complete(), false),
+            RemovalProgress::Reclaimed
+        );
+        assert_eq!(
+            engine.submit_removal_proof(2, RemovalClosureProof::complete(), false),
+            RemovalProgress::StaleGeneration
+        );
+    }
+
+    #[test]
+    fn removal_reports_the_live_read_ticket_ledger_while_tickets_are_open_and_after_they_settle() {
+        let clock = Arc::new(ManualClock::new(1));
+        let mut engine = removal_engine(clock.clone());
+        let tickets = engine
+            .ledger
+            .accept_frame(frame_meta(), &[ConsumerKind::Scanout], 10)
+            .expect("tickets");
+        engine.remove_seat(RemovalSource::DeviceAuthority, Some(3));
+        assert!(
+            engine.has_open_tickets(),
+            "the accepted frame opened a read ticket"
+        );
+        let mut proof = RemovalClosureProof::complete();
+        proof.read_tickets_isolated = false;
+        assert_eq!(
+            engine.submit_removal_proof(1, proof, false),
+            RemovalProgress::Pending(RemovalPhase::Retiring)
+        );
+        let open = engine.removal_record().expect("record");
+        assert_eq!(
+            open.closure
+                .last_proven_stage(open.phase, engine.has_open_tickets()),
+            "safety_surface_proven",
+            "an in-flight read ticket keeps obligations_met unproven"
+        );
+        assert!(open
+            .closure
+            .unmet_obligations(engine.has_open_tickets())
+            .contains(&"read_tickets_isolated"));
+        assert!(engine.complete_ticket(tickets[0].ticket_id).is_empty());
+        assert!(!engine.has_open_tickets(), "the reader released its ticket");
+        let reclaimed = engine.removal_record().expect("record");
+        assert_eq!(
+            reclaimed
+                .closure
+                .last_proven_stage(reclaimed.phase, engine.has_open_tickets()),
+            "reclaimed"
+        );
+        assert!(reclaimed
+            .closure
+            .unmet_obligations(engine.has_open_tickets())
+            .is_empty());
+
+        let mut released = removal_engine(Arc::new(ManualClock::new(1)));
+        let tickets = released
+            .ledger
+            .accept_frame(frame_meta(), &[ConsumerKind::Copy], 10)
+            .expect("tickets");
+        released.remove_seat(RemovalSource::DeviceAuthority, Some(4));
+        assert!(released.complete_ticket(tickets[0].ticket_id).is_empty());
+        let account = released.removal_record().expect("record");
+        assert!(
+            !account
+                .closure
+                .unmet_obligations(released.has_open_tickets())
+                .contains(&"read_tickets_isolated"),
+            "a normally ended read ticket is not reported as an open obligation"
+        );
+        assert_eq!(
+            account
+                .closure
+                .last_proven_stage(account.phase, released.has_open_tickets()),
+            "sealed"
+        );
+    }
+
+    fn engine_in_starting_state(state: crate::lifecycle::SeatState) -> Engine {
+        match state {
+            crate::lifecycle::SeatState::Checking => removal_engine(Arc::new(ManualClock::new(1))),
+            crate::lifecycle::SeatState::Greeter => {
+                let mut engine = removal_engine(Arc::new(ManualClock::new(1)));
+                engine.display_manager_ready(true, true);
+                engine
+            }
+            crate::lifecycle::SeatState::Authenticating => {
+                let mut engine = removal_engine(Arc::new(ManualClock::new(1)));
+                engine.display_manager_ready(true, true);
+                assert!(engine.begin_authentication().is_some());
+                engine
+            }
+            crate::lifecycle::SeatState::Preparing => {
+                let mut engine = removal_engine(Arc::new(ManualClock::new(1)));
+                engine.display_manager_ready(true, true);
+                engine
+                    .grant_login(LoginGrant {
+                        login_instance: 1,
+                        login_generation: 1,
+                        domain: 1,
+                        seat: 1,
+                        uid: 1000,
+                        authorized_outputs: None,
+                    })
+                    .expect("grant");
+                engine
+            }
+            crate::lifecycle::SeatState::Desktop => desktop_engine_with_two_domains(),
+            crate::lifecycle::SeatState::Locked => {
+                let mut engine = desktop_engine_with_two_domains();
+                engine
+                    .system_mut()
+                    .lock(TransitionProof::complete(true, true));
+                engine
+            }
+            crate::lifecycle::SeatState::Recovering => {
+                let mut engine = desktop_engine_with_two_domains();
+                engine.system_mut().producer_lost(true);
+                engine
+            }
+            crate::lifecycle::SeatState::Retiring => {
+                let mut engine = desktop_engine_with_two_domains();
+                engine
+                    .system_mut()
+                    .logout(TransitionProof::complete(false, false));
+                engine
+            }
+            crate::lifecycle::SeatState::Paused => {
+                let mut engine = desktop_engine_with_two_domains();
+                engine.system_mut().suspend();
+                engine
+            }
+            crate::lifecycle::SeatState::Quarantined => {
+                let mut engine = desktop_engine_with_two_domains();
+                engine.system_mut().quarantine();
+                engine
+            }
+        }
+    }
+
+    #[test]
+    fn removal_accepts_every_starting_state_and_seals_before_it_revokes() {
+        let starting_states = [
+            crate::lifecycle::SeatState::Checking,
+            crate::lifecycle::SeatState::Greeter,
+            crate::lifecycle::SeatState::Authenticating,
+            crate::lifecycle::SeatState::Preparing,
+            crate::lifecycle::SeatState::Desktop,
+            crate::lifecycle::SeatState::Locked,
+            crate::lifecycle::SeatState::Recovering,
+            crate::lifecycle::SeatState::Retiring,
+            crate::lifecycle::SeatState::Paused,
+            crate::lifecycle::SeatState::Quarantined,
+        ];
+        for starting_state in starting_states {
+            let mut engine = engine_in_starting_state(starting_state);
+            assert_eq!(engine.system().state(), starting_state);
+            let challenge_generation = engine.system().lifecycle().challenge_generation();
+            let removal_domains: Vec<u64> = [1u64, 2u64]
+                .into_iter()
+                .filter(|domain| engine.has_domain(*domain))
+                .collect();
+            let tickets = engine
+                .ledger
+                .accept_frame(
+                    frame_meta(),
+                    &[ConsumerKind::Scanout, ConsumerKind::Copy],
+                    10,
+                )
+                .expect("tickets");
+
+            let outcome = engine.remove_seat(RemovalSource::DeviceAuthority, Some(11));
+            assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+            assert_eq!(outcome.record.seat_generation, 1);
+            if starting_state == crate::lifecycle::SeatState::Quarantined {
+                assert_eq!(outcome.record.phase, RemovalPhase::Quarantined);
+                assert_eq!(
+                    engine.system().state(),
+                    crate::lifecycle::SeatState::Quarantined
+                );
+            } else {
+                assert_eq!(outcome.record.phase, RemovalPhase::Retiring);
+                assert_eq!(
+                    engine.system().state(),
+                    crate::lifecycle::SeatState::Retiring
+                );
+            }
+            // AC-250: the barrier is sealed before any authorization is revoked.
+            assert!(engine.effects_sealed());
+            assert!(engine.system().is_normal_input_sealed());
+            assert!(engine.system().lifecycle().authorized_login().is_none());
+            assert!(engine.system().lifecycle().authorized_domain().is_none());
+            assert!(engine.system().lifecycle().retire_target().is_none());
+            // M-5: no old challenge survives acceptance, and no new challenge
+            // is published for the removed Seat.
+            assert!(engine.trusted_challenge().is_none());
+            assert_eq!(
+                engine.system().lifecycle().challenge_generation(),
+                challenge_generation + 1
+            );
+            for domain in &removal_domains {
+                let domain_state = engine.domains.get(domain).expect("domain");
+                assert_eq!(domain_state.authorization_generation, 2);
+                assert!(domain_state.active_producer.is_none());
+            }
+            // After acceptance no new effects are admitted.
+            assert!(engine
+                .grant_login(LoginGrant {
+                    login_instance: 9,
+                    login_generation: 1,
+                    domain: 9,
+                    seat: 1,
+                    uid: 1000,
+                    authorized_outputs: None,
+                })
+                .is_err());
+            assert!(engine.begin_authentication().is_none());
+            assert!(engine
+                .issue_credential(IssueRequest {
+                    login_instance: removal_domains.first().copied().unwrap_or(1),
+                    login_generation: 1,
+                    process_pid: std::process::id(),
+                    process_start_time: 0,
+                    role: ROLE_COMPOSITOR,
+                    purpose: PURPOSE_DESKTOP,
+                    domain: removal_domains.first().copied().unwrap_or(1),
+                    seat: 1,
+                })
+                .is_err());
+            assert!(matches!(
+                engine.route_device_event(
+                    1,
+                    &DeviceEvent::Input {
+                        device_id: 1,
+                        kind: InputKind::Keyboard,
+                        payload: None,
+                    }
+                ),
+                Some(RouteDecision::Dropped(_))
+            ));
+
+            // Old irreversible submissions only enter accounting: the ticket
+            // settles once, without producing wire output.
+            assert_eq!(
+                engine
+                    .ledger
+                    .ticket(tickets[0].ticket_id)
+                    .expect("ticket")
+                    .status,
+                TicketStatus::Open
+            );
+            assert!(engine.complete_ticket(tickets[0].ticket_id).is_empty());
+            assert_eq!(
+                engine
+                    .ledger
+                    .ticket(tickets[0].ticket_id)
+                    .expect("ticket")
+                    .status,
+                TicketStatus::Released
+            );
+
+            // A repeat notification reuses the record without a second
+            // settlement, and a stale discovery instance only links the old
+            // record.
+            assert_eq!(
+                engine
+                    .remove_seat(RemovalSource::DeviceAuthority, Some(11))
+                    .acceptance,
+                RemovalAcceptance::Duplicate
+            );
+            assert_eq!(
+                engine
+                    .remove_seat(RemovalSource::DeviceAuthority, Some(12))
+                    .acceptance,
+                RemovalAcceptance::Stale
+            );
+            assert!(engine.trace_json().contains("seat_removed"));
+        }
+    }
+
+    #[test]
+    fn removal_keeps_live_login_identity_until_authorized_logout_or_login_end() {
+        // A login that is confirmed live but still `preparing` keeps its login
+        // and Domain identity; only this Seat's authorization is revoked.
+        let mut preparing = engine_in_starting_state(crate::lifecycle::SeatState::Preparing);
+        assert!(preparing.login_is_authorized(1, 1));
+        let outcome = preparing.remove_seat(RemovalSource::DeviceAuthority, Some(21));
+        assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+        assert_eq!(preparing.login_count(), 1);
+        assert!(preparing.has_domain(1));
+        assert!(!preparing.login_is_authorized(1, 1));
+        assert_eq!(
+            preparing
+                .domains
+                .get(&1)
+                .expect("domain")
+                .authorization_generation,
+            2
+        );
+
+        // A desktop login keeps its login and Domain identity while the old
+        // Seat effects are rejected.
+        let mut desktop = desktop_engine_with_two_domains();
+        assert!(desktop.login_is_authorized(1, 1));
+        // The lifecycle authorizes one login at a time; Domain 2 is a
+        // recorded live identity, not the Seat's current authorization.
+        assert!(!desktop.login_is_authorized(2, 2));
+        let outcome = desktop.remove_seat(RemovalSource::DeviceAuthority, Some(22));
+        assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+        assert_eq!(desktop.login_count(), 2);
+        assert!(desktop.has_domain(1));
+        assert!(desktop.has_domain(2));
+        assert!(!desktop.login_is_authorized(1, 1));
+        assert!(!desktop.login_is_authorized(2, 2));
+        // The removed Seat must not request a login-termination or a batch
+        // process kill: no credential is issued and no login is removed.
+        assert!(desktop
+            .issue_credential(IssueRequest {
+                login_instance: 1,
+                login_generation: 1,
+                process_pid: std::process::id(),
+                process_start_time: 0,
+                role: ROLE_COMPOSITOR,
+                purpose: PURPOSE_DESKTOP,
+                domain: 1,
+                seat: 1,
+            })
+            .is_err());
+
+        // An explicit logout by its own author revokes exactly that Domain's
+        // usable identity and finishes its accounting.
+        desktop.abandon_login(1, 1);
+        assert!(!desktop.has_domain(1));
+        assert_eq!(desktop.login_count(), 1);
+        assert!(desktop.has_domain(2));
+
+        // A login-end fact confirmed by the login authority revokes exactly
+        // that Domain's usable identity.
+        desktop.reclaim_login(2, 2);
+        assert!(!desktop.has_domain(2));
+        assert_eq!(desktop.login_count(), 0);
+        // The removal record itself is untouched by the independent logouts.
+        assert_eq!(desktop.removal_record().expect("record").seat_generation, 1);
+    }
+
+    #[test]
+    fn removal_keeps_live_login_identity_through_authority_agent_and_switch_interleavings() {
+        // Authority loss during retiring rejects new authorizations that depend
+        // on the lost authority's liveness, without terminating the login.
+        let mut authority_lost = engine_in_starting_state(crate::lifecycle::SeatState::Recovering);
+        let outcome = authority_lost.remove_seat(RemovalSource::DeviceAuthority, Some(31));
+        assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+        authority_lost.system_mut().control_plane_lost(false);
+        assert_eq!(
+            authority_lost.system().state(),
+            crate::lifecycle::SeatState::Quarantined
+        );
+        assert_eq!(
+            authority_lost.removal_record().expect("record").phase,
+            RemovalPhase::Quarantined
+        );
+        assert!(authority_lost
+            .grant_login(LoginGrant {
+                login_instance: 8,
+                login_generation: 1,
+                domain: 8,
+                seat: 1,
+                uid: 1000,
+                authorized_outputs: None,
+            })
+            .is_err());
+        assert!(authority_lost.login_count() > 0);
+
+        // Agent exit (a producer connection closing) keeps the login and only
+        // isolates the affected Seat when removal is already pending.
+        let mut agent_exit = desktop_engine_with_two_domains();
+        agent_exit.remove_seat(RemovalSource::DeviceAuthority, Some(32));
+        assert!(agent_exit.login_count() == 2);
+        agent_exit.disconnect(1);
+        assert_eq!(
+            agent_exit.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+        assert_eq!(agent_exit.login_count(), 2);
+        assert!(agent_exit.has_domain(2));
+
+        // Producer loss during retiring seals input but keeps the login.
+        let mut producer_lost = desktop_engine_with_two_domains();
+        producer_lost.remove_seat(RemovalSource::DeviceAuthority, Some(33));
+        producer_lost.system_mut().producer_lost(true);
+        assert_eq!(
+            producer_lost.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+        assert_eq!(producer_lost.login_count(), 2);
+
+        // A switch committed to an independent target before the removal
+        // continues under the target's own authorization.
+        let mut committed_switch = desktop_engine_with_two_domains();
+        committed_switch
+            .system_mut()
+            .switch_user(TransitionProof::complete(true, true));
+        assert_eq!(
+            committed_switch.system().state(),
+            crate::lifecycle::SeatState::Locked
+        );
+        let outcome = committed_switch.remove_seat(RemovalSource::DeviceAuthority, Some(34));
+        assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+        assert_eq!(
+            committed_switch.removal_record().expect("record").phase,
+            RemovalPhase::Retiring
+        );
+
+        // A switch that is still only a candidate when the removal seals the
+        // gate is voided: the retirement target cannot be completed.
+        let mut uncommitted_switch = desktop_engine_with_two_domains();
+        uncommitted_switch
+            .system_mut()
+            .switch_user(TransitionProof::complete(false, false));
+        assert_eq!(
+            uncommitted_switch.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+        assert!(uncommitted_switch
+            .system()
+            .lifecycle()
+            .retire_target()
+            .is_some());
+        let outcome = uncommitted_switch.remove_seat(RemovalSource::DeviceAuthority, Some(35));
+        assert_eq!(outcome.acceptance, RemovalAcceptance::Accepted);
+        assert!(uncommitted_switch
+            .system()
+            .lifecycle()
+            .retire_target()
+            .is_none());
+        uncommitted_switch
+            .system_mut()
+            .complete_retire(TransitionProof::complete(true, true));
+        assert_eq!(
+            uncommitted_switch.system().state(),
+            crate::lifecycle::SeatState::Retiring
+        );
+        assert_eq!(
+            uncommitted_switch.removal_record().expect("record").phase,
+            RemovalPhase::Retiring
+        );
+    }
+
+    #[test]
+    fn reclaimed_removal_keeps_the_old_object_permanently_terminal() {
+        let mut engine = desktop_engine_with_two_domains();
+        engine.remove_seat(RemovalSource::DeviceAuthority, Some(41));
+        assert_eq!(
+            engine.submit_removal_proof(1, RemovalClosureProof::complete(), false),
+            RemovalProgress::Reclaimed
+        );
+        assert!(!engine.removal_pending());
+        assert!(engine.removal_terminal());
+        assert_eq!(
+            engine.system().lifecycle().removal_phase(),
+            Some(RemovalPhase::Reclaimed)
+        );
+
+        // Recovery and control-plane restarts must not reopen a reclaimed
+        // old object; they only record the refusal under the same Quarantined
+        // state and keep the settlement record untouched.
+        let recovered = engine.recover_from_quarantine(crate::lifecycle::AuthorityRecoveryProof {
+            device_verified: true,
+            login_verified: true,
+            presentation_verified: true,
+        });
+        assert_eq!(recovered.state, crate::lifecycle::SeatState::Quarantined);
+        let restored = engine.system_mut().control_plane_restored();
+        assert_eq!(restored.state, crate::lifecycle::SeatState::Quarantined);
+        let lost_safe = engine.system_mut().control_plane_lost(true);
+        assert_eq!(lost_safe.state, crate::lifecycle::SeatState::Quarantined);
+        assert_eq!(
+            engine.system().lifecycle().removal_phase(),
+            Some(RemovalPhase::Reclaimed)
+        );
+        assert!(engine.effects_sealed());
+        assert!(engine
+            .grant_login(LoginGrant {
+                login_instance: 5,
+                login_generation: 1,
+                domain: 5,
+                seat: 1,
+                uid: 1000,
+                authorized_outputs: None,
+            })
+            .is_err());
+        assert!(engine.begin_authentication().is_none());
+        assert!(engine
+            .issue_credential(IssueRequest {
+                login_instance: 5,
+                login_generation: 1,
+                process_pid: std::process::id(),
+                process_start_time: 0,
+                role: ROLE_COMPOSITOR,
+                purpose: PURPOSE_DESKTOP,
+                domain: 5,
+                seat: 1,
+            })
+            .is_err());
     }
 }

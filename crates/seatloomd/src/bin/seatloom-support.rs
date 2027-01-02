@@ -49,6 +49,10 @@ struct Args {
     #[arg(long)]
     status: bool,
 
+    /// Print the restricted diagnostic trace (removal records included).
+    #[arg(long)]
+    trace: bool,
+
     /// Opaque Seat id for --status/--lock/--logout.
     #[arg(long)]
     seat: Option<u64>,
@@ -60,6 +64,13 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.trace {
+        let Some(path) = args.control_socket.as_deref() else {
+            eprintln!("seatloom-support: --trace needs --control-socket");
+            return ExitCode::from(2);
+        };
+        return remote_trace(path, args.seat, args.seat_generation);
+    }
     if args.lock || args.logout || args.status {
         let Some(path) = args.control_socket.as_deref() else {
             eprintln!("seatloom-support: --lock/--logout/--status need --control-socket");
@@ -257,6 +268,164 @@ fn remote_tier(path: &Path, tier: &str, json: bool) -> ExitCode {
         other => {
             eprintln!("seatloom-support: unexpected response {other:?}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn remote_trace(path: &Path, seat: Option<u64>, seat_generation: Option<u32>) -> ExitCode {
+    let target = match (seat, seat_generation) {
+        (Some(seat), Some(generation)) => Some((seat, generation)),
+        (None, None) => None,
+        _ => {
+            eprintln!(
+                "seatloom-support: --trace takes both --seat and --seat-generation, or neither"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let mut stream = match UnixStream::connect(path) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("seatloom-support: {path:?}: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut cursor: Option<String> = None;
+    let mut pages = Vec::new();
+    loop {
+        let request = ControlRequest::TraceDump {
+            cursor: cursor.clone(),
+        };
+        let written = match target {
+            Some((seat, generation)) => {
+                write_request_with_seat(&mut stream, seat, generation, &request)
+            }
+            None => write_request(&mut stream, &request),
+        };
+        if let Err(err) = written {
+            eprintln!("seatloom-support: {err}");
+            return ExitCode::from(2);
+        }
+        match read_response(&mut stream) {
+            Ok(Some(ControlResponse::Trace { json })) => {
+                let page: serde_json::Value = match serde_json::from_str(&json) {
+                    Ok(page) => page,
+                    Err(err) => {
+                        eprintln!("seatloom-support: invalid trace diagnostic: {err}");
+                        return ExitCode::from(2);
+                    }
+                };
+                let next = page
+                    .get("next_cursor")
+                    .and_then(|cursor| cursor.as_str())
+                    .map(str::to_string);
+                pages.push(page);
+                match next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            Ok(Some(ControlResponse::Err { error })) => {
+                eprintln!("seatloom-support: {error}");
+                return ExitCode::from(2);
+            }
+            Ok(Some(other)) => {
+                eprintln!("seatloom-support: unexpected response {other:?}");
+                return ExitCode::from(2);
+            }
+            Ok(None) => {
+                eprintln!("seatloom-support: daemon closed the control channel");
+                return ExitCode::from(2);
+            }
+            Err(err) => {
+                eprintln!("seatloom-support: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let text = if pages.len() == 1 {
+        pages[0].to_string()
+    } else {
+        merge_trace_pages(pages)
+    };
+    println!("{text}");
+    ExitCode::SUCCESS
+}
+
+/// Join paged diagnostics back into one document so a caller sees the same
+/// shape whether the daemon needed one control frame or several.
+fn merge_trace_pages(pages: Vec<serde_json::Value>) -> String {
+    let mut merged: Option<serde_json::Map<String, serde_json::Value>> = None;
+    for page in pages {
+        let serde_json::Value::Object(object) = page else {
+            return page.to_string();
+        };
+        let Some(target) = merged.as_mut() else {
+            let mut first = object;
+            first.remove("next_cursor");
+            merged = Some(first);
+            continue;
+        };
+        for (key, value) in object {
+            match key.as_str() {
+                "next_cursor" => {}
+                "trace" | "removals" => {
+                    if let (Some(existing), Some(items)) = (
+                        target.get_mut(&key).and_then(|value| value.as_array_mut()),
+                        value.as_array(),
+                    ) {
+                        existing.extend(items.iter().cloned());
+                    }
+                }
+                "seats" => merge_diagnostic_seats(target, &value),
+                _ => {}
+            }
+        }
+    }
+    merged
+        .map(serde_json::Value::Object)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn merge_diagnostic_seats(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    value: &serde_json::Value,
+) {
+    let Some(incoming) = value.as_array() else {
+        return;
+    };
+    let Some(seats) = target
+        .get_mut("seats")
+        .and_then(|seats| seats.as_array_mut())
+    else {
+        return;
+    };
+    for seat in incoming {
+        let key = (
+            seat.get("seat_id").and_then(|value| value.as_u64()),
+            seat.get("seat_generation").and_then(|value| value.as_u64()),
+        );
+        let existing = seats.iter_mut().find(|candidate| {
+            (
+                candidate.get("seat_id").and_then(|value| value.as_u64()),
+                candidate
+                    .get("seat_generation")
+                    .and_then(|value| value.as_u64()),
+            ) == key
+        });
+        match existing {
+            Some(existing) => {
+                if let (Some(into), Some(items)) = (
+                    existing
+                        .get_mut("trace")
+                        .and_then(|value| value.as_array_mut()),
+                    seat.get("trace").and_then(|value| value.as_array()),
+                ) {
+                    into.extend(items.iter().cloned());
+                }
+            }
+            None => seats.push(seat.clone()),
         }
     }
 }

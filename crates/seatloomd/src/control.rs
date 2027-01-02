@@ -75,6 +75,36 @@ pub enum ControlRequest {
     },
     SeatGpuReset,
     SeatCompositorLost,
+    /// Device-authority-confirmed Linux Seat removal or authorized logical
+    /// Seat deletion (C-87-R1). The targeted `seat_id`/`seat_generation`
+    /// envelope binds the removal to the original discovery instance.
+    SeatRemove {
+        source: String,
+        #[serde(default)]
+        discovery_instance: Option<u64>,
+    },
+    /// Closure proofs aggregated by the Seat supervisor from real writers
+    /// and planes for the removed Seat generation (C-87-R3/R4). Stop-scan
+    /// and safe-replacement proofs are absent on purpose: only the runtime's
+    /// own writer/plane receipts can prove the safety surface (C-87-R1 step 3).
+    SeatRemovalProof {
+        #[serde(default)]
+        input_route_closed: bool,
+        #[serde(default)]
+        challenge_closed: bool,
+        #[serde(default)]
+        old_frame_gate_closed: bool,
+        #[serde(default)]
+        capture_egress_closed: bool,
+        #[serde(default)]
+        remote_egress_closed: bool,
+        #[serde(default)]
+        device_returned: bool,
+        #[serde(default)]
+        read_tickets_isolated: bool,
+        #[serde(default)]
+        failed: bool,
+    },
     SeatControlPlaneLost {
         safe_state_proven: bool,
     },
@@ -122,7 +152,13 @@ pub enum ControlRequest {
         challenge_id: Option<u64>,
         challenge_generation: Option<u32>,
     },
-    TraceDump,
+    /// Restricted diagnostic trace (C-87-R5). A trace larger than one control
+    /// frame is returned in pages; `cursor` is the token from the previous
+    /// page's `next_cursor`.
+    TraceDump {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     InputStatus,
     TrustedInputPoll,
     /// System supervision reports the real host process it created for a
@@ -322,6 +358,12 @@ pub enum ControlResponse {
     SeatStatusBatch {
         results: Vec<SeatStatusItem>,
     },
+    Removed {
+        seat_id: u64,
+        seat_generation: u32,
+        acceptance: Option<String>,
+        phase: String,
+    },
     Layer {
         layer_id: u64,
     },
@@ -386,7 +428,7 @@ pub struct TrustedInputEvent {
     pub phase: String,
 }
 
-const MAX_FRAME: usize = 64 * 1024;
+pub(crate) const MAX_FRAME: usize = 64 * 1024;
 
 /// Read one length-prefixed JSON frame. `Ok(None)` means the peer closed the
 /// stream between frames.

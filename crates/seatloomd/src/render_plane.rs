@@ -1468,6 +1468,10 @@ impl RenderPlane {
         self.outputs.keys().copied().collect()
     }
 
+    pub fn is_output_quarantined(&self, output: OutputId) -> bool {
+        self.quarantined_outputs.contains(&output)
+    }
+
     pub fn profile_count(&self) -> usize {
         self.profiles.len()
     }

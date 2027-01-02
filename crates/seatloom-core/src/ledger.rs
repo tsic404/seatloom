@@ -511,6 +511,20 @@ impl TicketLedger {
         }
     }
 
+    /// Every frame still held by the ledger. Used when a Seat is removed to
+    /// isolate all old storage without discarding its ticket accounting.
+    pub fn frame_ids(&self) -> Vec<u64> {
+        self.frames.keys().copied().collect()
+    }
+
+    /// True while any old reader ticket is still open or in flight. Removal
+    /// closure needs every ticket ended or reclaimably isolated.
+    pub fn has_open_tickets(&self) -> bool {
+        self.frames
+            .values()
+            .any(|frame| frame.tickets.iter().any(|ticket| ticket.is_open()))
+    }
+
     pub fn remove_frame(&mut self, frame_id: u64) -> Option<FrameLedger> {
         let frame = self.frames.remove(&frame_id)?;
         for ticket in &frame.tickets {

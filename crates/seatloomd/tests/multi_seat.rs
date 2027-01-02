@@ -481,3 +481,298 @@ fn supervisor_public_control_routes_domain_host_operations_with_the_real_peer() 
     let _ = child.wait();
     supervisor.stop();
 }
+
+#[test]
+fn restart_after_seat_removal_rejects_old_reference_and_keeps_new_seat_quarantined() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let args = [
+        "--seat",
+        "seat-a",
+        "--backend",
+        "headless",
+        "--session",
+        "none",
+        "--input",
+        "none",
+    ];
+    let (mut command, control, ready, log, producer) = base_command(dir.path(), &args, &[]);
+    let mut child = command.spawn().expect("spawn seatloomd");
+    assert!(wait_ready(&ready, &mut child, &log), "first daemon ready");
+    let mut stream = UnixStream::connect(&control).expect("control connect");
+    assert_eq!(seat_states(&mut stream), vec![(1, "checking".to_string())]);
+    let removed = framed(
+        &mut stream,
+        serde_json::json!({
+            "op": "seat_remove",
+            "seat_id": 1,
+            "seat_generation": 1,
+            "source": "device_authority",
+            "discovery_instance": 2,
+        }),
+    );
+    assert!(
+        matches!(&removed, ControlResponse::Removed { phase, .. } if phase == "retiring"),
+        "removal accepted: {removed:?}"
+    );
+    let after_remove = framed(
+        &mut stream,
+        serde_json::json!({"op": "seat_status", "seat_id": 1, "seat_generation": 1}),
+    );
+    assert!(
+        matches!(&after_remove, ControlResponse::Err { error } if error == "unavailable"),
+        "removed reference is unavailable: {after_remove:?}"
+    );
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    assert!(
+        wait_exit(&mut child, Duration::from_secs(5)).is_some(),
+        "the daemon stops on SIGTERM"
+    );
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&control);
+    let _ = std::fs::remove_file(&producer);
+
+    let (mut command2, control2, ready2, log2, _producer2) = base_command(dir.path(), &args, &[]);
+    let mut child2 = command2.spawn().expect("spawn restarted seatloomd");
+    assert!(
+        wait_ready(&ready2, &mut child2, &log2),
+        "restarted daemon ready"
+    );
+    let mut stream2 = UnixStream::connect(&control2).expect("restart control connect");
+    let old_reference = framed(
+        &mut stream2,
+        serde_json::json!({"op": "seat_status", "seat_id": 1, "seat_generation": 1}),
+    );
+    assert!(
+        matches!(&old_reference, ControlResponse::Err { error } if error == "unavailable"),
+        "an old reference must not hit the new Seat object: {old_reference:?}"
+    );
+    match framed(&mut stream2, serde_json::json!({"op": "seat_status"})) {
+        ControlResponse::Seats { seats } => {
+            assert_eq!(seats.len(), 1);
+            assert_ne!(seats[0].seat_id, 1, "a new opaque reference is issued");
+            assert_eq!(seats[0].seat_generation, 2);
+            assert_eq!(
+                seats[0].state, "quarantined",
+                "unsettled old obligations keep the replacement quarantined"
+            );
+        }
+        other => panic!("expected seat list, got {other:?}"),
+    }
+    match framed(
+        &mut stream2,
+        serde_json::json!({"op": "trace_dump", "seat_id": 1, "seat_generation": 1}),
+    ) {
+        ControlResponse::Trace { json } => {
+            let diagnostic: serde_json::Value =
+                serde_json::from_str(&json).expect("diagnostic json");
+            assert_eq!(diagnostic["removal"]["seat_id"], 1);
+            assert_eq!(diagnostic["removal"]["seat_generation"], 1);
+            assert_eq!(diagnostic["removal"]["phase"], "retiring");
+            assert!(
+                matches!(
+                    diagnostic["removal"]["last_proven_stage"].as_str(),
+                    Some("sealed" | "safety_surface_proven")
+                ),
+                "removal record reports a proven stage: {diagnostic}"
+            );
+            assert!(
+                diagnostic["removal"]["unmet"]
+                    .as_array()
+                    .is_some_and(|unmet| !unmet.is_empty()),
+                "unmet obligations are listed: {diagnostic}"
+            );
+        }
+        other => panic!("expected targeted diagnostic trace, got {other:?}"),
+    }
+    match framed(&mut stream2, serde_json::json!({"op": "trace_dump"})) {
+        ControlResponse::Trace { json } => {
+            assert!(json.contains("seat_removed") || json.contains("\"removals\""));
+            let diagnostic: serde_json::Value =
+                serde_json::from_str(&json).expect("diagnostic json");
+            let removals = diagnostic["removals"].as_array().expect("removals");
+            assert_eq!(removals.len(), 1);
+            assert_eq!(removals[0]["seat_id"], 1);
+        }
+        other => panic!("expected aggregated diagnostic trace, got {other:?}"),
+    }
+    let support_trace = Command::new(env!("CARGO_BIN_EXE_seatloom-support"))
+        .args([
+            "--control-socket",
+            control2.to_str().expect("control2"),
+            "--seat",
+            "1",
+            "--seat-generation",
+            "1",
+            "--trace",
+        ])
+        .output()
+        .expect("run seatloom-support --trace");
+    assert!(
+        support_trace.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&support_trace.stderr)
+    );
+    let support_stdout = String::from_utf8_lossy(&support_trace.stdout);
+    assert!(
+        support_stdout.contains("seatloom.diagnostic.v1")
+            && support_stdout.contains("\"removal\"")
+            && support_stdout.contains("\"last_proven_stage\""),
+        "support --trace reaches the persisted removal record: {support_stdout}"
+    );
+    let login = framed(
+        &mut stream2,
+        serde_json::json!({
+            "op": "grant_login",
+            "seat_id": 1,
+            "seat_generation": 1,
+            "login_instance": 1,
+            "login_generation": 1,
+            "domain": 1,
+            "seat": 1,
+            "uid": getuid().as_raw(),
+        }),
+    );
+    assert!(
+        matches!(&login, ControlResponse::Err { error } if error == "unavailable"),
+        "a new authorization with the old Seat reference must be refused: {login:?}"
+    );
+    stop(&mut child2);
+}
+
+/// C-87-R5: an aggregate diagnostic over one control frame stays reachable
+/// through the public control socket and the CLI, paged with `next_cursor`,
+/// without dropping any of the persisted unsettled removal records.
+#[test]
+fn aggregate_diagnostic_over_one_frame_is_paged_through_the_control_socket_and_cli() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let records = 160usize;
+    let removals: Vec<serde_json::Value> = (1..=records)
+        .map(|seat_id| {
+            serde_json::json!({
+                "seat_id": seat_id,
+                "seat_generation": 1,
+                "source": "device_authority",
+                "discovery_instance": seat_id,
+                "accepted_at_ns": 10,
+                "deadline_ns": 20,
+                "phase": "retiring",
+                "closure": {
+                    "input_route_closed": false,
+                    "challenge_closed": false,
+                    "old_frame_gate_closed": false,
+                    "capture_egress_closed": false,
+                    "remote_egress_closed": false,
+                    "safe_replacement": false,
+                    "stop_scan_proven": false,
+                    "device_returned": false,
+                    "read_tickets_isolated": false,
+                },
+            })
+        })
+        .collect();
+    let state = serde_json::json!({
+        "version": 1,
+        "next_seat_id": 200,
+        "seats": {
+            "seat-a": {
+                "seat_id": 1,
+                "seat_generation": 1,
+                "removals": removals,
+                "quarantined": true,
+            }
+        }
+    });
+    std::fs::write(
+        dir.path().join("seat-state.json"),
+        serde_json::to_vec(&state).expect("state json"),
+    )
+    .expect("seed seat state");
+    let args = [
+        "--seat",
+        "seat-a",
+        "--backend",
+        "headless",
+        "--session",
+        "none",
+        "--input",
+        "none",
+    ];
+    let (mut command, control, ready, log, _producer) = base_command(dir.path(), &args, &[]);
+    let mut child = command.spawn().expect("spawn seatloomd");
+    assert!(wait_ready(&ready, &mut child, &log), "daemon ready");
+    let mut stream = UnixStream::connect(&control).expect("control connect");
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    let mut collected = Vec::new();
+    loop {
+        let request = match &cursor {
+            Some(cursor) => serde_json::json!({"op": "trace_dump", "cursor": cursor}),
+            None => serde_json::json!({"op": "trace_dump"}),
+        };
+        write_frame(&mut stream, &serde_json::to_vec(&request).expect("json")).expect("write");
+        let body = read_frame(&mut stream).expect("read").expect("frame");
+        assert!(
+            body.len() <= 64 * 1024,
+            "each diagnostic page fits one control frame: {}",
+            body.len()
+        );
+        let response: ControlResponse = serde_json::from_slice(&body).expect("response");
+        let ControlResponse::Trace { json } = response else {
+            panic!("expected trace diagnostic, got {response:?}");
+        };
+        let page: serde_json::Value = serde_json::from_str(&json).expect("page json");
+        pages += 1;
+        assert!(pages < 512, "pagination must terminate");
+        collected.extend(
+            page["removals"]
+                .as_array()
+                .expect("removals")
+                .iter()
+                .cloned(),
+        );
+        match page.get("next_cursor").and_then(|value| value.as_str()) {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert!(pages > 1, "the oversized aggregate must be paged: {pages}");
+    assert_eq!(
+        collected.len(),
+        records,
+        "every persisted unsettled removal record is reachable"
+    );
+    assert!(collected.iter().any(|record| record["seat_id"] == 1));
+    assert!(collected
+        .iter()
+        .any(|record| record["seat_id"] == records as u64));
+    let support_trace = Command::new(env!("CARGO_BIN_EXE_seatloom-support"))
+        .args([
+            "--control-socket",
+            control.to_str().expect("control"),
+            "--trace",
+        ])
+        .output()
+        .expect("run seatloom-support --trace");
+    assert!(
+        support_trace.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&support_trace.stderr)
+    );
+    let merged: serde_json::Value =
+        serde_json::from_slice(&support_trace.stdout).expect("merged diagnostic json");
+    assert_eq!(merged["schema"], "seatloom.diagnostic.v1");
+    let merged_removals = merged["removals"].as_array().expect("merged removals");
+    assert_eq!(
+        merged_removals.len(),
+        records,
+        "the CLI merges every page into one document"
+    );
+    assert!(
+        !merged.to_string().contains("next_cursor"),
+        "the merged document does not leak a paging cursor"
+    );
+    stop(&mut child);
+}

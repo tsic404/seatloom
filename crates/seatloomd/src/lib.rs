@@ -28,6 +28,7 @@ pub mod proc;
 pub mod render_plane;
 pub mod render_workers;
 pub mod revocation;
+pub mod seat_state;
 pub mod server;
 pub mod starter;
 pub mod support_info;
