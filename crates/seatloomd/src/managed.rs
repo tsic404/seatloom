@@ -2455,6 +2455,7 @@ pub fn run_managed_daemon(
     session_args: Vec<String>,
     ready_file: Option<PathBuf>,
     logind_address: Option<String>,
+    input_authority_socket: Option<PathBuf>,
 ) -> Result<(), String> {
     let config = DeploymentConfig::load(config_path).map_err(|err| err.to_string())?;
     crate::anchor::resolve_service_account(&config.service_account, config.service_uid)?;
@@ -2643,6 +2644,14 @@ pub fn run_managed_daemon(
         rescue_channel.stop();
         supervisor.stop();
         return Err(format!("public control endpoint failed: {err}"));
+    }
+    if let Some(socket) = input_authority_socket.as_deref() {
+        if let Err(err) = supervisor.start_input_authority(socket) {
+            drop(channel);
+            rescue_channel.stop();
+            supervisor.stop();
+            return Err(format!("input authority endpoint failed: {err}"));
+        }
     }
     let ready_publisher = ready_file.as_ref().map(|path| ReadyPublisher {
         path: path.clone(),

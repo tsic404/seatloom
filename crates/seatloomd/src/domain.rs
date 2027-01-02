@@ -120,6 +120,10 @@ impl Deref for DomainHosts {
 }
 
 impl DomainHosts {
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.service) as usize
+    }
+
     pub fn start_supervised_host(&self, scope: HostScope) {
         self.supervision.start_login(scope);
     }

@@ -281,6 +281,21 @@ impl DomainHostService {
         self.launches.get(&launch_id).map(|record| record.domain)
     }
 
+    pub fn launch_matches_host(
+        &self,
+        launch_id: LaunchId,
+        domain: u64,
+        scope: HostScope,
+        host_generation: HostGeneration,
+    ) -> bool {
+        self.launches.get(&launch_id).is_some_and(|record| {
+            record.domain == domain
+                && record.login_instance == scope.login_instance
+                && record.login_generation == scope.login_generation
+                && record.host_generation == host_generation
+        })
+    }
+
     /// Record a login grant. The domain is live but has no host yet.
     pub fn register_login(&mut self, scope: HostScope) -> Result<(), HostError> {
         let previous = self.supervisor.scope(scope.domain);
