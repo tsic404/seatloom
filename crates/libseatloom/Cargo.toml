@@ -1,0 +1,14 @@
+[package]
+name = "libseatloom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Seatloom platform client boundary for the C-36 control view and Host keyboard channel"
+
+[dependencies]
+seatloom-protocol.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+nix.workspace = true

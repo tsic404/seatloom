@@ -17,7 +17,7 @@ use seatloom_core::credential::CredentialSigner;
 use seatloom_core::{
     BackendError, ControlError, DeviceEvent, DeviceInputDelivery, Engine, EngineConfig,
     HeadlessBackend, Inbound, InputKind, InputPayload, InputSource, IssueRequest, LoginGrant,
-    PeerIdentity, RouteDecision, SeatConfig, SystemClock, WireMessage,
+    PeerIdentity, RouteDecision, RouteTarget, SeatConfig, SystemClock, WireMessage,
 };
 use seatloom_domain_host::{
     ControlChannel, ControlPeer, HostGeneration, HostScope, LaunchError, SupervisorBinding,
@@ -35,6 +35,7 @@ use crate::gpu_switch_control::GpuSwitchControl;
 use crate::proc::{process_start_time, ProcVerifier};
 use crate::render_plane::RenderPlane;
 use crate::revocation::RevocationAuthority;
+use crate::seat_control::{self, SeatControlHandle};
 use crate::vt::VtProof;
 
 /// Daemon endpoints and the authorized account. Only `authority_uid` may issue
@@ -68,6 +69,8 @@ pub struct DeviceInputSink {
     engine: Arc<Mutex<Engine>>,
     writers: Writers,
     trusted: TrustedInputQueue,
+    domain_hosts: SharedDomainHosts,
+    seat_control: SeatControlHandle,
 }
 
 impl DeviceInputSink {
@@ -92,84 +95,128 @@ impl DeviceInputSink {
     /// Route one libinput event. Every queued delivery is consumed so the
     /// engine's per-recipient queues cannot accumulate across polls.
     pub fn deliver(&self, seat_id: u64, event: &DeviceEvent) -> Option<RouteDecision> {
-        let mut engine = self.engine.lock().expect("engine lock");
-        let decision = engine.route_device_event(seat_id, event);
-        let deliveries = engine.take_device_input_deliveries();
-        for delivery in deliveries {
-            match delivery {
-                DeviceInputDelivery::Producer { producer_id, .. } => {
-                    let queued = engine.take_producer_input(producer_id);
-                    let Some(connection) = engine.producer_connection(producer_id) else {
-                        continue;
-                    };
-                    let generation = engine.connection_generation(connection);
-                    let can_send = engine.connection_input_capability(connection);
-                    let mut messages = Vec::new();
-                    for queued in queued {
-                        let DeviceInputDelivery::Producer {
-                            device_id,
-                            kind,
-                            payload,
-                            ..
-                        } = queued
-                        else {
+        let decision = {
+            let mut engine = self.engine.lock().expect("engine lock");
+            let decision = engine.route_device_event(seat_id, event);
+            let deliveries = engine.take_device_input_deliveries();
+            for delivery in deliveries {
+                match delivery {
+                    DeviceInputDelivery::Producer { producer_id, .. } => {
+                        let queued = engine.take_producer_input(producer_id);
+                        let Some(connection) = engine.producer_connection(producer_id) else {
                             continue;
                         };
-                        if !can_send {
+                        let generation = engine.connection_generation(connection);
+                        let can_send = engine.connection_input_capability(connection);
+                        // A managed Domain's keyboard input belongs to the
+                        // private channel only; the legacy producer stream
+                        // must not receive it before or after bind_ack.
+                        let managed_keyboard =
+                            engine.connection_domain(connection).is_some_and(|domain| {
+                                self.domain_hosts
+                                    .lock()
+                                    .expect("domain host lock")
+                                    .current_host(domain)
+                                    .is_some()
+                            });
+                        let mut messages = Vec::new();
+                        for queued in queued {
+                            let DeviceInputDelivery::Producer {
+                                device_id,
+                                kind,
+                                payload,
+                                ..
+                            } = queued
+                            else {
+                                continue;
+                            };
+                            if !can_send {
+                                continue;
+                            }
+                            if managed_keyboard && kind == InputKind::Keyboard {
+                                continue;
+                            }
+                            let Some(event_id) = engine.allocate_event_id(connection) else {
+                                continue;
+                            };
+                            messages.push(WireMessage {
+                                message: input_message(event_id, device_id, kind, payload),
+                                request_id: 0,
+                                generation,
+                            });
+                        }
+                        if messages.is_empty() {
                             continue;
                         }
-                        let Some(event_id) = engine.allocate_event_id(connection) else {
-                            continue;
-                        };
-                        messages.push(WireMessage {
-                            message: input_message(event_id, device_id, kind, payload),
-                            request_id: 0,
-                            generation,
-                        });
-                    }
-                    if messages.is_empty() {
-                        continue;
-                    }
-                    if let Some(sender) =
-                        self.writers.lock().expect("writers lock").get(&connection)
-                    {
-                        let _ = sender.send(WriterCommand::Messages(messages));
-                    }
-                }
-                DeviceInputDelivery::TrustedChallenge { .. } => {
-                    let queued = engine.take_trusted_input();
-                    let mut trusted = self.trusted.lock().expect("trusted input lock");
-                    for queued in queued {
-                        if let DeviceInputDelivery::TrustedChallenge {
-                            challenge_id,
-                            challenge_generation,
-                            device_id,
-                            kind,
-                            payload,
-                        } = queued
+                        if let Some(sender) =
+                            self.writers.lock().expect("writers lock").get(&connection)
                         {
-                            let (wire_kind, code, pressed, x, y, contact_id, phase) =
-                                input_fields(kind, payload);
-                            trusted.push(TrustedInputEvent {
+                            let _ = sender.send(WriterCommand::Messages(messages));
+                        }
+                    }
+                    DeviceInputDelivery::TrustedChallenge { .. } => {
+                        let queued = engine.take_trusted_input();
+                        let mut trusted = self.trusted.lock().expect("trusted input lock");
+                        for queued in queued {
+                            if let DeviceInputDelivery::TrustedChallenge {
                                 challenge_id,
                                 challenge_generation,
                                 device_id,
-                                kind: wire_kind,
-                                code,
-                                pressed,
-                                x,
-                                y,
-                                contact_id,
-                                phase,
-                            });
-                            if trusted.len() > MAX_TRUSTED_INPUT {
-                                let overflow = trusted.len() - MAX_TRUSTED_INPUT;
-                                trusted.drain(0..overflow);
+                                kind,
+                                payload,
+                            } = queued
+                            {
+                                let (wire_kind, code, pressed, x, y, contact_id, phase) =
+                                    input_fields(kind, payload);
+                                trusted.push(TrustedInputEvent {
+                                    challenge_id,
+                                    challenge_generation,
+                                    device_id,
+                                    kind: wire_kind,
+                                    code,
+                                    pressed,
+                                    x,
+                                    y,
+                                    contact_id,
+                                    phase,
+                                });
+                                if trusted.len() > MAX_TRUSTED_INPUT {
+                                    let overflow = trusted.len() - MAX_TRUSTED_INPUT;
+                                    trusted.drain(0..overflow);
+                                }
                             }
                         }
                     }
                 }
             }
+            decision
+        };
+        if let (
+            Some(RouteDecision::Routed(RouteTarget::DomainProducer {
+                seat_id: target_seat,
+                domain,
+                route_generation,
+                kind: InputKind::Keyboard,
+                ..
+            })),
+            DeviceEvent::Input {
+                kind: InputKind::Keyboard,
+                payload: Some(InputPayload::Key { code, pressed }),
+                ..
+            },
+        ) = (&decision, event)
+        {
+            let time_monotonic_ns = seat_control::monotonic_ns();
+            self.seat_control.deliver_key_event(
+                &self.engine,
+                &self.domain_hosts,
+                *target_seat,
+                *domain,
+                *route_generation,
+                *code,
+                *pressed,
+                time_monotonic_ns,
+            );
         }
         decision
     }
@@ -309,6 +356,7 @@ pub struct DaemonHandle {
     vt_proof: Option<Arc<VtProof>>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
     gpu_switch: Arc<Mutex<GpuSwitchControl>>,
+    seat_control: SeatControlHandle,
 }
 
 impl DaemonHandle {
@@ -346,6 +394,17 @@ impl DaemonHandle {
         companion_socket(&self.config.control_socket, "session")
     }
 
+    /// System C-R2 user endpoint carrying the seat control view and the
+    /// private Host keyboard channel.
+    pub fn user_control_path(&self) -> PathBuf {
+        companion_socket(&self.config.control_socket, "user")
+    }
+
+    /// Shared seat control publication and channel handle.
+    pub fn seat_control(&self) -> SeatControlHandle {
+        self.seat_control.clone()
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
@@ -362,6 +421,8 @@ impl DaemonHandle {
             engine: self.engine.clone(),
             writers: self.writers.clone(),
             trusted: self.trusted_inputs.clone(),
+            domain_hosts: self.domain_hosts.clone(),
+            seat_control: self.seat_control.clone(),
         }
     }
 
@@ -415,7 +476,12 @@ impl DaemonHandle {
             Some(&self.gpu_switch),
         );
         for (domain, generation) in retired {
-            notify_host_retired(&self.host_connections, domain, generation);
+            notify_host_retired(
+                &self.host_connections,
+                &self.seat_control,
+                domain,
+                generation,
+            );
         }
         response
     }
@@ -445,7 +511,12 @@ impl DaemonHandle {
             Some(&self.gpu_switch),
         );
         for (domain, generation) in retired {
-            notify_host_retired(&self.host_connections, domain, generation);
+            notify_host_retired(
+                &self.host_connections,
+                &self.seat_control,
+                domain,
+                generation,
+            );
         }
         response
     }
@@ -478,6 +549,7 @@ impl DaemonHandle {
         // dropped to another UID exits on its lane EOF, and its supervisor
         // may no longer have permission to signal it.
         close_all_host_lanes(&self.host_connections);
+        self.seat_control.close_all();
         self.domain_hosts.shutdown();
         for fd in self.sockets.lock().expect("sockets").values() {
             let _ = shutdown(fd.as_raw_fd(), Shutdown::Both);
@@ -490,6 +562,7 @@ impl DaemonHandle {
         let _ = std::fs::remove_file(&self.config.control_socket);
         let _ = std::fs::remove_file(companion_socket(&self.config.control_socket, "host"));
         let _ = std::fs::remove_file(companion_socket(&self.config.control_socket, "session"));
+        let _ = std::fs::remove_file(companion_socket(&self.config.control_socket, "user"));
     }
 }
 
@@ -637,6 +710,8 @@ fn start_with_engine_inner(
     let revocation = RevocationAuthority::for_seat(seat_id);
     let host_control = companion_socket(&config.control_socket, "host");
     let session_control = companion_socket(&config.control_socket, "session");
+    let user_control = companion_socket(&config.control_socket, "user");
+    let seat_control = SeatControlHandle::new();
     let domain_hosts = domain::new_service_with_supervision(
         config.trusted_supervisor,
         domain_host_launch,
@@ -656,6 +731,7 @@ fn start_with_engine_inner(
     };
     let host_listener = bind_stream(&host_control, 0o666)?;
     let session_listener = bind_stream(&session_control, 0o666)?;
+    let user_listener = bind_stream(&user_control, 0o666)?;
 
     let producer_engine = engine.clone();
     let producer_writers = writers.clone();
@@ -690,6 +766,7 @@ fn start_with_engine_inner(
         next_host_connection: Arc::new(AtomicU64::new(1)),
         render_plane: render_plane.clone(),
         gpu_switch: gpu_switch.clone(),
+        seat_control: seat_control.clone(),
     };
     let control_shutdown = shutdown.clone();
     let mut threads = vec![producer_thread];
@@ -719,7 +796,7 @@ fn start_with_engine_inner(
             })?,
     );
     let session_shutdown = shutdown.clone();
-    let session_shared = control_shared;
+    let session_shared = control_shared.clone();
     threads.push(
         thread::Builder::new()
             .name("seatloomd-session-control-accept".to_string())
@@ -729,6 +806,29 @@ fn start_with_engine_inner(
                     ControlChannel::Session,
                     session_shared,
                     session_shutdown,
+                )
+            })?,
+    );
+    let user_shutdown = shutdown.clone();
+    let user_shared = control_shared;
+    threads.push(
+        thread::Builder::new()
+            .name("seatloomd-user-control-accept".to_string())
+            .spawn(move || {
+                seat_control::accept_user_control(user_listener, user_shared, user_shutdown)
+            })?,
+    );
+    let monitor_shutdown = shutdown.clone();
+    let monitor_engine = engine.clone();
+    let monitor_seat_control = seat_control.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("seatloomd-seat-control-monitor".to_string())
+            .spawn(move || {
+                seat_control::monitor_channels(
+                    monitor_engine,
+                    monitor_seat_control,
+                    monitor_shutdown,
                 )
             })?,
     );
@@ -750,6 +850,7 @@ fn start_with_engine_inner(
         vt_proof,
         render_plane,
         gpu_switch,
+        seat_control,
     })
 }
 
@@ -1140,19 +1241,20 @@ fn recv_packet(fd: &OwnedFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
 }
 
 #[derive(Clone)]
-struct ControlShared {
+pub(crate) struct ControlShared {
     authority_uid: u32,
-    engine: Arc<Mutex<Engine>>,
+    pub(crate) engine: Arc<Mutex<Engine>>,
     writers: Writers,
     trusted: TrustedInputQueue,
     commands: DisplayCommandQueue,
     managed: Arc<AtomicBool>,
     vt_proof: Option<Arc<VtProof>>,
-    domain_hosts: SharedDomainHosts,
+    pub(crate) domain_hosts: SharedDomainHosts,
     host_connections: HostConnections,
     next_host_connection: Arc<AtomicU64>,
     render_plane: Option<Arc<Mutex<RenderPlane>>>,
     gpu_switch: Arc<Mutex<GpuSwitchControl>>,
+    pub(crate) seat_control: SeatControlHandle,
 }
 
 fn accept_control(
@@ -1191,8 +1293,14 @@ impl Drop for HostLaneGuard {
     }
 }
 
-fn notify_host_retired(connections: &HostConnections, domain: u64, generation: HostGeneration) {
+fn notify_host_retired(
+    connections: &HostConnections,
+    seat_control: &SeatControlHandle,
+    domain: u64,
+    generation: HostGeneration,
+) {
     domain::notify_lane_retired(connections, domain, generation);
+    seat_control.retain_host_generation(domain, generation);
 }
 
 fn close_all_host_lanes(connections: &HostConnections) {
@@ -1219,6 +1327,9 @@ fn settle_host_lane(shared: &ControlShared, peer: ControlPeer, connection_id: Op
         .and_then(|id| host_connection_binding(&shared.host_connections, id))
         .map(|binding| (binding.domain, binding.generation));
     domain::settle_host_channel_eof(&shared.domain_hosts, &shared.engine, peer, binding);
+    shared
+        .seat_control
+        .close_host_process(peer.pid, peer.start_time, peer.uid);
 }
 
 fn control_connection(
@@ -1288,6 +1399,13 @@ fn control_connection(
                 }
                 return;
             }
+        };
+        let lifecycle_op = match &request {
+            ControlRequest::StartDomainHost { domain, .. } => Some((*domain, true)),
+            ControlRequest::RetireDomain { domain, .. }
+            | ControlRequest::DomainHostLost { domain, .. }
+            | ControlRequest::RevokeDomain { domain, .. } => Some((*domain, false)),
+            _ => None,
         };
         let host_request = match &request {
             ControlRequest::GetHostBinding { domain } => Some((*domain, None)),
@@ -1365,7 +1483,34 @@ fn control_connection(
             if self_binding == Some(target) {
                 deferred_self_close = true;
             } else {
-                notify_host_retired(&shared.host_connections, domain, generation);
+                notify_host_retired(
+                    &shared.host_connections,
+                    &shared.seat_control,
+                    domain,
+                    generation,
+                );
+            }
+        }
+        if let Some((domain, started)) = lifecycle_op {
+            if matches!(
+                response,
+                ControlResponse::Ok { .. } | ControlResponse::Host { .. }
+            ) {
+                if started {
+                    let current = shared
+                        .domain_hosts
+                        .lock()
+                        .expect("domain host lock")
+                        .current_host(domain)
+                        .map(|record| record.generation);
+                    if let Some(generation) = current {
+                        shared
+                            .seat_control
+                            .retain_host_generation(domain, generation);
+                    }
+                } else {
+                    shared.seat_control.close_domain(domain);
+                }
             }
         }
         let write_ok = control::write_response(&mut stream, &response).is_ok();

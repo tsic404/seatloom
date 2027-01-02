@@ -631,7 +631,7 @@ acceptance is not claimed.
 
 ## Managed domain host
 
-The control surface has three Unix-stream channels. The main
+The control surface has four Unix-stream channels. The main
 `--control-socket` carries the system supervisor role and accepts only the
 configured authority UID. The companion `.host` and `.session` sockets carry
 the attached host and the login's verified session; their kernel peer
@@ -667,6 +667,13 @@ sessions. The session agent submits `PrepareLaunch` and `LaunchSupervised`;
 the daemon spawns the application and confirms its kernel identity, so a
 launch and its window facts are reachable on the formal `--display-manager`
 path.
+The companion `.user` socket carries the protected user endpoint used by the
+current host instance through `libseatloom`: `Negotiate`, `ReserveRequestId`,
+the read-only `GetCurrentSeatControlView`, and `OpenHostInputChannel`. Each
+connection is authenticated by kernel peer credentials against the current
+host binding; a successful `OpenHostInputChannel` returns one SOCK_SEQPACKET
+descriptor over SCM_RIGHTS, and the channel closes on disconnect,
+binding-generation change, or handshake or sequence violation.
 Under the formal service identity (`CAP_SETUID`/`CAP_SETGID` ambient and
 bounding, no `CAP_KILL`), the supervisor observes a foreign-UID host through
 the held pidfd's poll notification and `/proc/<pid>/stat`, never by sending a

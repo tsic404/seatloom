@@ -14,6 +14,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+rand.workspace = true
 nix.workspace = true
 clap.workspace = true
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
@@ -22,4 +23,5 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 seatloom-sdk.workspace = true
+libseatloom.workspace = true
 tempfile.workspace = true
