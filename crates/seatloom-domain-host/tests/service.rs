@@ -1,12 +1,24 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use seatloom_domain_host::bridge::{BridgePrerequisites, BridgeSettings, LibraryCapabilities};
+use seatloom_domain_host::effect_catalog::{EffectReason, EffectState, WindowState};
+use seatloom_domain_host::effect_package::{PackageDigest, PackageVersion, ParamValue};
+use seatloom_domain_host::effect_policy::PolicyErrorKind;
+use seatloom_domain_host::effect_registry::PackageState;
+use seatloom_domain_host::render_projection::{
+    AcquireSync, BackendFamily, BackendSelectionMode, DeviceLoss, FrameDescriptor,
+    FrameStatusReport, InstanceState, LateCompletion, LossStage, PlaneDescriptor, ReadError,
+    ReaderKind, RecoveryOutcome, SelectionOutcome, SubmitOutcome, SystemCandidate,
+    SystemPresentationReceipt as RenderPresentationReceipt, SystemSnapshot, TicketOutcome,
+};
 use seatloom_domain_host::{
     layout_generation_token, restricted_xauthority_path, AuthorityView, BridgeState,
     ControlChannel, ControlPeer, DomainHostService, Endpoint, EndpointRef, EndpointReport,
-    EndpointState, HostGeneration, HostScope, HostWindowFact, InputGateEvidence, LaunchError,
-    LaunchId, LaunchPhase, LaunchQuery, LaunchRequest, ManualHostClock, PreparedLaunch,
-    PresentationCommit, ProcessIdentity, ProcessProofSource, Protocol, SessionBinding, SessionRole,
+    EndpointState, HostGeneration, HostScope, HostWindowFact, HostWindowStateReport,
+    InputGateEvidence, LaunchError, LaunchId, LaunchPhase, LaunchQuery, LaunchRequest,
+    ManualHostClock, PackageEnableValidation, PreparedLaunch, PresentationCommit, ProcessIdentity,
+    ProcessProofSource, Protocol, SessionBinding, SessionRole, SettingsRequest, SettingsResponse,
     StaticProcessProbe, SupervisedProcess, SupervisorBinding, SystemPresentationReceipt, X07,
 };
 
@@ -35,6 +47,11 @@ const REPLACEMENT_HOST_GROUP: u64 = 910;
 
 const LAUNCH_PID: u32 = 501;
 const LAUNCH_START: u64 = 601;
+
+const SETTINGS_SESSION: u64 = 31;
+const SETTINGS_GROUP: u64 = 410;
+const SETTINGS_PID: u32 = 510;
+const SETTINGS_START: u64 = 610;
 
 struct Fixture {
     clock: Arc<ManualHostClock>,
@@ -96,6 +113,64 @@ fn binding(session_instance: u64) -> SessionBinding {
         supervisor_instance: SESSION_GROUP,
         pid: SESSION_PID,
         start_time: SESSION_START,
+    }
+}
+
+fn settings_peer() -> ControlPeer {
+    peer(ControlChannel::Session, SETTINGS_PID, SETTINGS_START)
+}
+
+fn settings_binding() -> SessionBinding {
+    SessionBinding {
+        session_instance: SETTINGS_SESSION,
+        login_instance: LOGIN,
+        login_generation: LOGIN_GEN,
+        domain: DOMAIN,
+        uid: UID,
+        role: SessionRole::Settings,
+        supervisor_instance: SETTINGS_GROUP,
+        pid: SETTINGS_PID,
+        start_time: SETTINGS_START,
+    }
+}
+
+fn system_snapshot(generation: u64, revision: u64) -> SystemSnapshot {
+    let mut local = SystemCandidate::new(101, BackendFamily::OpenGl);
+    local.domain_bindings = BTreeSet::from([DOMAIN]);
+    let mut foreign = SystemCandidate::new(102, BackendFamily::Vulkan);
+    foreign.domain_bindings = BTreeSet::from([DOMAIN + 1]);
+    SystemSnapshot {
+        schema_version: 1,
+        capability_generation: generation,
+        capability_revision: revision,
+        topology_generation: 1,
+        candidates: vec![local, foreign],
+    }
+}
+
+fn frame_descriptor(frame_id: u64, capability_generation: u64) -> FrameDescriptor {
+    FrameDescriptor {
+        frame_id,
+        source_id: frame_id,
+        output_id: 1,
+        output_generation: 1,
+        capability_id: 101,
+        capability_generation,
+        width: 640,
+        height: 480,
+        format: "rgba8".to_string(),
+        modifier: "linear".to_string(),
+        planes: vec![PlaneDescriptor {
+            fd_generation: 1,
+            offset: 0,
+            stride: 640 * 4,
+            size: 640 * 480 * 4,
+        }],
+        acquire: AcquireSync::Explicit {
+            fence_generation: frame_id,
+        },
+        sync_verified: true,
+        damage: None,
     }
 }
 
@@ -321,6 +396,29 @@ impl Fixture {
         }
     }
 
+    fn report_window_state(
+        &mut self,
+        host_generation: HostGeneration,
+        launch_id: LaunchId,
+        window: u64,
+        view: u64,
+        state: WindowState,
+    ) {
+        self.service
+            .host_report_window_state(
+                host(),
+                HostWindowStateReport {
+                    domain: DOMAIN,
+                    host_generation,
+                    launch_id,
+                    window,
+                    view,
+                    state,
+                },
+            )
+            .expect("window state");
+    }
+
     fn wayland_ref(&mut self, domain: u64) -> EndpointRef {
         self.service
             .get_endpoints(session(), SESSION, LOGIN, LOGIN_GEN, domain)
@@ -346,6 +444,44 @@ impl Fixture {
                 launch_id,
             },
         )
+    }
+
+    fn bind_settings(&mut self) {
+        self.probe
+            .add(SETTINGS_PID, SETTINGS_START, UID, SETTINGS_GROUP);
+        self.service
+            .bind_session_role(supervisor(), settings_binding())
+            .expect("bind settings");
+    }
+
+    fn settings(
+        &mut self,
+        request: SettingsRequest,
+    ) -> Result<SettingsResponse, seatloom_domain_host::HostRenderError> {
+        self.service
+            .handle_settings_request(settings_peer(), request)
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        _host_generation: HostGeneration,
+        generation: u64,
+        revision: u64,
+    ) -> SelectionOutcome {
+        self.service
+            .publish_capability_snapshot(
+                supervisor(),
+                DOMAIN,
+                seatloom_domain_host::CapabilitySnapshot {
+                    snapshot: system_snapshot(generation, revision),
+                    mode: BackendSelectionMode::Auto,
+                    output_id: 1,
+                    output_generation: 1,
+                    layout_generation: 1,
+                    visible_size: (640, 480),
+                },
+            )
+            .expect("snapshot")
     }
 }
 
@@ -2575,4 +2711,1131 @@ fn launch_errors_expose_stable_codes() {
     assert_eq!(LaunchError::Expired.code(), "expired");
     assert_eq!(LaunchError::Invalid.code(), "invalid");
     assert_eq!(LaunchError::RecoveryExhausted.code(), "recovery_exhausted");
+}
+
+#[test]
+fn host_requests_project_capabilities_and_bound_frame_queue_and_readers() {
+    let mut fixture = fixture();
+    let host_generation = fixture.start_host(DOMAIN);
+    let selection = fixture.publish_snapshot(host_generation, 1, 1);
+    assert_eq!(
+        selection,
+        SelectionOutcome::Selected {
+            capability_id: 101,
+            capability_generation: 1,
+            api: BackendFamily::OpenGl,
+        }
+    );
+
+    assert_eq!(
+        fixture.service.host_submit_frame(
+            supervisor(),
+            DOMAIN,
+            host_generation,
+            frame_descriptor(1, 1),
+            1,
+        ),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::Unauthenticated
+        ))
+    );
+    assert_eq!(
+        fixture.service.publish_capability_snapshot(
+            host(),
+            DOMAIN,
+            seatloom_domain_host::CapabilitySnapshot {
+                snapshot: system_snapshot(2, 2),
+                mode: BackendSelectionMode::Auto,
+                output_id: 1,
+                output_generation: 1,
+                layout_generation: 1,
+                visible_size: (640, 480),
+            },
+        ),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::Unauthenticated
+        ))
+    );
+
+    assert_eq!(
+        fixture
+            .service
+            .host_submit_frame(host(), DOMAIN, host_generation, frame_descriptor(1, 1), 1)
+            .expect("submit"),
+        SubmitOutcome::Started { frame_id: 1 }
+    );
+    assert_eq!(
+        fixture
+            .service
+            .host_submit_frame(host(), DOMAIN, host_generation, frame_descriptor(2, 1), 1)
+            .expect("queue"),
+        SubmitOutcome::Queued { frame_id: 2 }
+    );
+    assert_eq!(
+        fixture
+            .service
+            .host_submit_frame(host(), DOMAIN, host_generation, frame_descriptor(3, 1), 1)
+            .expect("replace pending"),
+        SubmitOutcome::ReplacedPending {
+            frame_id: 3,
+            returned_source: 2,
+        }
+    );
+    assert_eq!(
+        fixture
+            .service
+            .host_submit_frame(host(), DOMAIN, host_generation, frame_descriptor(4, 1), 1)
+            .expect("replace pending again"),
+        SubmitOutcome::ReplacedPending {
+            frame_id: 4,
+            returned_source: 3,
+        }
+    );
+    let completed = fixture
+        .service
+        .host_complete_frame(host(), DOMAIN, host_generation)
+        .expect("complete")
+        .expect("frame");
+    assert_eq!(completed.frame_id, 1);
+    assert_eq!(
+        fixture
+            .service
+            .host_frame_buffer_reusable(host(), DOMAIN, host_generation, 2,),
+        Err(seatloom_domain_host::HostRenderError::NotAvailable)
+    );
+
+    fixture
+        .service
+        .host_open_frame_reader(host(), DOMAIN, host_generation, 1, ReaderKind::Gpu)
+        .expect("open ticket");
+    assert_eq!(
+        fixture
+            .service
+            .host_read_frame_source(host(), DOMAIN, host_generation, 1, ReaderKind::Gpu,),
+        Err(seatloom_domain_host::HostRenderError::Read(
+            ReadError::NotAcquired
+        ))
+    );
+    fixture
+        .service
+        .host_signal_frame_acquire(host(), DOMAIN, host_generation, 1)
+        .expect("signal");
+    fixture
+        .service
+        .host_read_frame_source(host(), DOMAIN, host_generation, 1, ReaderKind::Gpu)
+        .expect("read");
+    assert!(!fixture
+        .service
+        .host_frame_buffer_reusable(host(), DOMAIN, host_generation, 1)
+        .expect("reusable before settle"));
+    fixture
+        .service
+        .host_settle_frame_reader(
+            host(),
+            DOMAIN,
+            host_generation,
+            1,
+            ReaderKind::Gpu,
+            TicketOutcome::Complete,
+        )
+        .expect("settle");
+    assert!(fixture
+        .service
+        .host_frame_buffer_reusable(host(), DOMAIN, host_generation, 1)
+        .expect("reusable after settle"));
+    fixture
+        .service
+        .host_open_frame_reader(host(), DOMAIN, host_generation, 1, ReaderKind::Delivery)
+        .expect("open delivery ticket");
+    fixture
+        .service
+        .host_revoke_frames(host(), DOMAIN, host_generation)
+        .expect("revoke");
+    assert!(!fixture
+        .service
+        .host_frame_buffer_reusable(host(), DOMAIN, host_generation, 1)
+        .expect("quarantined"));
+    assert_eq!(
+        fixture
+            .service
+            .host_read_frame_source(host(), DOMAIN, host_generation, 1, ReaderKind::Gpu,),
+        Err(seatloom_domain_host::HostRenderError::Read(
+            ReadError::Sealed
+        ))
+    );
+}
+
+#[test]
+fn device_loss_stops_frames_and_recovery_uses_only_the_new_account() {
+    let mut fixture = fixture();
+    let host_generation = fixture.start_host(DOMAIN);
+    fixture.publish_snapshot(host_generation, 1, 1);
+    fixture
+        .service
+        .host_submit_frame(host(), DOMAIN, host_generation, frame_descriptor(20, 1), 1)
+        .expect("frame");
+    fixture
+        .service
+        .host_open_frame_reader(host(), DOMAIN, host_generation, 20, ReaderKind::Gpu)
+        .expect("ticket");
+    let lost = fixture
+        .service
+        .host_device_lost(
+            supervisor(),
+            DOMAIN,
+            host_generation,
+            DeviceLoss {
+                capability_id: 101,
+                capability_generation: 1,
+                stage: LossStage::Render,
+            },
+        )
+        .expect("loss");
+    assert_eq!(
+        lost,
+        InstanceState::Lost {
+            capability_generation: 1,
+            stage: LossStage::Render,
+        }
+    );
+    assert_eq!(
+        fixture.service.host_submit_frame(
+            host(),
+            DOMAIN,
+            host_generation,
+            frame_descriptor(21, 1),
+            1
+        ),
+        Err(seatloom_domain_host::HostRenderError::DeviceNotActive)
+    );
+    assert!(!fixture
+        .service
+        .host_frame_buffer_reusable(host(), DOMAIN, host_generation, 20)
+        .expect("quarantined"));
+
+    fixture
+        .service
+        .host_begin_device_recovery(supervisor(), DOMAIN, host_generation)
+        .expect("recover");
+    fixture.publish_snapshot(host_generation, 2, 2);
+    fixture
+        .service
+        .host_replay_device_projection(supervisor(), DOMAIN, host_generation)
+        .expect("replay");
+    let recovered = fixture
+        .service
+        .host_complete_device_recovery(supervisor(), DOMAIN, host_generation, 2, LossStage::Render)
+        .expect("complete recovery");
+    assert_eq!(
+        recovered,
+        RecoveryOutcome::Active {
+            capability_generation: 2,
+        }
+    );
+    assert_eq!(
+        fixture
+            .service
+            .host_device_late_completion(supervisor(), DOMAIN, host_generation, 1)
+            .expect("late old"),
+        LateCompletion::SettledOldAccountOnly
+    );
+    assert_eq!(
+        fixture
+            .service
+            .host_device_late_completion(supervisor(), DOMAIN, host_generation, 2)
+            .expect("late new"),
+        LateCompletion::Current
+    );
+    fixture
+        .service
+        .host_submit_frame(host(), DOMAIN, host_generation, frame_descriptor(22, 2), 1)
+        .expect("new frame");
+
+    let without_receipt: FrameStatusReport = fixture
+        .service
+        .host_record_frame_status(
+            host(),
+            DOMAIN,
+            host_generation,
+            seatloom_domain_host::FrameStatusQuery {
+                frame_id: 22,
+                capability_generation: 2,
+                domain_complete: true,
+                receipt: None,
+            },
+        )
+        .expect("domain status");
+    assert_eq!(
+        without_receipt,
+        FrameStatusReport {
+            frame_id: 22,
+            domain_complete: true,
+            kms_accepted: false,
+            presented: false,
+            buffer_reusable: false,
+        }
+    );
+    let stale_receipt = RenderPresentationReceipt {
+        frame_id: 22,
+        task_id: 7,
+        capability_generation: 1,
+        kms_accepted: true,
+        presented: true,
+        buffer_reusable: true,
+    };
+    let stale: FrameStatusReport = fixture
+        .service
+        .host_record_frame_status(
+            host(),
+            DOMAIN,
+            host_generation,
+            seatloom_domain_host::FrameStatusQuery {
+                frame_id: 22,
+                capability_generation: 2,
+                domain_complete: true,
+                receipt: Some(stale_receipt.clone()),
+            },
+        )
+        .expect("stale status");
+    assert!(!stale.kms_accepted && !stale.presented && !stale.buffer_reusable);
+    let receipt = RenderPresentationReceipt {
+        capability_generation: 2,
+        ..stale_receipt
+    };
+    let presented: FrameStatusReport = fixture
+        .service
+        .host_record_frame_status(
+            host(),
+            DOMAIN,
+            host_generation,
+            seatloom_domain_host::FrameStatusQuery {
+                frame_id: 22,
+                capability_generation: 2,
+                domain_complete: true,
+                receipt: Some(receipt),
+            },
+        )
+        .expect("system status");
+    assert!(presented.kms_accepted && presented.presented && presented.buffer_reusable);
+}
+
+fn policy_bytes(effects: &str) -> Vec<u8> {
+    format!(
+        r#"{{"format":1,"rules":[{{"rule":"window-rule","priority":10,"match":{{"app":"wayland:window-77"}},"effects":[{effects}]}}]}}"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn settings_policy_and_presented_frames_drive_window_effect_receipts() {
+    let mut fixture = fixture();
+    let launch_id = LaunchId::random();
+    let (host_generation, _, prepared) = fixture.prepared(launch_id);
+    fixture.bind_settings();
+    fixture.publish_snapshot(host_generation, 1, 1);
+    fixture.confirm(&prepared);
+    let endpoint = fixture.wayland_ref(DOMAIN);
+    let commit = fixture.commit(launch_id, host_generation, endpoint, 1);
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: false,
+            tiled: false,
+            fullscreen: false,
+            focused: true,
+        },
+    );
+    let windows = match fixture
+        .settings(SettingsRequest::ListWindows)
+        .expect("windows")
+    {
+        SettingsResponse::Windows(windows) => windows,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(windows.len(), 1);
+    let pin = windows[0].pin.clone();
+    assert_eq!(windows[0].app, "wayland:window-77");
+
+    let reloaded = fixture
+        .settings(SettingsRequest::ReloadPolicy {
+            bytes: policy_bytes(
+                r#"{"id":"window.rounded-corners","version":"1.0.0","op":"apply","params":{"radius_dp":6}}"#,
+            ),
+            expected_revision: 0,
+        })
+        .expect("reload");
+    assert_eq!(reloaded, SettingsResponse::PolicyReloaded { revision: 1 });
+    let before = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain pending")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(before.policy_revision, 1);
+    assert_eq!(before.items.len(), 1);
+    assert_eq!(before.items[0].state, EffectState::Pending);
+    assert_eq!(before.items[0].frame_id, None);
+    assert_eq!(
+        before.items[0]
+            .resolved_params
+            .as_ref()
+            .and_then(|params| params.get("radius_dp")),
+        Some(&ParamValue::Number(6.0))
+    );
+
+    let receipt = fixture.receipt(&commit);
+    fixture
+        .service
+        .record_presented(supervisor(), commit.clone(), receipt)
+        .expect("present")
+        .expect("proof");
+    let applied = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain applied")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(applied.items[0].state, EffectState::Applied);
+    assert_eq!(applied.items[0].frame_id, Some(commit.frame_id));
+    assert_eq!(applied.items[0].backend, Some(BackendFamily::OpenGl));
+    assert_eq!(
+        applied.items[0]
+            .actual
+            .as_ref()
+            .and_then(|params| params.get("radius_dp")),
+        Some(&ParamValue::Number(6.0))
+    );
+    assert!(fixture
+        .service
+        .record_presented(supervisor(), commit.clone(), receipt)
+        .expect("duplicate")
+        .is_none());
+
+    let selection = fixture.publish_snapshot(host_generation, 2, 2);
+    assert_eq!(
+        selection,
+        SelectionOutcome::Selected {
+            capability_id: 101,
+            capability_generation: 2,
+            api: BackendFamily::OpenGl,
+        }
+    );
+    let after_capability_change = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain after capability change")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(after_capability_change.capability_generation, 2);
+    assert_eq!(after_capability_change.items[0].state, EffectState::Pending);
+    assert_eq!(after_capability_change.items[0].frame_id, None);
+
+    let mut next_commit = commit;
+    next_commit.frame_id = 10;
+    next_commit.presented_at_ns = 2_000;
+    let next_receipt = fixture.receipt(&next_commit);
+    fixture
+        .service
+        .record_presented(supervisor(), next_commit.clone(), next_receipt)
+        .expect("second present")
+        .expect("second proof");
+    let reapplied = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain reapplied")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(reapplied.items[0].state, EffectState::Applied);
+    assert_eq!(reapplied.items[0].frame_id, Some(10));
+
+    let rolled_back = fixture
+        .settings(SettingsRequest::RollbackPolicy {
+            expected_revision: 1,
+        })
+        .expect("rollback");
+    assert_eq!(
+        rolled_back,
+        SettingsResponse::PolicyRolledBack { revision: 2 }
+    );
+    let empty = match fixture
+        .settings(SettingsRequest::ExplainWindow { window: pin })
+        .expect("explain rolled back")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(empty.policy_revision, 2);
+    assert!(empty.items.is_empty());
+}
+
+#[test]
+fn host_window_state_degrades_builtins_when_maximized_or_fullscreen() {
+    let mut fixture = fixture();
+    let launch_id = LaunchId::random();
+    let (host_generation, _, prepared) = fixture.prepared(launch_id);
+    fixture.bind_settings();
+    fixture.publish_snapshot(host_generation, 1, 1);
+    fixture.confirm(&prepared);
+    let endpoint = fixture.wayland_ref(DOMAIN);
+    let commit = fixture.commit(launch_id, host_generation, endpoint, 1);
+    let pin = match fixture
+        .settings(SettingsRequest::ListWindows)
+        .expect("windows")
+    {
+        SettingsResponse::Windows(windows) => windows[0].pin.clone(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    fixture
+        .settings(SettingsRequest::ReloadPolicy {
+            bytes: policy_bytes(
+                r#"{"id":"window.rounded-corners","version":"1.0.0","op":"apply","params":{"radius_dp":6}}"#,
+            ),
+            expected_revision: 0,
+        })
+        .expect("reload");
+
+    let first_receipt = fixture.receipt(&commit);
+    fixture
+        .service
+        .record_presented(supervisor(), commit.clone(), first_receipt)
+        .expect("present before state")
+        .expect("proof before state");
+    let before_state = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain before state")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(before_state.items[0].state, EffectState::Pending);
+    assert_eq!(before_state.items[0].frame_id, None);
+
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: false,
+            tiled: false,
+            fullscreen: false,
+            focused: true,
+        },
+    );
+    let mut normal_commit = commit.clone();
+    normal_commit.frame_id = 10;
+    normal_commit.presented_at_ns = 2_000;
+    let normal_receipt = fixture.receipt(&normal_commit);
+    fixture
+        .service
+        .record_presented(supervisor(), normal_commit.clone(), normal_receipt)
+        .expect("present normal")
+        .expect("normal proof");
+    let normal = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain normal")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(normal.items[0].state, EffectState::Applied);
+    assert!(!normal.items[0].off);
+    assert_eq!(normal.items[0].frame_id, Some(10));
+    assert_eq!(
+        normal.items[0]
+            .actual
+            .as_ref()
+            .and_then(|params| params.get("radius_dp")),
+        Some(&ParamValue::Number(6.0))
+    );
+
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: true,
+            tiled: false,
+            fullscreen: false,
+            focused: true,
+        },
+    );
+    let maximized_pending = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain maximized pending")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(maximized_pending.items[0].state, EffectState::Pending);
+    assert_eq!(maximized_pending.items[0].frame_id, None);
+    let mut maximized_commit = normal_commit.clone();
+    maximized_commit.frame_id = 11;
+    maximized_commit.presented_at_ns = 3_000;
+    let maximized_receipt = fixture.receipt(&maximized_commit);
+    fixture
+        .service
+        .record_presented(supervisor(), maximized_commit.clone(), maximized_receipt)
+        .expect("present maximized")
+        .expect("maximized proof");
+    let maximized = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain maximized")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(maximized.items[0].state, EffectState::Degraded);
+    assert!(maximized.items[0].off);
+    assert_eq!(maximized.items[0].reason, Some(EffectReason::WindowState));
+    assert_eq!(maximized.items[0].frame_id, Some(11));
+    assert_eq!(
+        maximized.items[0]
+            .actual
+            .as_ref()
+            .and_then(|params| params.get("radius_dp")),
+        Some(&ParamValue::Number(0.0))
+    );
+
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: false,
+            tiled: false,
+            fullscreen: true,
+            focused: true,
+        },
+    );
+    let mut fullscreen_commit = maximized_commit.clone();
+    fullscreen_commit.frame_id = 12;
+    fullscreen_commit.presented_at_ns = 4_000;
+    let fullscreen_receipt = fixture.receipt(&fullscreen_commit);
+    fixture
+        .service
+        .record_presented(supervisor(), fullscreen_commit.clone(), fullscreen_receipt)
+        .expect("present fullscreen")
+        .expect("fullscreen proof");
+    let fullscreen = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain fullscreen")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(fullscreen.items[0].state, EffectState::Degraded);
+    assert!(fullscreen.items[0].off);
+    assert_eq!(fullscreen.items[0].reason, Some(EffectReason::WindowState));
+    assert_eq!(fullscreen.items[0].frame_id, Some(12));
+
+    assert_eq!(
+        fixture.service.host_report_window_state(
+            supervisor(),
+            HostWindowStateReport {
+                domain: DOMAIN,
+                host_generation,
+                launch_id,
+                window: 77,
+                view: 88,
+                state: WindowState {
+                    maximized: false,
+                    tiled: false,
+                    fullscreen: false,
+                    focused: true,
+                },
+            },
+        ),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::Unauthenticated
+        ))
+    );
+    assert_eq!(
+        fixture.service.host_report_window_state(
+            host(),
+            HostWindowStateReport {
+                domain: DOMAIN,
+                host_generation,
+                launch_id,
+                window: 78,
+                view: 88,
+                state: WindowState {
+                    maximized: false,
+                    tiled: false,
+                    fullscreen: false,
+                    focused: true,
+                },
+            },
+        ),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::Invalid
+        ))
+    );
+}
+
+#[test]
+fn settings_package_lifecycle_is_reachable_and_host_replacement_resets_policy() {
+    let mut fixture = fixture();
+    let launch_id = LaunchId::random();
+    let (host_generation, _, prepared) = fixture.prepared(launch_id);
+    fixture.bind_settings();
+    fixture.publish_snapshot(host_generation, 1, 1);
+    fixture.confirm(&prepared);
+    let endpoint = fixture.wayland_ref(DOMAIN);
+    let commit = fixture.commit(launch_id, host_generation, endpoint, 1);
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: false,
+            tiled: false,
+            fullscreen: false,
+            focused: true,
+        },
+    );
+    let pin = match fixture
+        .settings(SettingsRequest::ListWindows)
+        .expect("windows")
+    {
+        SettingsResponse::Windows(windows) => windows[0].pin.clone(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let publisher = match fixture
+        .settings(SettingsRequest::GetLocalPublisher)
+        .expect("publisher")
+    {
+        SettingsResponse::LocalPublisher {
+            publisher,
+            login_instance,
+            login_generation,
+            domain,
+            host_generation: publisher_host,
+        } => {
+            assert_eq!(login_instance, LOGIN);
+            assert_eq!(login_generation, LOGIN_GEN);
+            assert_eq!(domain, DOMAIN);
+            assert_eq!(publisher_host, host_generation);
+            publisher
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(publisher.len(), 32);
+    assert!(publisher
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    let catalog = match fixture
+        .settings(SettingsRequest::ListCatalog)
+        .expect("catalog")
+    {
+        SettingsResponse::Catalog(entries) => entries,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(catalog
+        .iter()
+        .any(|entry| entry.id == "window.rounded-corners"));
+
+    let sample = std::str::from_utf8(include_bytes!("fixtures/focus-outline-sample.json"))
+        .expect("fixture")
+        .replace("7c2e7c2e7c2e7c2e7c2e7c2e7c2e7c2e", &publisher);
+    let raw = sample.into_bytes();
+    let validation = match fixture
+        .settings(SettingsRequest::ValidatePackage {
+            raw: raw.clone().into_boxed_slice(),
+            backend_results: vec![(BackendFamily::OpenGl, true)],
+        })
+        .expect("validate")
+    {
+        SettingsResponse::PackageValidated(receipt) => receipt,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let effect_id = format!("user.{publisher}.focus-outline");
+    assert_eq!(validation.identity.id, effect_id);
+    assert_eq!(
+        validation.identity.version,
+        PackageVersion {
+            major: 1,
+            minor: 0,
+            patch: 0,
+        }
+    );
+    let digest = validation.identity.digest;
+    let version = validation.identity.version;
+    assert_eq!(digest, PackageDigest::of(&raw));
+    let registered = match fixture
+        .settings(SettingsRequest::RegisterPackage {
+            token: validation.token,
+            raw: raw.clone().into_boxed_slice(),
+        })
+        .expect("register")
+    {
+        SettingsResponse::Package(view) => view,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(registered.state, PackageState::Registered);
+    assert_eq!(registered.id, effect_id);
+    let listed = match fixture
+        .settings(SettingsRequest::ListPackages)
+        .expect("packages")
+    {
+        SettingsResponse::Packages(packages) => packages,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, PackageState::Registered);
+
+    let package_policy = format!(
+        r#"{{"format":1,"rules":[{{"rule":"package-rule","priority":5,"match":{{"app":"wayland:window-77"}},"effects":[{{"id":"{effect_id}","version":"1.0.0","op":"apply","params":{{"width_dp":2}}}}]}}]}}"#
+    )
+    .into_bytes();
+    let reloaded = fixture
+        .settings(SettingsRequest::ReloadPolicy {
+            bytes: package_policy.clone(),
+            expected_revision: 0,
+        })
+        .expect("reload package policy");
+    assert_eq!(reloaded, SettingsResponse::PolicyReloaded { revision: 1 });
+    let pending = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain package pending")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(pending.items.len(), 1);
+    assert_eq!(pending.items[0].effect_id, effect_id);
+    assert_eq!(pending.items[0].state, EffectState::Pending);
+    let receipt = fixture.receipt(&commit);
+    fixture
+        .service
+        .record_presented(supervisor(), commit.clone(), receipt)
+        .expect("present")
+        .expect("proof");
+    let applied = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain package applied")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(applied.items[0].state, EffectState::Applied);
+    assert_eq!(applied.items[0].frame_id, Some(commit.frame_id));
+    assert_eq!(
+        applied.items[0]
+            .actual
+            .as_ref()
+            .and_then(|params| params.get("width_dp")),
+        Some(&ParamValue::Number(2.0))
+    );
+
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: false,
+            tiled: false,
+            fullscreen: false,
+            focused: false,
+        },
+    );
+    let unfocused_pending = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain unfocused pending")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(unfocused_pending.items[0].state, EffectState::Pending);
+    assert_eq!(unfocused_pending.items[0].frame_id, None);
+    let mut unfocused_commit = commit.clone();
+    unfocused_commit.frame_id = 10;
+    unfocused_commit.presented_at_ns = 2_000;
+    let unfocused_receipt = fixture.receipt(&unfocused_commit);
+    fixture
+        .service
+        .record_presented(supervisor(), unfocused_commit.clone(), unfocused_receipt)
+        .expect("present unfocused")
+        .expect("unfocused proof");
+    let unfocused = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain unfocused")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(unfocused.items[0].state, EffectState::Degraded);
+    assert_eq!(unfocused.items[0].reason, Some(EffectReason::Unfocused));
+    assert!(unfocused.items[0].off);
+    assert_eq!(unfocused.items[0].frame_id, Some(10));
+    assert_eq!(
+        unfocused.items[0]
+            .actual
+            .as_ref()
+            .and_then(|params| params.get("width_dp")),
+        Some(&ParamValue::Number(0.0))
+    );
+
+    fixture.report_window_state(
+        host_generation,
+        launch_id,
+        77,
+        88,
+        WindowState {
+            maximized: false,
+            tiled: false,
+            fullscreen: false,
+            focused: true,
+        },
+    );
+    let refocused_pending = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain refocused pending")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(refocused_pending.items[0].state, EffectState::Pending);
+    let mut refocused_commit = unfocused_commit.clone();
+    refocused_commit.frame_id = 11;
+    refocused_commit.presented_at_ns = 3_000;
+    let refocused_receipt = fixture.receipt(&refocused_commit);
+    fixture
+        .service
+        .record_presented(supervisor(), refocused_commit.clone(), refocused_receipt)
+        .expect("present refocused")
+        .expect("refocused proof");
+    let refocused = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain refocused")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(refocused.items[0].state, EffectState::Applied);
+    assert!(!refocused.items[0].off);
+    assert_eq!(refocused.items[0].frame_id, Some(11));
+
+    let disabled = match fixture
+        .settings(SettingsRequest::SetPackageEnabled {
+            effect_id: effect_id.clone(),
+            version,
+            digest,
+            enabled: false,
+            validation: None,
+        })
+        .expect("disable")
+    {
+        SettingsResponse::Package(view) => view,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(disabled.state, PackageState::Disabled);
+    let rejected = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain disabled")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(rejected.items[0].state, EffectState::Rejected);
+    assert_eq!(rejected.items[0].reason, Some(EffectReason::InputDenied));
+
+    let revalidation = match fixture
+        .settings(SettingsRequest::ValidatePackage {
+            raw: raw.clone().into_boxed_slice(),
+            backend_results: vec![(BackendFamily::OpenGl, true)],
+        })
+        .expect("revalidate")
+    {
+        SettingsResponse::PackageValidated(receipt) => receipt,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let enabled = match fixture
+        .settings(SettingsRequest::SetPackageEnabled {
+            effect_id: effect_id.clone(),
+            version,
+            digest,
+            enabled: true,
+            validation: Some(PackageEnableValidation {
+                token: revalidation.token,
+                raw: raw.clone().into_boxed_slice(),
+            }),
+        })
+        .expect("enable")
+    {
+        SettingsResponse::Package(view) => view,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(enabled.state, PackageState::Registered);
+    let pending_again = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain reenabled")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(pending_again.items[0].state, EffectState::Pending);
+
+    let withdrawn = match fixture
+        .settings(SettingsRequest::WithdrawPackage {
+            effect_id: effect_id.clone(),
+            version,
+            digest,
+        })
+        .expect("withdraw")
+    {
+        SettingsResponse::Package(view) => view,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(withdrawn.state, PackageState::Withdrawn);
+    let withdrawn_explain = match fixture
+        .settings(SettingsRequest::ExplainWindow {
+            window: pin.clone(),
+        })
+        .expect("explain withdrawn")
+    {
+        SettingsResponse::Explain(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(withdrawn_explain.items[0].state, EffectState::Rejected);
+    assert_eq!(
+        withdrawn_explain.items[0].reason,
+        Some(EffectReason::Withdrawn)
+    );
+    let reload_withdrawn = fixture.settings(SettingsRequest::ReloadPolicy {
+        bytes: package_policy,
+        expected_revision: 1,
+    });
+    match reload_withdrawn {
+        Err(seatloom_domain_host::HostRenderError::Policy(error)) => {
+            assert_eq!(error.kind, PolicyErrorKind::NotRegistered);
+        }
+        other => panic!("unexpected reload result: {other:?}"),
+    }
+
+    fixture
+        .service
+        .host_lost(supervisor(), DOMAIN, host_generation)
+        .expect("host lost");
+    let rebuilt = fixture
+        .service
+        .start_host(supervisor(), DOMAIN, replacement_host_identity())
+        .expect("rebuilt");
+    fixture
+        .service
+        .publish_endpoints(
+            replacement_host(),
+            EndpointReport {
+                domain: DOMAIN,
+                host_generation: rebuilt.host_generation,
+                endpoints: ready_endpoints(),
+                x07: managed_x07(),
+            },
+        )
+        .expect("rebuilt endpoints");
+    let windows = match fixture
+        .settings(SettingsRequest::ListWindows)
+        .expect("windows after replacement")
+    {
+        SettingsResponse::Windows(windows) => windows,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(windows.is_empty());
+    assert_eq!(
+        fixture.settings(SettingsRequest::ExplainWindow { window: pin }),
+        Err(seatloom_domain_host::HostRenderError::NotAvailable)
+    );
+    match fixture.settings(SettingsRequest::ReloadPolicy {
+        bytes: policy_bytes(r#"{"id":"window.rounded-corners","version":"1.0.0","op":"apply"}"#),
+        expected_revision: 1,
+    }) {
+        Err(seatloom_domain_host::HostRenderError::Policy(error)) => {
+            assert_eq!(error.kind, PolicyErrorKind::StaleRevision);
+        }
+        other => panic!("unexpected reload result: {other:?}"),
+    }
+    let windows = match fixture
+        .settings(SettingsRequest::ListWindows)
+        .expect("windows still empty")
+    {
+        SettingsResponse::Windows(windows) => windows,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(windows.is_empty());
+}
+
+#[test]
+fn settings_entry_rejects_non_settings_callers() {
+    let mut fixture = fixture();
+    fixture.start_host(DOMAIN);
+    fixture.bind_settings();
+    assert_eq!(
+        fixture
+            .service
+            .handle_settings_request(session(), SettingsRequest::GetLocalPublisher,),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::NotAuthorized
+        ))
+    );
+    assert_eq!(
+        fixture
+            .service
+            .handle_settings_request(host(), SettingsRequest::GetLocalPublisher),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::Unauthenticated
+        ))
+    );
+    assert_eq!(
+        fixture
+            .service
+            .handle_settings_request(supervisor(), SettingsRequest::GetLocalPublisher,),
+        Err(seatloom_domain_host::HostRenderError::Launch(
+            LaunchError::Unauthenticated
+        ))
+    );
 }

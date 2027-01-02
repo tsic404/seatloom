@@ -9,6 +9,9 @@
 //!   admission state (`endpoint`, `bridge`);
 //! - protected endpoint queries and launch registration/read-back
 //!   (`launch`, `service`).
+//! - restricted render capability projection, frame sync/reclaim and effect
+//!   catalog, package, policy and receipt state for managed hosts
+//!   (`render_projection`, `effect_*`).
 //!
 //! The host process itself terminates Wayland and embeds `libxserver`; this
 //! crate records what the system has proven about that process rather than
@@ -16,16 +19,25 @@
 
 pub mod bridge;
 pub mod domain;
+pub mod effect_catalog;
+pub mod effect_package;
+pub mod effect_policy;
+pub mod effect_registry;
 pub mod endpoint;
 pub mod generation;
 pub mod geometry;
 pub mod host;
+pub mod host_runtime;
 pub mod launch;
 pub mod libxserver;
+pub mod render_projection;
 pub mod runtime;
 pub mod service;
+pub mod strict_json;
 pub mod wire;
 pub mod x11_origin;
+
+mod effect_fixtures;
 
 pub use bridge::{
     BridgeAnnouncement, BridgeEffect, BridgeError, BridgeInstance, BridgePrerequisites,
@@ -41,6 +53,10 @@ pub use host::{
     restricted_xauthority_path, HostBinding, HostError, HostLoss, HostRecord, HostReservation,
     HostScope, HostStart, HostSupervisor, ProcessIdentity, ProcessProofSource, RendererLoss,
     MAX_HOST_CREATIONS_PER_LOGIN,
+};
+pub use host_runtime::{
+    CapabilitySnapshot, CatalogEntryView, FrameStatusQuery, HostRenderError, HostWindowStateReport,
+    PackageEnableValidation, PackageView, SettingsRequest, SettingsResponse, WindowView,
 };
 pub use launch::{
     layout_generation_from_token, layout_generation_token, AuthorityView, ConfirmedLaunchAccess,
