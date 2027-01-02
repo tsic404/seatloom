@@ -7,11 +7,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Serialize;
+
 use crate::domain::{
-    Authority, BufferInfo, ClientId, ConsumerContext, ControlError, DomainDesktop, DomainError,
-    Hit, IntentReceipt, PointerResponse, ProjectionCursor, ProjectionSnapshot, ProjectionUpdate,
-    RuleReceipt, RuleRequestId, RuleSubmission, ShellRequest, SurfaceId, WindowId, WindowRole,
-    X11InstanceId,
+    Authority, BufferInfo, ClientId, ConsumerContext, ConsumerRole, ControlError, DomainDesktop,
+    DomainError, Hit, IntentReceipt, InteractionToken, PointerResponse, ProjectionCursor,
+    ProjectionSnapshot, ProjectionUpdate, RuleReceipt, RuleRequestId, RuleSubmission, ScopeRange,
+    ShellIntentAcceptance, ShellRequest, SurfaceId, WindowId, WindowRole, X11InstanceId,
 };
 use crate::generation::{EndpointRef, HostGeneration, LaunchId};
 use crate::geometry::{Point, Rect};
@@ -38,10 +40,18 @@ struct X11WindowRecord {
     window: WindowId,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProtocolFocus {
+    pub wayland_window: Option<u64>,
+    pub x11_window: Option<u64>,
+}
+
 /// One live managed-domain host model. The executable constructs exactly one
 /// runtime from its authenticated [`HostScope`] and host generation.
 pub struct DomainHostRuntime {
     desktop: DomainDesktop,
+    scope: HostScope,
+    verified_interaction: Option<InteractionToken>,
     wayland_clients: HashMap<WaylandClientKey, ClientId>,
     wayland_windows: HashMap<WaylandWindowKey, WaylandWindowRecord>,
     x11_instances: HashMap<X11InstanceKey, X11InstanceId>,
@@ -60,6 +70,8 @@ impl DomainHostRuntime {
         desktop.set_output_bounds(output_bounds)?;
         Ok(Self {
             desktop,
+            scope: *scope,
+            verified_interaction: None,
             wayland_clients: HashMap::new(),
             wayland_windows: HashMap::new(),
             x11_instances: HashMap::new(),
@@ -354,6 +366,10 @@ impl DomainHostRuntime {
         self.desktop.bind_consumer(context)
     }
 
+    pub fn unbind_consumer(&mut self, connection: u64) {
+        self.desktop.unbind_consumer(connection);
+    }
+
     pub fn project_windows(
         &self,
         context: &ConsumerContext,
@@ -377,6 +393,31 @@ impl DomainHostRuntime {
         self.desktop.submit_shell_intent(context, request)
     }
 
+    /// Entry-socket intent path: execution qualification requires a current
+    /// interaction verified by the trusted input authority. The domain host
+    /// never signs the model's interaction serial itself, so without an
+    /// externally verified interaction no intent can execute.
+    pub fn submit_shell_intent_entry(
+        &mut self,
+        context: &ConsumerContext,
+        request: &ShellRequest,
+    ) -> Result<ShellIntentAcceptance, ControlError> {
+        if self.verified_interaction != Some(request.interaction) {
+            return Err(ControlError::NotAuthorized);
+        }
+        self.desktop.accept_shell_intent(context, request)
+    }
+
+    pub fn settle_shell_intent(
+        &mut self,
+        context: &ConsumerContext,
+        request: &ShellRequest,
+        confirmed: bool,
+    ) -> Result<IntentReceipt, ControlError> {
+        self.desktop
+            .settle_shell_intent(context, request, confirmed)
+    }
+
     pub fn submit_window_rules(
         &mut self,
         context: &ConsumerContext,
@@ -391,6 +432,50 @@ impl DomainHostRuntime {
         request_id: RuleRequestId,
     ) -> Result<RuleReceipt, ControlError> {
         self.desktop.read_window_rule_receipt(context, request_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_verified_interaction_for_test(&mut self, token: InteractionToken) {
+        self.verified_interaction = Some(token);
+    }
+
+    pub fn issue_consumer_context(
+        &mut self,
+        role: ConsumerRole,
+        connection: u64,
+        range: ScopeRange,
+    ) -> Result<ConsumerContext, DomainError> {
+        let subject = self.desktop.register_subject();
+        let scope = self.desktop.grant_scope(subject, range)?;
+        Ok(ConsumerContext {
+            role,
+            login_instance: self.scope.login_instance,
+            login_generation: self.scope.login_generation,
+            domain: self.scope.domain,
+            host_generation: self.desktop.host_generation(),
+            seat: self.scope.seat,
+            connection,
+            subject,
+            scope,
+        })
+    }
+
+    pub fn desired_protocol_focus(&self) -> ProtocolFocus {
+        let Some(focus) = self.desktop.keyboard_focus() else {
+            return ProtocolFocus::default();
+        };
+        let wayland_window = self
+            .wayland_windows
+            .iter()
+            .find_map(|(key, record)| (record.window == focus).then_some(key.3));
+        let x11_window = self
+            .x11_windows
+            .iter()
+            .find_map(|(_, record)| (record.window == focus).then_some(u64::from(record.xid)));
+        ProtocolFocus {
+            wayland_window,
+            x11_window,
+        }
     }
 }
 
@@ -563,6 +648,7 @@ mod tests {
         let request = ShellRequest {
             id: IntentId(1),
             expected_scene_revision: runtime.desktop().scene_revision(),
+            interaction: runtime.desktop().interaction_token(1).expect("login seat"),
             intent: ShellIntent::SetLayout {
                 window: wayland,
                 layout: LayoutIntent::Maximize,
@@ -704,5 +790,105 @@ mod tests {
         runtime.bind_consumer(&shell).unwrap();
         let snapshot = runtime.project_windows(&shell).unwrap();
         assert_eq!(snapshot.windows[0].geometry, Rect::new(0, 0, 1024, 768));
+    }
+
+    #[test]
+    fn both_protocol_projection_follows_workspace_metadata_and_interaction_tokens() {
+        let mut runtime =
+            DomainHostRuntime::new(11, generation(), &scope(), Rect::new(0, 0, 1024, 768)).unwrap();
+        let wayland = runtime
+            .apply_wayland_observation(&wayland_observation(1, 2, 100, 7, (80, 60)))
+            .unwrap();
+        let x11 = runtime
+            .apply_x11_observation(&x11_observation(2, 3, 101, 10, (80, 60)))
+            .unwrap();
+        let active = runtime.desktop().active_workspace();
+        runtime
+            .desktop_mut()
+            .rename_workspace(active, Some("Main".into()), Authority::TrustedHost)
+            .unwrap();
+        assert_eq!(
+            runtime.desktop_mut().set_workspace_scope(
+                active,
+                crate::domain::WorkspaceScope::PerScreen { output: 1 },
+                Authority::TrustedHost,
+            ),
+            Err(DomainError::UnprovenWorkspaceScope)
+        );
+        let subject = runtime.desktop_mut().register_subject();
+        let scope_id = runtime
+            .desktop_mut()
+            .grant_scope(subject, ScopeRange::new().with_workspace(active))
+            .unwrap();
+        let shell = context(ConsumerRole::Shell, 44, subject, scope_id);
+        runtime.bind_consumer(&shell).unwrap();
+
+        let snapshot = runtime.project_windows(&shell).unwrap();
+        assert_eq!(snapshot.workspaces.len(), 1);
+        assert_eq!(snapshot.workspaces[0].name.as_deref(), Some("Main"));
+        assert_eq!(snapshot.workspaces[0].order, 0);
+        assert_eq!(
+            snapshot.workspaces[0].scope,
+            crate::domain::WorkspaceScope::Global
+        );
+        assert_eq!(snapshot.workspaces[0].window_count, Some(2));
+        assert_eq!(snapshot.windows.len(), 2);
+
+        let stale_token = runtime.desktop().interaction_token(1).expect("login seat");
+        let x11_request = ShellRequest {
+            id: IntentId(1),
+            expected_scene_revision: runtime.desktop().scene_revision(),
+            interaction: stale_token,
+            intent: ShellIntent::ActivateWindow { window: x11 },
+        };
+        let receipt = runtime.submit_shell_intent(&shell, &x11_request).unwrap();
+        assert_eq!(receipt.status, IntentStatus::Applied);
+        assert_eq!(runtime.desktop().keyboard_focus(), Some(x11));
+        let hit = runtime
+            .hit_test(Viewer::Subject(subject), Point::new(10, 10))
+            .unwrap();
+        assert_eq!(hit.target, HitTarget::Window(x11));
+
+        let stale_request = ShellRequest {
+            id: IntentId(2),
+            expected_scene_revision: runtime.desktop().scene_revision(),
+            interaction: stale_token,
+            intent: ShellIntent::ActivateWindow { window: wayland },
+        };
+        let rejected = runtime.submit_shell_intent(&shell, &stale_request).unwrap();
+        assert_eq!(
+            rejected.status,
+            IntentStatus::Rejected(crate::domain::RejectReason::StaleInteraction)
+        );
+        assert_eq!(runtime.desktop().keyboard_focus(), Some(x11));
+
+        let wayland_request = ShellRequest {
+            id: IntentId(3),
+            expected_scene_revision: runtime.desktop().scene_revision(),
+            interaction: runtime.desktop().interaction_token(1).expect("login seat"),
+            intent: ShellIntent::ActivateWindow { window: wayland },
+        };
+        let receipt = runtime
+            .submit_shell_intent(&shell, &wayland_request)
+            .unwrap();
+        assert_eq!(receipt.status, IntentStatus::Applied);
+        assert_eq!(runtime.desktop().keyboard_focus(), Some(wayland));
+        let snapshot = runtime.project_windows(&shell).unwrap();
+        let wayland_projection = snapshot
+            .windows
+            .iter()
+            .find(|window| window.id == wayland)
+            .unwrap();
+        let x11_projection = snapshot
+            .windows
+            .iter()
+            .find(|window| window.id == x11)
+            .unwrap();
+        assert!(wayland_projection.focused);
+        assert!(!x11_projection.focused);
+        let hit = runtime
+            .hit_test(Viewer::Subject(subject), Point::new(10, 10))
+            .unwrap();
+        assert_eq!(hit.target, HitTarget::Window(wayland));
     }
 }

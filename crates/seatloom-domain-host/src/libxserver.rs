@@ -166,6 +166,8 @@ pub enum XserverError {
     LeaseFailed(u32),
     #[error("libxserver instance was used off its owner thread")]
     WrongThread,
+    #[error("libxserver host input failed ({0})")]
+    HostInputFailed(u32),
 }
 
 /// Opaque connection reference issued by `xsv_adopt_application_ref_v2` for
@@ -403,6 +405,43 @@ impl XserverInstance {
             Ok(())
         } else {
             Err(XserverError::DispatchFailed(status))
+        }
+    }
+
+    /// Activate the X11 seat so the real core focus protocol can be used.
+    pub fn activate_seat(&mut self) -> Result<(), XserverError> {
+        self.check_owner()?;
+        #[repr(C)]
+        struct RawInput {
+            size: u32,
+            abi_version: u32,
+            kind: u32,
+            flags: u32,
+            x: i32,
+            y: i32,
+            keycode: u32,
+            button: u32,
+            time: u64,
+        }
+        let input = RawInput {
+            size: std::mem::size_of::<RawInput>() as u32,
+            abi_version: 1,
+            kind: 6,
+            flags: 0,
+            x: 0,
+            y: 0,
+            keycode: 0,
+            button: 0,
+            time: 0,
+        };
+        let status = xserver::xsv_inject_input(
+            self.raw,
+            (&input as *const RawInput).cast::<xserver::XsvInput>(),
+        );
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(XserverError::HostInputFailed(status))
         }
     }
 

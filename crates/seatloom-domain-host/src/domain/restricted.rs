@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    DomainDesktop, Layer, SceneRevision, ScopeId, SubjectId, WindowId, WindowPresentation,
-    WindowRole, WindowSource, WorkspaceId,
+    DomainDesktop, InteractionToken, Layer, SceneRevision, ScopeId, SubjectId, WindowId,
+    WindowPresentation, WindowRole, WindowSource, WorkspaceId, WorkspaceScope,
 };
 use crate::endpoint::Protocol;
 use crate::generation::HostGeneration;
@@ -57,7 +57,11 @@ pub struct ProjectionCursor {
 pub struct WorkspaceProjection {
     pub id: WorkspaceId,
     pub active: bool,
-    pub window_count: usize,
+    pub name: Option<String>,
+    pub order: u64,
+    pub scope: WorkspaceScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,12 @@ pub struct WindowProjection {
     pub geometry: Rect,
     pub visible: bool,
     pub interactive: bool,
+    pub hidden: bool,
+    pub minimized: bool,
+    pub occluded: bool,
+    pub paused: bool,
+    pub capturable: bool,
+    pub activatable: bool,
     pub focused: bool,
     pub pointer_focused: bool,
     pub presentation: WindowPresentation,
@@ -143,6 +153,7 @@ impl ShellIntent {
 pub struct ShellRequest {
     pub id: IntentId,
     pub expected_scene_revision: SceneRevision,
+    pub interaction: InteractionToken,
     pub intent: ShellIntent,
 }
 
@@ -150,10 +161,15 @@ pub struct ShellRequest {
 #[serde(rename_all = "snake_case")]
 pub enum RejectReason {
     StaleRevision,
+    StaleInteraction,
+    ForeignSeat,
+    Locked,
     UnknownTarget,
     UnknownWorkspace,
     OutOfScope,
     WindowNotVisible,
+    WindowNotFocusable,
+    EffectUnconfirmed,
     InvalidGeometry,
     ExtensionNotApproved,
     ExtensionUnsupported,
@@ -174,6 +190,12 @@ pub struct IntentReceipt {
     pub scene_revision: SceneRevision,
     pub domain: u64,
     pub host_generation: HostGeneration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellIntentAcceptance {
+    Pending(IntentReceipt),
+    Settled(IntentReceipt),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -287,8 +309,10 @@ struct RuleRequestRecord {
 
 struct IntentRecord {
     expected: SceneRevision,
+    interaction: InteractionToken,
     intent: ShellIntent,
     receipt: IntentReceipt,
+    settled: bool,
 }
 
 pub(crate) struct HostControlState {
@@ -309,6 +333,9 @@ impl HostControlState {
             bindings: HashMap::new(),
         }
     }
+    pub(super) fn login_seat(&self) -> Option<u64> {
+        self.consumer_login.map(|login| login.seat)
+    }
 }
 
 impl DomainDesktop {
@@ -327,6 +354,11 @@ impl DomainDesktop {
         self.control.intents.clear();
         self.control.rule_requests.clear();
         self.control.last_rule_revision = None;
+        self.keyboard_focus = None;
+        self.pointer_focus = None;
+        self.session_locked = false;
+        self.clear_interaction_contacts();
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
         self.touch_projection();
     }
 
@@ -443,7 +475,16 @@ impl DomainDesktop {
             .expect("consumer context was validated before projection");
         let mut workspaces = Vec::new();
         let mut windows = Vec::new();
-        for workspace in self.workspaces.keys().copied() {
+        let mut workspace_order: Vec<(u64, WorkspaceId)> = self
+            .workspaces
+            .iter()
+            .map(|(id, state)| (state.order, *id))
+            .collect();
+        workspace_order.sort_by_key(|(order, id)| (*order, id.serial));
+        for (_, workspace) in workspace_order {
+            let Some(workspace_state) = self.workspaces.get(&workspace) else {
+                continue;
+            };
             let scoped: Vec<WindowId> = self
                 .stacking_for_workspace(workspace)
                 .into_iter()
@@ -460,7 +501,7 @@ impl DomainDesktop {
                 let Some(state) = self.windows.get(window) else {
                     continue;
                 };
-                let visible = workspace == self.active_workspace;
+                let presented = self.is_presented_window(*window);
                 windows.push(WindowProjection {
                     id: *window,
                     protocol: match state.source {
@@ -472,8 +513,14 @@ impl DomainDesktop {
                     parent: state.parent.filter(|parent| included.contains(parent)),
                     workspace,
                     geometry: state.geometry,
-                    visible,
-                    interactive: visible && state.accepts_input,
+                    visible: presented,
+                    interactive: presented && state.accepts_input && !state.paused,
+                    hidden: state.hidden,
+                    minimized: state.minimized,
+                    occluded: state.occluded,
+                    paused: state.paused,
+                    capturable: presented && !state.paused,
+                    activatable: self.is_activatable_window(*window),
                     focused: self.keyboard_focus == Some(*window),
                     pointer_focused: self.pointer_focus == Some(*window),
                     presentation: state.presentation,
@@ -484,7 +531,13 @@ impl DomainDesktop {
             workspaces.push(WorkspaceProjection {
                 id: workspace,
                 active: workspace == self.active_workspace,
-                window_count: scoped.len(),
+                name: workspace_state.name.clone(),
+                order: workspace_state.order,
+                scope: workspace_state.scope,
+                window_count: grant
+                    .range
+                    .covers_workspace(workspace)
+                    .then_some(scoped.len()),
             });
         }
         ProjectionSnapshot {
@@ -540,24 +593,80 @@ impl DomainDesktop {
         }
     }
 
+    fn shell_intent_in_scope(&self, ctx: &ConsumerContext, intent: &ShellIntent) -> bool {
+        match intent {
+            ShellIntent::ActivateWindow { window } => self.scope_covers_window(ctx, *window),
+            ShellIntent::SwitchWorkspace { workspace } => {
+                self.scope_covers_workspace(ctx, *workspace)
+            }
+            ShellIntent::SetLayout { window, layout } => {
+                if !self.scope_covers_window(ctx, *window) {
+                    return false;
+                }
+                match layout {
+                    LayoutIntent::MoveToWorkspace(workspace) => {
+                        self.scope_covers_workspace(ctx, *workspace)
+                            && self
+                                .window_tree(*window)
+                                .into_iter()
+                                .all(|candidate| self.scope_covers_window(ctx, candidate))
+                    }
+                    LayoutIntent::Maximize | LayoutIntent::Fullscreen | LayoutIntent::Restore => {
+                        true
+                    }
+                }
+            }
+        }
+    }
+
     pub fn submit_shell_intent(
         &mut self,
         ctx: &ConsumerContext,
         request: &ShellRequest,
     ) -> Result<IntentReceipt, ControlError> {
+        match self.accept_shell_intent(ctx, request)? {
+            ShellIntentAcceptance::Pending(receipt) | ShellIntentAcceptance::Settled(receipt) => {
+                Ok(receipt)
+            }
+        }
+    }
+
+    /// Submit a Shell intent and report whether the returned receipt is still
+    /// awaiting terminal protocol confirmation or is already immutable. A
+    /// replay returns the stored receipt without applying a new effect.
+    pub fn accept_shell_intent(
+        &mut self,
+        ctx: &ConsumerContext,
+        request: &ShellRequest,
+    ) -> Result<ShellIntentAcceptance, ControlError> {
         self.validate_role(ctx, ConsumerRole::Shell)?;
         self.validate_shell_targets(&request.intent)?;
         let key = (ctx.connection, request.id);
         if let Some(record) = self.control.intents.get(&key) {
-            if record.intent == request.intent && record.expected == request.expected_scene_revision
+            if record.interaction == request.interaction
+                && record.intent == request.intent
+                && record.expected == request.expected_scene_revision
             {
-                return Ok(record.receipt.clone());
+                if !self.shell_intent_in_scope(ctx, &record.intent) {
+                    return Err(ControlError::OutOfScope);
+                }
+                return Ok(if record.settled {
+                    ShellIntentAcceptance::Settled(record.receipt.clone())
+                } else {
+                    ShellIntentAcceptance::Pending(record.receipt.clone())
+                });
             }
             return Err(ControlError::Conflict);
         }
         let target = request.intent.target();
         let status = if request.expected_scene_revision != self.scene_revision() {
             IntentStatus::Rejected(RejectReason::StaleRevision)
+        } else if request.interaction.seat != ctx.seat {
+            IntentStatus::Rejected(RejectReason::ForeignSeat)
+        } else if self.session_locked {
+            IntentStatus::Rejected(RejectReason::Locked)
+        } else if request.interaction.serial != self.interaction_serial {
+            IntentStatus::Rejected(RejectReason::StaleInteraction)
         } else {
             self.apply_shell_intent(ctx, &request.intent)
         };
@@ -569,15 +678,53 @@ impl DomainDesktop {
             domain: self.domain,
             host_generation: self.host_generation,
         };
+        let settled = status != IntentStatus::Applied;
+        let acceptance = if settled {
+            ShellIntentAcceptance::Settled(receipt.clone())
+        } else {
+            ShellIntentAcceptance::Pending(receipt.clone())
+        };
         self.control.intents.insert(
             key,
             IntentRecord {
                 expected: request.expected_scene_revision,
+                interaction: request.interaction,
                 intent: request.intent.clone(),
                 receipt: receipt.clone(),
+                settled,
             },
         );
-        Ok(receipt)
+        Ok(acceptance)
+    }
+
+    /// Settle the stored receipt of an applied intent once the protocol
+    /// dispatch finishes. A failed or unconfirmed effect must not remain
+    /// `Applied` for replay; later requests never turn it back into success.
+    pub fn settle_shell_intent(
+        &mut self,
+        ctx: &ConsumerContext,
+        request: &ShellRequest,
+        confirmed: bool,
+    ) -> Result<IntentReceipt, ControlError> {
+        self.validate_role(ctx, ConsumerRole::Shell)?;
+        let key = (ctx.connection, request.id);
+        let Some(record) = self.control.intents.get_mut(&key) else {
+            return Err(ControlError::UnknownRequest);
+        };
+        if record.interaction != request.interaction
+            || record.intent != request.intent
+            || record.expected != request.expected_scene_revision
+        {
+            return Err(ControlError::Conflict);
+        }
+        if record.settled {
+            return Ok(record.receipt.clone());
+        }
+        if !confirmed && record.receipt.status == IntentStatus::Applied {
+            record.receipt.status = IntentStatus::Rejected(RejectReason::EffectUnconfirmed);
+        }
+        record.settled = true;
+        Ok(record.receipt.clone())
     }
 
     fn apply_shell_intent(&mut self, ctx: &ConsumerContext, intent: &ShellIntent) -> IntentStatus {
@@ -589,12 +736,27 @@ impl DomainDesktop {
                 if !self.scope_covers_window(ctx, *window) {
                     return IntentStatus::Rejected(RejectReason::OutOfScope);
                 }
-                if !self.is_legal_window(*window) {
+                let Some(state) = self.windows.get(window) else {
+                    return IntentStatus::Rejected(RejectReason::UnknownTarget);
+                };
+                if !state.mapped || state.workspace != self.active_workspace || state.hidden {
                     return IntentStatus::Rejected(RejectReason::WindowNotVisible);
                 }
-                let mut changed = self.keyboard_focus != Some(*window);
-                if changed {
+                if !state.accepts_input {
+                    return IntentStatus::Rejected(RejectReason::WindowNotFocusable);
+                }
+                let minimized = state.minimized;
+                let mut changed = false;
+                if minimized {
+                    if let Some(state) = self.windows.get_mut(window) {
+                        state.minimized = false;
+                    }
+                    changed = true;
+                }
+                if self.keyboard_focus != Some(*window) {
                     self.keyboard_focus = Some(*window);
+                    self.clear_interaction_contacts();
+                    changed = true;
                 }
                 let rank = self.next_stack_rank;
                 if self
@@ -621,8 +783,7 @@ impl DomainDesktop {
                     return IntentStatus::Rejected(RejectReason::OutOfScope);
                 }
                 if self.active_workspace != *workspace {
-                    self.active_workspace = *workspace;
-                    self.touch_scene();
+                    self.switch_active_workspace(*workspace);
                 }
                 IntentStatus::Applied
             }

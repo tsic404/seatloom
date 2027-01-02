@@ -22,12 +22,13 @@ use nix::errno::Errno;
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use nix::sys::socket::{recv, MsgFlags};
 use seatloom_domain_host::{
-    match_confirmed_launch, parse_display_number, peer_process, prepare_restricted_xauthority,
-    probe_wayland_listener, read_x11_query_extension_reply, read_x11_setup_reply,
-    read_xauthority_cookie, x11_query_extension_request, x11_setup_request, x11_socket_path,
-    BridgeAnnouncement, BridgeEffect, BridgeError, BridgePrerequisites, BridgeSettings,
-    DomainHostRuntime, Endpoint, EndpointReport, HostAppAccess, HostBinding, HostBridge, HostClock,
-    HostWindowFact, Protocol, Rect, SystemHostClock, TargetSink, TransferId, WaylandEndpoint,
+    host_entry_socket_path, match_confirmed_launch, parse_display_number, peer_process,
+    prepare_restricted_xauthority, probe_wayland_listener, read_x11_query_extension_reply,
+    read_x11_setup_reply, read_xauthority_cookie, x11_query_extension_request, x11_setup_request,
+    x11_socket_path, BridgeAnnouncement, BridgeEffect, BridgeError, BridgePrerequisites,
+    BridgeSettings, DomainHostRuntime, Endpoint, EndpointReport, EntryServer, HostAppAccess,
+    HostBinding, HostBridge, HostClock, HostWindowFact, Protocol, ProtocolFocusConfirmation, Rect,
+    SystemHostClock, TargetSink, TransferId, UnavailableShellRoleAuthority, WaylandEndpoint,
     X11OriginAttributor, X11SetupReply, XserverInstance, X07,
 };
 use seatloomd::control::{read_response, write_request, ControlRequest, ControlResponse};
@@ -107,6 +108,14 @@ fn run() -> io::Result<()> {
     // accepted-authentication listener in place.
     let wayland_listener = bind_listener(&args.wayland_socket, 0o600)?;
     sockets.track(args.wayland_socket.clone());
+    let entry_socket = host_entry_socket_path(&args.wayland_socket);
+    match fs::remove_file(&entry_socket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let entry_listener = bind_listener(&entry_socket, 0o600)?;
+    sockets.track(entry_socket);
     let x11_listener = bind_listener(&x11_socket, 0o600)?;
     sockets.track(x11_socket.clone());
 
@@ -119,7 +128,12 @@ fn run() -> io::Result<()> {
         .map_err(|error| {
             io::Error::other(format!("libxserver instance creation failed: {error}"))
         })?;
-
+    xserver
+        .activate_seat()
+        .map_err(|error| io::Error::other(format!("X11 seat activation failed: {error}")))?;
+    xserver
+        .dispatch(64)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     // Endpoint references exist before any protocol peer is admitted so every
     // observed window fact is bound to the same generation that is published.
     let wayland_address = args.wayland_socket.to_string_lossy().into_owned();
@@ -146,6 +160,9 @@ fn run() -> io::Result<()> {
         &xauthority_path,
         display_number,
     )?;
+    let mut x11_focus = X11FocusControl {
+        stream: x11_probe_client,
+    };
 
     // Production prerequisites that are not wired in this branch stay false
     // so X07 remains `unavailable`; they are never filled from test fixtures.
@@ -190,6 +207,7 @@ fn run() -> io::Result<()> {
     .map_err(|error| io::Error::other(format!("domain host model failed: {error}")))?;
     let mut loop_error: Option<io::Error> = None;
     let mut last_prerequisites = prerequisites;
+    let mut entry_server = EntryServer::new();
 
     'serve: while !TERMINATE.load(Ordering::SeqCst) {
         if control_retired(&control) {
@@ -232,6 +250,18 @@ fn run() -> io::Result<()> {
         if loop_error.is_some() {
             break;
         }
+        if let Err(error) = entry_server.poll(
+            &entry_listener,
+            &mut domain_runtime,
+            &UnavailableShellRoleAuthority,
+            &binding.scope,
+            binding.host_generation,
+        ) {
+            eprintln!("seatloom-domain-host: entry listener error: {error}");
+        }
+        let focus_confirmation =
+            dispatch_protocol_focus(&domain_runtime, &mut wayland, &mut x11_focus, &mut xserver);
+        entry_server.settle(&mut domain_runtime, focus_confirmation);
         for observation in wayland.take_window_facts() {
             if let Err(error) = domain_runtime.apply_wayland_observation(&observation) {
                 loop_error = Some(io::Error::other(format!(
@@ -390,7 +420,8 @@ fn run() -> io::Result<()> {
         notify_effect(effect);
     }
     wayland.close_all();
-    drop(x11_probe_client);
+    entry_server.close_all();
+    drop(x11_focus);
     drop(_wayland_probe_client);
     drop(x11_listener);
     drop(wayland_listener);
@@ -668,6 +699,94 @@ fn query_x11_extension(
         .dispatch(64)
         .map_err(|error| io::Error::other(error.to_string()))?;
     read_x11_query_extension_reply(client)
+}
+
+struct X11FocusControl {
+    stream: UnixStream,
+}
+
+fn read_x11_focus(
+    control: &mut X11FocusControl,
+    xserver: &mut XserverInstance,
+) -> io::Result<Option<u32>> {
+    control.stream.write_all(&[43, 0, 1, 0])?;
+    xserver
+        .dispatch(64)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut reply = [0u8; 32];
+    control.stream.read_exact(&mut reply)?;
+    if reply[0] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected X11 GetInputFocus reply",
+        ));
+    }
+    let focus = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
+    Ok(match focus {
+        0..=2 => None,
+        xid => Some(xid),
+    })
+}
+
+fn set_x11_focus(
+    control: &mut X11FocusControl,
+    xserver: &mut XserverInstance,
+    window: Option<u64>,
+) -> io::Result<()> {
+    let focus = window.unwrap_or(0) as u32;
+    let mut request = Vec::with_capacity(12);
+    request.push(42);
+    request.push(1); // RevertToPointerRoot
+    request.extend_from_slice(&3u16.to_le_bytes());
+    request.extend_from_slice(&focus.to_le_bytes());
+    request.extend_from_slice(&0u32.to_le_bytes());
+    control.stream.write_all(&request)?;
+    xserver
+        .dispatch(64)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
+fn dispatch_protocol_focus(
+    runtime: &DomainHostRuntime,
+    wayland: &mut WaylandEndpoint,
+    x11_focus: &mut X11FocusControl,
+    xserver: &mut XserverInstance,
+) -> ProtocolFocusConfirmation {
+    let desired = runtime.desired_protocol_focus();
+    wayland.apply_focus(desired.wayland_window);
+    let mut failed = false;
+    let x11_confirmed = match read_x11_focus(x11_focus, xserver) {
+        Ok(current) if current.map(u64::from) == desired.x11_window => true,
+        Ok(_) => {
+            match set_x11_focus(x11_focus, xserver, desired.x11_window)
+                .and_then(|_| read_x11_focus(x11_focus, xserver))
+            {
+                Ok(readback) if readback.map(u64::from) == desired.x11_window => true,
+                Ok(_) => {
+                    failed = true;
+                    false
+                }
+                Err(error) => {
+                    eprintln!("seatloom-domain-host: X11 focus dispatch failed: {error}");
+                    failed = true;
+                    false
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("seatloom-domain-host: X11 focus readback failed: {error}");
+            failed = true;
+            false
+        }
+    };
+    let wayland_confirmed = wayland.focus_confirmed(desired.wayland_window);
+    ProtocolFocusConfirmation {
+        focus: desired,
+        wayland_confirmed,
+        x11_confirmed,
+        failed,
+    }
 }
 
 fn accept_x11(
