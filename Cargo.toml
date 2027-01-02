@@ -10,6 +10,7 @@ members = [
     "crates/seatloom-renderer",
     "crates/seatloom-example-producer",
     "crates/seatloom-example-compositor",
+    "crates/libseatloom",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ seatloom-sdk = { path = "crates/seatloom-sdk" }
 seatloom-domain-host = { path = "crates/seatloom-domain-host" }
 seatloom-plugin-host = { path = "crates/seatloom-plugin-host" }
 seatloomd = { path = "crates/seatloomd" }
+libseatloom = { path = "crates/libseatloom" }
 xserver = { package = "xserver-abi", git = "https://github.com/tsic404/libxserver.git", rev = "edf2a0df6a93b694c8a3686b0648723ef356adda" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

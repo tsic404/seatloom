@@ -12,6 +12,7 @@
 //! It is not publicly announced; recheck the encoding against the merged
 //! specification before claiming public compatibility.
 
+pub mod cr2;
 pub mod error;
 pub mod fixtures;
 pub mod header;
@@ -19,6 +20,7 @@ pub mod message;
 pub mod pixel;
 pub mod tlv;
 
+pub use cr2::*;
 pub use error::WireError;
 pub use header::{
     parse_record, Header, Kind, HEADER_LEN, MAGIC, MAX_FDS, MAX_PAYLOAD, PROTOCOL_MAJOR,
